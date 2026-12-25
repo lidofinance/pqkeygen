@@ -1,0 +1,22 @@
+# The station menu on one console (tty1 and ttyS0 are enabled). pqkeygen station takes a lock, so only the
+# console where the operator presses Enter first runs it. It runs as root: it formats and mounts USB disks.
+[Unit]
+Description=pqkeygen station on %I
+After=systemd-udev-settle.service systemd-udevd.service systemd-user-sessions.service
+Conflicts=getty@%i.service serial-getty@%i.service
+
+[Service]
+ExecStart=/usr/local/bin/pqkeygen station
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Environment=TERM=linux
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,112 @@
+# Fuzz targets for cargo-fuzz (README, Fuzzing and memory checks). A workspace of its own: the main workspace, its
+# Cargo.lock and its builds never see this crate or its dependencies. Needs the nightly in ci/nightly.env.
+[package]
+name = "pqkeygen-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+arbitrary = { version = "1", features = ["derive"] }
+bip39 = { version = "2.2", default-features = false, features = ["std", "all-languages"] }
+lean_vrf = { path = "../third_party/leanvm/crates/lean_vrf" }
+lean_xmss = { path = "../third_party/leanvm/crates/lean_xmss" }
+pqkeygen-core = { path = "../crates/core" }
+serde = "1"
+serde_json = "1"
+unicode-normalization = "0.1"
+# For crates/cli/src/station/words.rs, which the typed_words target includes.
+zeroize = "1"
+
+# The password hashes and SHA-256 are too slow without it.
+[profile.dev]
+opt-level = 3
+
+[[bin]]
+name = "hex"
+path = "fuzz_targets/hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protection"
+path = "fuzz_targets/protection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "occasional_leaf"
+path = "fuzz_targets/occasional_leaf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ckpt_unit"
+path = "fuzz_targets/ckpt_unit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resume"
+path = "fuzz_targets/resume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keystore_json"
+path = "fuzz_targets/keystore_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keystore_roundtrip"
+path = "fuzz_targets/keystore_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mnemonic"
+path = "fuzz_targets/mnemonic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typed_words"
+path = "fuzz_targets/typed_words.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_cache"
+path = "fuzz_targets/key_cache.rs"
+test = false
+doc = false
+bench = false
+

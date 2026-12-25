@@ -1,0 +1,6 @@
+# What third_party/leanvm holds: these paths of upstream leanVM at rev, then the patches in order (paths relative to
+# the pqkeygen repo). ci/check-leanvm-vendor.sh rebuilds the directory from this file and compares it byte for byte.
+url=https://github.com/leanEthereum/leanVM
+rev=a6dbe02005b94faaf5a57adb9438e2455ae7bbfa
+paths=Cargo.toml LICENSE-APACHE LICENSE-MIT crates/keccak256 crates/lean_vrf crates/lean_xmss
+patches=patches/leanvm-expose-subtrees.patch

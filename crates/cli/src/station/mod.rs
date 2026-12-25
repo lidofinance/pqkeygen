@@ -1,0 +1,1189 @@
+//! `pqkeygen station`: the guided keygen of the offline station ISO. systemd starts it on the console after boot;
+//! the operator types no commands.
+//!
+//! 1. Self-check: ISO hash, offline, no swap, Secure Boot, lockdown, GPU, ECC, RAM.
+//! 2. Menu: new keys (new mnemonic), keys from my mnemonic, recover, check a key USB, resume a cut run.
+//! 3. Details: network, first validator index, count, passes, keystore password; a time estimate.
+//! 4. Mnemonic: a new one is shown once and retyped in full; an existing one in any BIP-39 word list.
+//! 5. USB disks: the KEYSTORE USB (erased, GPT, LUKS2 in its one partition) holds keystores, checkpoints and the run
+//!    record; the PUBLIC USB (MBR, one FAT32 partition) gets the public bundle.
+//! 6. Progress, then the public bundle's sha256 to write down, eject, power off.
+//!
+//! Secrets stay in memory: the mnemonic, the BIP-39 passphrase, the LUKS passphrase and the keystore password are
+//! never written anywhere. Only the encrypted keystore USB holds key material (the ERC-8519 keystores).
+
+mod host;
+mod progress;
+mod state;
+mod term;
+mod words;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::path::{Path as FsPath, PathBuf};
+use std::time::Instant;
+
+use pqkeygen_backend::cpu::Cpu;
+use pqkeygen_backend::{DeviceKind, Kind, Spec, SubtreeBackend, VrfJob, XmssJob};
+use pqkeygen_core::ckpt::CkptKey;
+use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
+use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
+use pqkeygen_core::keystore::{Kdf, Keystore};
+use pqkeygen_core::{ecc, output};
+use zeroize::Zeroizing;
+
+use host::{Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
+use progress::{Progress, hms};
+use state::{CKPT_DIR, CKPT_KEY, KEYS_DIR, Mode, SUMMARY_FILE, SUMS_FILE, State};
+use term::Term;
+
+/// The networks the details screen offers by name.
+const NETWORKS: [(&str, u32); 3] = [("mainnet", 1), ("hoodi", 560048), ("sepolia", 11155111)];
+
+fn network_name(chain_id: u32) -> String {
+    NETWORKS.iter().find(|n| n.1 == chain_id).map_or_else(|| format!("chain {chain_id}"), |n| n.0.to_string())
+}
+
+pub fn run(args: crate::Args) -> Result<(), String> {
+    args.done()?;
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("the station runs as root: it formats and mounts USB disks".into());
+    }
+    let (spec, gpus) = pick_backend();
+    let mut st = Station {
+        term: &term::Tty,
+        host: &host::Linux,
+        entropy: random_entropy,
+        spec,
+        gpus,
+        lock_path: PathBuf::from("/run/pqkeygen-station.lock"),
+        lock: None,
+        checks: None,
+        speed: None,
+    };
+    st.main()
+}
+
+fn random_entropy() -> Result<[u8; 32], String> {
+    let mut e = [0u8; 32];
+    getrandom::fill(&mut e).map_err(|e| format!("random: {e}"))?;
+    Ok(e)
+}
+
+/// The first GPU backend this binary has and that sees a device, else the CPU. Also every GPU device found.
+fn pick_backend() -> (Spec, Vec<String>) {
+    let mut gpus = Vec::new();
+    let mut spec = None;
+    for l in pqkeygen_backend::list() {
+        if l.kind == Kind::Cpu || !l.kind.built() {
+            continue;
+        }
+        if let Ok(devs) = &l.devices {
+            for (i, d) in devs.iter().enumerate() {
+                gpus.push(format!("{}:{i} {d}", l.kind.name()));
+            }
+            if !devs.is_empty() && spec.is_none() {
+                spec = Some(Spec { kind: l.kind, device: Some(0) });
+            }
+        }
+    }
+    (spec.unwrap_or(Spec { kind: Kind::Cpu, device: None }), gpus)
+}
+
+/// Seconds per node, from a short build on this machine.
+#[derive(Clone, Copy, Debug)]
+struct Speed {
+    xmss: f64,
+    vrf: f64,
+    /// The VRF runs on its own CPU threads while the GPU builds leanXMSS.
+    vrf_parallel: bool,
+}
+
+impl Speed {
+    /// Seconds for one key of height `b` with `passes` passes, checks included (a rough 10%).
+    fn key_secs(&self, b: u32, passes: u32) -> f64 {
+        let x = (1u64 << (b - 10)) as f64 * self.xmss;
+        let job = VrfJob::new(&[0; 32], 0..=((1u64 << b) - 1) as u32).expect("non-empty");
+        let v = (job.nodes().end() - job.nodes().start() + 1) as f64 * self.vrf;
+        let pass = if self.vrf_parallel { x.max(v) } else { x + v };
+        pass * f64::from(passes) * 1.1
+    }
+}
+
+/// What the details screen settles.
+#[derive(Clone, Debug)]
+struct Params {
+    network: String,
+    chain_id: u32,
+    accounts: Vec<u32>,
+    b: u32,
+    passes: u32,
+}
+
+/// The seed and what the manifest records about the mnemonic.
+struct Secret {
+    seed: Zeroizing<[u8; 64]>,
+    languages: Vec<MnemonicLanguage>,
+    passphrase: bool,
+}
+
+enum Next {
+    Menu,
+    PowerOff,
+}
+
+pub struct Station<'a> {
+    term: &'a dyn Term,
+    host: &'a dyn Host,
+    entropy: fn() -> Result<[u8; 32], String>,
+    spec: Spec,
+    gpus: Vec<String>,
+    lock_path: PathBuf,
+    lock: Option<File>,
+    checks: Option<Checks>,
+    speed: Option<Speed>,
+}
+
+const CANCEL: &str = "cancelled";
+
+/// Hex in groups of four, eight groups a line: easier to copy onto paper.
+fn grouped(h: &str) -> String {
+    let groups: Vec<&str> = h.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).expect("hex")).collect();
+    groups.chunks(8).map(|l| format!("   {}", l.join(" "))).collect::<Vec<_>>().join("\n")
+}
+
+impl<'a> Station<'a> {
+    fn say(&self, text: &str) {
+        self.term.out(text);
+        self.term.out("\n");
+    }
+
+    fn ask(&self, prompt: &str) -> Result<String, String> {
+        self.term.line(prompt).map(|s| s.trim().to_string()).map_err(|e| format!("terminal: {e}"))
+    }
+
+    fn hidden(&self, prompt: &str) -> Result<Zeroizing<String>, String> {
+        self.term.hidden(prompt).map_err(|e| format!("terminal: {e}"))
+    }
+
+    fn screen(&self, title: &str) {
+        self.term.clear();
+        self.say(&format!("==== pqkeygen offline keygen station ==== {title}\n"));
+    }
+
+    fn main(&mut self) -> Result<(), String> {
+        if let Next::PowerOff = self.self_check()? {
+            self.host.power_off();
+            return Ok(());
+        }
+        loop {
+            match self.menu() {
+                Ok(Next::Menu) => {}
+                Ok(Next::PowerOff) => {
+                    self.host.power_off();
+                    return Ok(());
+                }
+                Err(e) if e.starts_with("terminal:") => {
+                    let _ = self.host.close_all();
+                    return Err(e);
+                }
+                Err(e) => {
+                    let closed = match self.host.close_all() {
+                        Ok(()) => "The USB disks are closed.".to_string(),
+                        Err(c) => format!("Closing the USB disks failed: {c}"),
+                    };
+                    if e != CANCEL {
+                        self.say(&format!("\nSTOPPED: {e}"));
+                    }
+                    self.say(closed.as_str());
+                    self.ask("[Enter] back to the menu: ")?;
+                }
+            }
+        }
+    }
+
+    /// Screen 1. Blocks on a network interface or swap: then only power off is offered.
+    fn self_check(&mut self) -> Result<Next, String> {
+        loop {
+            self.screen("self-check");
+            self.say("Checking (the ISO hash reads the whole boot medium)...");
+            let c = self.host.checks();
+            self.screen("self-check");
+            let mut blocked = Vec::new();
+            self.say(&format!(
+                "pqkeygen {} (commit {}), leanVM {}",
+                env!("CARGO_PKG_VERSION"),
+                c.commit,
+                output::LEANVM_DESCRIBE
+            ));
+            self.say("");
+            match &c.iso {
+                Ok((h, len, dev)) => {
+                    self.say(&format!(
+                        "ISO sha256     (boot medium {dev}, {len} bytes). Compare with the published hash:"
+                    ));
+                    self.say(&grouped(h));
+                }
+                Err(e) => self.say(&format!("ISO sha256     not computed: {e}")),
+            }
+            match &c.nics {
+                Ok(n) if n.is_empty() => self.say("Network        OK: no network interfaces, loopback only"),
+                Ok(n) => {
+                    self.say(&format!("Network        FAIL: network interfaces present: {}", n.join(", ")));
+                    blocked.push("a network interface is present");
+                }
+                Err(e) => {
+                    self.say(&format!("Network        FAIL: {e}"));
+                    blocked.push("the network interfaces cannot be listed");
+                }
+            }
+            if c.swaps == 0 {
+                self.say(&format!("Memory         OK: no swap, the system runs from RAM ({})", c.root_fs));
+            } else {
+                self.say(&format!("Memory         FAIL: {} swap areas active", c.swaps));
+                blocked.push("swap is active");
+            }
+            self.say(&format!(
+                "Secure Boot    {}",
+                match c.secure_boot {
+                    Some(true) => "on",
+                    Some(false) => "OFF: turn it on in the firmware settings for real keys",
+                    None => "not available (BIOS boot)",
+                }
+            ));
+            self.say(&format!(
+                "Kernel         lockdown {}, module signatures {}",
+                c.lockdown,
+                if c.sig_enforce { "enforced" } else { "NOT enforced" }
+            ));
+            if self.gpus.is_empty() {
+                self.say("GPU            none found: keys are built on the CPU (full keys take days)");
+            } else {
+                self.say(&format!("GPU            {} (keys are built on {})", self.gpus.join("; "), self.spec_name()));
+            }
+            self.say(&format!(
+                "ECC memory     {}",
+                match c.ecc.status {
+                    ecc::Status::Present => format!(
+                        "present ({} corrected, {} uncorrected errors since boot)",
+                        c.ecc.corrected.map_or("?".into(), |n| n.to_string()),
+                        c.ecc.uncorrected.map_or("?".into(), |n| n.to_string())
+                    ),
+                    ecc::Status::Unknown => "not shown (EDAC). Passes default to 2; 3 are suggested".into(),
+                }
+            ));
+            self.say(&format!("RAM            {}", human_bytes(c.ram_bytes)));
+            self.say("");
+            self.checks = Some(c);
+            if !blocked.is_empty() {
+                self.say(&format!("This machine cannot build keys: {}.", blocked.join(", ")));
+                self.ask("[Enter] power off: ")?;
+                return Ok(Next::PowerOff);
+            }
+            match self.ask("[Enter] continue   [p] power off   [r] check again: ")?.as_str() {
+                "p" => return Ok(Next::PowerOff),
+                "r" => continue,
+                _ => {}
+            }
+            if self.take_lock()? {
+                return Ok(Next::Menu);
+            }
+            self.ask("The station is in use on another console. [Enter] try again: ")?;
+        }
+    }
+
+    /// One console runs the station at a time (it starts on the screen and on the serial line).
+    fn take_lock(&mut self) -> Result<bool, String> {
+        if self.lock.is_some() {
+            return Ok(true);
+        }
+        let f = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.lock_path)
+            .map_err(|e| format!("{}: {e}", self.lock_path.display()))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Ok(false);
+        }
+        self.lock = Some(f);
+        Ok(true)
+    }
+
+    fn spec_name(&self) -> String {
+        match self.spec.device {
+            Some(d) => format!("{}:{d}", self.spec.kind.name()),
+            None => self.spec.kind.name().into(),
+        }
+    }
+
+    fn menu(&mut self) -> Result<Next, String> {
+        self.screen("menu");
+        self.say("1  create new keys (new mnemonic)");
+        self.say("2  create keys from my mnemonic");
+        self.say("3  recover: rebuild keys from my mnemonic and compare them with an earlier PUBLIC USB");
+        self.say("4  check a key USB");
+        self.say("5  resume a run that was cut off (power loss)");
+        self.say("p  power off\n");
+        match self.ask("Choice: ")?.as_str() {
+            "1" => self.create(Mode::New),
+            "2" => self.create(Mode::Mnemonic),
+            "3" => self.recover(),
+            "4" => self.check_usb(),
+            "5" => self.resume(),
+            "p" => Ok(Next::PowerOff),
+            _ => Ok(Next::Menu),
+        }
+    }
+
+    fn ecc_present(&self) -> bool {
+        self.checks.as_ref().is_some_and(|c| c.ecc.status == ecc::Status::Present)
+    }
+
+    fn number<T: std::str::FromStr + Copy + std::fmt::Display>(&self, prompt: &str, default: T) -> Result<T, String> {
+        loop {
+            let a = self.ask(&format!("{prompt} [{default}]: "))?;
+            if a.is_empty() {
+                return Ok(default);
+            }
+            if a == "m" {
+                return Err(CANCEL.into());
+            }
+            match a.parse() {
+                Ok(v) => return Ok(v),
+                Err(_) => self.say("Not a number."),
+            }
+        }
+    }
+
+    fn speed(&mut self) -> Result<Speed, String> {
+        if let Some(s) = self.speed {
+            return Ok(s);
+        }
+        self.say("Measuring the build speed of this machine...");
+        let mut backend = pqkeygen_backend::open(self.spec, 0).map_err(|e| e.to_string())?;
+        let info = backend.info();
+        let gpu = info.device_kind != DeviceKind::Cpu;
+        let vrf_on_device = keygen::vrf_on_backend(VrfChoice::Auto, &info).map_err(|e| e.to_string())?;
+        let time = |f: &mut dyn FnMut() -> Result<(), String>| -> Result<f64, String> {
+            f()?; // the first call loads kernels and buffers
+            let t = Instant::now();
+            f()?;
+            Ok(t.elapsed().as_secs_f64())
+        };
+        let xjob = XmssJob::new(&[7; 32], if gpu { 22 } else { 16 }).expect("b in range");
+        let xn = if gpu { backend.preferred_xmss_nodes().min(xjob.nodes()) } else { 8 };
+        let mut xout = vec![[0u8; 20]; xn as usize];
+        let tx = time(&mut || backend.xmss_subtree_roots(&xjob, 0..xn, &mut xout).map_err(|e| e.to_string()))?;
+        let vjob = VrfJob::new(&[7; 32], 0..=(1 << 20) - 1).expect("non-empty");
+        let v0 = *vjob.nodes().start();
+        let vn = 8u64;
+        let mut vout = vec![[0u8; 40]; vn as usize];
+        let tv = if vrf_on_device {
+            time(&mut || backend.vrf_subtree_roots(&vjob, v0..v0 + vn, &mut vout).map_err(|e| e.to_string()))?
+        } else {
+            let mut cpu = Cpu::new(0);
+            time(&mut || cpu.vrf_subtree_roots(&vjob, v0..v0 + vn, &mut vout).map_err(|e| e.to_string()))?
+        };
+        backend.wipe().map_err(|e| e.to_string())?;
+        let s = Speed { xmss: tx / f64::from(xn), vrf: tv / vn as f64, vrf_parallel: gpu && !vrf_on_device };
+        self.speed = Some(s);
+        Ok(s)
+    }
+
+    /// Screen 3. `fixed` (recover) brings network, accounts and height from the earlier PUBLIC USB.
+    fn details(&mut self, fixed: Option<Params>) -> Result<Params, String> {
+        loop {
+            self.screen("details");
+            let mut p = match &fixed {
+                Some(p) => p.clone(),
+                None => {
+                    self.say("Network: 1 mainnet, 2 hoodi, 3 sepolia, 4 other chain id");
+                    let (network, chain_id) = match self.number("Network", 1u32)? {
+                        1 => ("mainnet".to_string(), 1),
+                        2 => ("hoodi".to_string(), 560048),
+                        3 => ("sepolia".to_string(), 11155111),
+                        _ => {
+                            let id: u32 = self.number("Chain id", 560048)?;
+                            (network_name(id), id)
+                        }
+                    };
+                    let first: u32 = self.number("First validator index", 0)?;
+                    let count: u32 = self.number("Number of validators", 1)?;
+                    if count == 0 || first.checked_add(count).is_none_or(|e| e > 1 << 31) {
+                        self.say("The indices must be below 2^31.");
+                        self.ask("[Enter]: ")?;
+                        continue;
+                    }
+                    Params { network, chain_id, accounts: (first..first + count).collect(), b: 32, passes: 2 }
+                }
+            };
+            let suggest = if self.ecc_present() { "" } else { " (no ECC memory shown: 3 suggested)" };
+            p.passes = self.number(&format!("Passes, 1 to {}{suggest}", keygen::MAX_PASSES), p.passes.max(2))?;
+            if !(1..=keygen::MAX_PASSES).contains(&p.passes) {
+                continue;
+            }
+            if fixed.is_none() && p.chain_id != 1 {
+                self.say("Key height: 32 is the full key. A smaller height (10 to 31) builds a pruned trial key to");
+                self.say("rehearse the process on a testnet; trial keys may not be valid on mainnet.");
+                p.b = self.number("Key height", 32u32)?;
+                if !(pqkeygen_backend::MIN_B..=32).contains(&p.b) {
+                    continue;
+                }
+            }
+            if p.passes == 1 {
+                let e = self.checks.as_ref().map(|c| c.ecc.clone()).unwrap_or_else(ecc::read);
+                self.say(&format!("\n{}\n", output::single_pass_warning(&e)));
+                if self.ask("Build with a single pass? Type yes to go on: ")? != "yes" {
+                    continue;
+                }
+            }
+            let secs = self.speed()?.key_secs(p.b, p.passes);
+            self.screen("details");
+            let (a0, a1) = (p.accounts[0], p.accounts[p.accounts.len() - 1]);
+            self.say(&format!("Network          {} (chain id {})", p.network, p.chain_id));
+            self.say(&format!("Validators       {} (index {a0} to {a1})", p.accounts.len()));
+            self.say(&format!(
+                "Key height       {}{}",
+                p.b,
+                if p.b < 32 { " (TRIAL KEY, pruned)" } else { " (full key)" }
+            ));
+            self.say(&format!("Passes           {}", p.passes));
+            self.say(&format!("Backend          {}", self.spec_name()));
+            self.say(&format!(
+                "Time estimate    {} a key, {} in all (rough)",
+                hms(secs),
+                hms(secs * p.accounts.len() as f64)
+            ));
+            match self.ask("\n[Enter] go on   [e] edit   [m] menu: ")?.as_str() {
+                "e" => continue,
+                "m" => return Err(CANCEL.into()),
+                _ => return Ok(p),
+            }
+        }
+    }
+
+    /// The keystore password, twice. With `check`, once, and it must open that keystore.
+    fn keystore_password(&self, check: Option<&FsPath>) -> Result<Zeroizing<String>, String> {
+        loop {
+            if let Some(ks) = check {
+                let pw = self.hidden("Keystore password of this run: ")?;
+                let json = std::fs::read_to_string(ks).map_err(|e| format!("{}: {e}", ks.display()))?;
+                match Keystore::from_json(&json).and_then(|k| k.decrypt(&pw)) {
+                    Ok(_) => return Ok(pw),
+                    Err(_) => {
+                        self.say("That password does not open the keystores of this run.");
+                        continue;
+                    }
+                }
+            }
+            self.say("\nThe keystore password encrypts each validator's ERC-8519 keystore. Use 16 or more characters.");
+            let a = self.hidden("Keystore password: ")?;
+            if a.chars().count() < 8 {
+                self.say("Too short: at least 8 characters.");
+                continue;
+            }
+            let b = self.hidden("Again: ")?;
+            if a != b {
+                self.say("The two entries differ.");
+                continue;
+            }
+            if pqkeygen_core::keystore::encode_password(&a).len() < 12 {
+                self.say("Note: ERC-8519 asks for a password with 128 bits of entropy; this one is short.");
+            }
+            return Ok(a);
+        }
+    }
+
+    /// Screen 4, new mnemonic: 24 English words shown, then the whole mnemonic typed back.
+    fn mnemonic_new(&self) -> Result<Secret, String> {
+        let mut entropy = Zeroizing::new((self.entropy)()?);
+        let phrase = derive::english_mnemonic(&entropy);
+        *entropy = [0; 32];
+        'show: loop {
+            self.screen("new mnemonic");
+            self.say("Your new mnemonic. Write the 24 words on paper, in order, and check each one.");
+            self.say("Anyone who sees them can rebuild your keys. Nobody else may see this screen.\n");
+            self.say(&grid(&phrase));
+            self.ask("[Enter] when the words are written down: ")?;
+            self.term.clear();
+            for _ in 0..3 {
+                self.say("Type the whole mnemonic from your paper, words separated by spaces. The input is hidden.");
+                let typed = self.hidden("Mnemonic: ")?;
+                let diff = words::differences(&phrase, &typed);
+                if diff.is_empty() {
+                    let m = Mnemonic::parse(&phrase, Some(MnemonicLanguage::English)).map_err(|e| e.to_string())?;
+                    self.say("The mnemonic matches.");
+                    return Ok(Secret {
+                        seed: m.to_seed(""),
+                        languages: vec![MnemonicLanguage::English],
+                        passphrase: false,
+                    });
+                }
+                let list: Vec<String> = diff.iter().map(|d| d.to_string()).collect();
+                self.say(&format!(
+                    "Words {} do not match. Correct the paper if a word on it is wrong.",
+                    list.join(", ")
+                ));
+                if self.ask("[Enter] type again   [s] show the words again: ")? == "s" {
+                    continue 'show;
+                }
+            }
+            self.say("Three wrong entries: the words are shown again.");
+            self.ask("[Enter]: ")?;
+        }
+    }
+
+    /// Screen 4, existing mnemonic: any BIP-39 word list, language detected and confirmed; then the passphrase.
+    fn mnemonic_existing(&self, ask_passphrase: bool) -> Result<Secret, String> {
+        let m = loop {
+            self.say("\nType your mnemonic, words separated by spaces. Any of the 10 BIP-39 word lists; accents may");
+            self.say("be left out. The input is hidden.");
+            let typed = self.hidden("Mnemonic: ")?;
+            let m = match words::parse_typed(&typed) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.say(&format!("Not a valid mnemonic: {e}"));
+                    continue;
+                }
+            };
+            let names: Vec<&str> = m.languages().iter().map(|l| l.name()).collect();
+            let what = if names.len() == 1 {
+                format!("language {}", names[0])
+            } else {
+                format!("valid in {} (the key is the same)", names.join(" and "))
+            };
+            if self.ask(&format!("Mnemonic accepted: {what}. Right? [Y/n]: "))?.to_lowercase().starts_with('n') {
+                continue;
+            }
+            break m;
+        };
+        let passphrase = if ask_passphrase {
+            loop {
+                self.say("BIP-39 passphrase: most mnemonics have none. [Enter] for none.");
+                let a = self.hidden("Passphrase: ")?;
+                if a.is_empty() {
+                    break a;
+                }
+                if self.hidden("Again: ")? == a {
+                    break a;
+                }
+                self.say("The two entries differ.");
+            }
+        } else {
+            Zeroizing::new(String::new())
+        };
+        Ok(Secret {
+            seed: m.to_seed(&passphrase),
+            languages: m.languages().to_vec(),
+            passphrase: !passphrase.is_empty(),
+        })
+    }
+
+    /// Picks a disk. `prefer` marks disks whose label fits; disks that appeared after `before` are marked new.
+    fn pick_disk(&self, what: &str, exclude: Option<&str>, before: &[String]) -> Result<Disk, String> {
+        loop {
+            let disks: Vec<Disk> = self.host.disks().into_iter().filter(|d| Some(d.name.as_str()) != exclude).collect();
+            if disks.is_empty() {
+                if self
+                    .ask(&format!("No disk found. Insert the {what} USB, wait a moment, then [Enter] ([m] menu): "))?
+                    == "m"
+                {
+                    return Err(CANCEL.into());
+                }
+                continue;
+            }
+            let new: Vec<usize> =
+                disks.iter().enumerate().filter(|(_, d)| !before.contains(&d.name)).map(|(i, _)| i).collect();
+            self.say(&format!("\nDisks for the {what} USB:"));
+            for (i, d) in disks.iter().enumerate() {
+                self.say(&format!("  {}  {}{}", i + 1, d.describe(), if new.contains(&i) { "  NEW" } else { "" }));
+            }
+            let default = match (new.as_slice(), disks.len()) {
+                ([i], _) => Some(*i),
+                (_, 1) => Some(0),
+                _ => None,
+            };
+            let prompt = match default {
+                Some(i) => format!("Disk number [{}] ([r] list again, [m] menu): ", i + 1),
+                None => "Disk number ([r] list again, [m] menu): ".into(),
+            };
+            let a = self.ask(&prompt)?;
+            let pick = match a.as_str() {
+                "m" => return Err(CANCEL.into()),
+                "r" => continue,
+                "" => default,
+                n => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&i| i < disks.len()),
+            };
+            if let Some(i) = pick {
+                return Ok(disks[i].clone());
+            }
+        }
+    }
+
+    fn disk_names(&self) -> Vec<String> {
+        self.host.disks().into_iter().map(|d| d.name).collect()
+    }
+
+    fn confirm_erase(&self, d: &Disk) -> Result<(), String> {
+        self.say(&format!("\nALL DATA ON {} ({}, {}) WILL BE ERASED.", d.name, human_bytes(d.bytes), d.model));
+        if !d.usb {
+            self.say(&format!("WARNING: {} is not a USB disk. It may be a disk inside this computer.", d.name));
+        }
+        if self.ask("Type ERASE to go on: ")? != "ERASE" {
+            return Err(CANCEL.into());
+        }
+        Ok(())
+    }
+
+    /// Screen 5, keystore USB: picked, erased, LUKS2 with a new passphrase, mounted.
+    fn new_keystore_usb(&self) -> Result<(Disk, PathBuf), String> {
+        self.screen("KEYSTORE USB");
+        let before = self.disk_names();
+        self.say("Insert the KEYSTORE USB stick. It will be erased and encrypted (LUKS2). It holds the keystores,");
+        self.say("the checkpoints and the run record, so a run cut by a power loss can go on.");
+        self.ask("[Enter] when it is in: ")?;
+        let d = self.pick_disk("KEYSTORE", None, &before)?;
+        self.confirm_erase(&d)?;
+        let pass = loop {
+            self.say("\nThe LUKS passphrase opens the KEYSTORE USB. Keep it apart from the stick.");
+            let a = self.hidden("LUKS passphrase: ")?;
+            if a.chars().count() < 8 {
+                self.say("Too short: at least 8 characters.");
+                continue;
+            }
+            if self.hidden("Again: ")? == a {
+                break a;
+            }
+            self.say("The two entries differ.");
+        };
+        self.say("Erasing and encrypting (the key derivation takes a few seconds)...");
+        let root = self.host.format_keystore(&d, &pass)?;
+        self.say(&format!("KEYSTORE USB ready: {} (LUKS2, label {KEYSTORE_LABEL}).", d.name));
+        Ok((d, root))
+    }
+
+    fn open_keystore_usb(&self, read_only: bool) -> Result<(Disk, PathBuf), String> {
+        self.screen("KEYSTORE USB");
+        let before = self.disk_names();
+        self.say("Insert the KEYSTORE USB stick.");
+        self.ask("[Enter] when it is in: ")?;
+        let d = self.pick_disk("KEYSTORE", None, &before)?;
+        if d.luks.is_none() {
+            return Err(format!("{} has no LUKS header: not a KEYSTORE USB", d.name));
+        }
+        for _ in 0..3 {
+            let pass = self.hidden("LUKS passphrase: ")?;
+            match self.host.open_keystore(&d, &pass, read_only) {
+                Ok(root) => return Ok((d, root)),
+                Err(e) => self.say(&format!("Cannot open it: {e}")),
+            }
+        }
+        Err("three wrong passphrases".into())
+    }
+
+    /// Screen 5, public USB: erased and FAT32, or an existing PQPUBLIC one when `keep_existing`.
+    fn public_usb(&self, keystore: &Disk, keep_existing: bool) -> Result<PathBuf, String> {
+        self.screen("PUBLIC USB");
+        let before = self.disk_names();
+        self.say("Insert the PUBLIC USB stick. It gets the public keys, the manifests and the SHA256SUMS. Leave the");
+        self.say("KEYSTORE USB in.");
+        self.ask("[Enter] when it is in: ")?;
+        let d = self.pick_disk("PUBLIC", Some(&keystore.name), &before)?;
+        if keep_existing && d.fat.as_deref() == Some(PUBLIC_LABEL) {
+            self.say(&format!("{} is a PUBLIC USB of the station; it is kept and completed.", d.name));
+            return self.host.open_public(&d, false);
+        }
+        self.confirm_erase(&d)?;
+        let root = self.host.format_public(&d)?;
+        self.say(&format!("PUBLIC USB ready: {} (FAT32, label {PUBLIC_LABEL}).", d.name));
+        Ok(root)
+    }
+
+    fn iso_hash(&self) -> Option<String> {
+        self.checks.as_ref().and_then(|c| c.iso.as_ref().ok()).map(|i| i.0.clone())
+    }
+
+    fn create(&mut self, mode: Mode) -> Result<Next, String> {
+        let p = self.details(None)?;
+        let password = self.keystore_password(None)?;
+        let secret = match mode {
+            Mode::New => self.mnemonic_new()?,
+            _ => {
+                self.screen("mnemonic");
+                self.mnemonic_existing(true)?
+            }
+        };
+        let (ks_disk, ks_root) = self.new_keystore_usb()?;
+        let pub_root = self.public_usb(&ks_disk, false)?;
+        let state = State {
+            version: 1,
+            mode,
+            network: p.network,
+            chain_id: p.chain_id,
+            accounts: p.accounts,
+            b: p.b,
+            passes: p.passes,
+            passphrase: secret.passphrase,
+            fingerprint: state::fingerprint(&secret.seed[..]),
+            languages: secret.languages.iter().map(|l| l.name().to_string()).collect(),
+            expected: Vec::new(),
+            iso_sha256: self.iso_hash(),
+            started_unix: now(),
+            finished: false,
+        };
+        state.save(&ks_root)?;
+        self.build(state, &ks_root, Some(&pub_root), &secret, &password)
+    }
+
+    fn recover(&mut self) -> Result<Next, String> {
+        self.screen("recover");
+        let before = self.disk_names();
+        self.say("Insert the earlier PUBLIC USB (it is only read).");
+        self.ask("[Enter] when it is in: ")?;
+        let d = self.pick_disk("earlier PUBLIC", None, &before)?;
+        let root = self.host.open_public(&d, true)?;
+        let manifests = read_manifests(&root.join(KEYS_DIR))?;
+        self.host.close_all()?;
+        let first = manifests.first().ok_or("no manifests under keys/ on that USB")?;
+        let (chain_id, b) = (first.chain_id, first.b);
+        if manifests.iter().any(|m| m.chain_id != chain_id || m.b != b || m.role != 0) {
+            return Err("the manifests differ in chain id, height or role; recover one kind at a time".into());
+        }
+        let expected: Vec<(u32, String)> = manifests.iter().map(|m| (m.account, m.pubkey.clone())).collect();
+        self.say(&format!(
+            "{} validators on {} (chain id {chain_id}), height {b}, indices {}",
+            expected.len(),
+            network_name(chain_id),
+            compact(&expected.iter().map(|e| e.0).collect::<Vec<_>>())
+        ));
+        self.ask("[Enter] go on: ")?;
+        let fixed = Params {
+            network: network_name(chain_id),
+            chain_id,
+            accounts: expected.iter().map(|e| e.0).collect(),
+            b,
+            passes: 2,
+        };
+        let p = self.details(Some(fixed))?;
+        let password = self.keystore_password(None)?;
+        self.screen("mnemonic");
+        let secret = self.mnemonic_existing(true)?;
+        let (_, ks_root) = self.new_keystore_usb()?;
+        let state = State {
+            version: 1,
+            mode: Mode::Recover,
+            network: p.network,
+            chain_id,
+            accounts: p.accounts,
+            b,
+            passes: p.passes,
+            passphrase: secret.passphrase,
+            fingerprint: state::fingerprint(&secret.seed[..]),
+            languages: secret.languages.iter().map(|l| l.name().to_string()).collect(),
+            expected,
+            iso_sha256: self.iso_hash(),
+            started_unix: now(),
+            finished: false,
+        };
+        state.save(&ks_root)?;
+        self.build(state, &ks_root, None, &secret, &password)
+    }
+
+    fn resume(&mut self) -> Result<Next, String> {
+        let (ks_disk, ks_root) = self.open_keystore_usb(false)?;
+        let state = State::load(&ks_root)?.ok_or("no station run on this USB")?;
+        if state.finished {
+            return Err("the run on this USB has finished; use 4 (check a key USB)".into());
+        }
+        let out = ks_root.join(KEYS_DIR);
+        let done = state
+            .accounts
+            .iter()
+            .filter(|&&a| Path::validator(state.chain_id, a).is_ok_and(|p| output::done(&out, &p).is_some()))
+            .count();
+        self.screen("resume");
+        self.say(&format!(
+            "Run found: {} on {} (chain id {}), height {}, {} passes, {} of {} validators done.",
+            match state.mode {
+                Mode::New => "new mnemonic",
+                Mode::Mnemonic => "operator mnemonic",
+                Mode::Recover => "recover",
+            },
+            state.network,
+            state.chain_id,
+            state.b,
+            state.passes,
+            done,
+            state.accounts.len()
+        ));
+        self.say("Type the mnemonic of this run (from the paper, for a new mnemonic too).");
+        let secret = loop {
+            let s = self.mnemonic_existing(state.passphrase)?;
+            if state::fingerprint(&s.seed[..]) == state.fingerprint {
+                break s;
+            }
+            self.say("This mnemonic (or passphrase) is not the one this run started with.");
+        };
+        let existing = state.accounts.iter().find_map(|&a| {
+            let p = Path::validator(state.chain_id, a).ok()?;
+            let f = output::validator_dir(&out, &p).join("keystore.json");
+            f.exists().then_some(f)
+        });
+        let password = self.keystore_password(existing.as_deref())?;
+        let pub_root = match state.mode {
+            Mode::Recover => None,
+            _ => Some(self.public_usb(&ks_disk, true)?),
+        };
+        self.build(state, &ks_root, pub_root.as_deref(), &secret, &password)
+    }
+
+    /// Screen 5 and 6: every key of the run, then the summary.
+    fn build(
+        &mut self,
+        mut state: State,
+        ks_root: &FsPath,
+        pub_root: Option<&FsPath>,
+        secret: &Secret,
+        password: &str,
+    ) -> Result<Next, String> {
+        let speed = self.speed()?;
+        let mounted = |host: &dyn Host| -> Result<(), String> {
+            for dir in std::iter::once(ks_root).chain(pub_root) {
+                if !host.is_mounted(dir) {
+                    return Err(format!("{} is not mounted any more; was a USB disk pulled?", dir.display()));
+                }
+            }
+            Ok(())
+        };
+        mounted(self.host)?;
+        self.screen("building");
+        let out = ks_root.join(KEYS_DIR);
+        let ckpt_dir = ks_root.join(CKPT_DIR);
+        let key_file = ks_root.join(CKPT_KEY);
+        let ckpt_key = if key_file.exists() { CkptKey::from_file(&key_file) } else { CkptKey::create_file(&key_file) }
+            .map_err(|e| e.to_string())?;
+        let backend: Box<dyn SubtreeBackend> = pqkeygen_backend::open(self.spec, 0).map_err(|e| e.to_string())?;
+        self.say(&format!("Backend {}", backend.info()));
+        let ecc_now = ecc::read();
+        let mut c = crate::Common {
+            backend,
+            opts: Options { passes: Some(state.passes), ..Options::default() },
+            out: out.clone(),
+            ckpt_dir,
+            ckpt_key,
+            run: output::RunNotes {
+                ecc: ecc_now,
+                single_pass_accepted_by: (state.passes == 1).then(|| "prompt".to_string()),
+                mnemonic_languages: secret.languages.clone(),
+            },
+            warning: None,
+        };
+        let expected: BTreeMap<u32, String> = state.expected.iter().cloned().collect();
+        let n = state.accounts.len();
+        let progress = Progress::new(self.term, self.host, state.passes, speed.key_secs(state.b, state.passes), n);
+        let mut built = 0;
+        let mut pubkeys = Vec::new();
+        // Each key's empty EIP-8559 file goes next to its keystore, when the chain's root is built in.
+        let gvr = pqkeygen_core::protection::known_genesis_validators_root(state.chain_id);
+        for (i, &a) in state.accounts.iter().enumerate() {
+            let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
+            mounted(self.host)?;
+            progress.start_key(i, &path.to_string());
+            if output::done(&out, &path).is_some() {
+                self.say("   done in an earlier run, skipped");
+                progress.key_done(true);
+            } else {
+                let account_seed = derive::account_seed(&secret.seed[..], &path).map_err(|e| e.to_string())?;
+                let seeds = KeySeeds::from_account_seed(&account_seed);
+                let spec = KeySpec { path, b: state.b };
+                let ks =
+                    |pk: &[u8; 40]| crate::make_keystore(&account_seed, password, pk, &path, Kdf::SCRYPT).map(Some);
+                let say = |line: &str| progress.line(line);
+                crate::build_one(&mut c, &seeds, &spec, &ks, true, gvr.as_ref(), &say)?;
+                progress.key_done(false);
+                built += 1;
+            }
+            let m = output::done(&out, &path).ok_or("manifest unreadable")?;
+            if let Some(want) = expected.get(&a) {
+                if *want != m.pubkey {
+                    return Err(format!(
+                        "{path}: the rebuilt public key {} differs from the earlier PUBLIC USB's {want}. Check the \
+                         mnemonic and passphrase; the keys of that USB do not come from them",
+                        m.pubkey
+                    ));
+                }
+                self.say("   matches the earlier PUBLIC USB");
+            }
+            if let Some(pr) = pub_root {
+                copy_public(&out, pr, &path)?;
+            }
+            pubkeys.push((path, m.pubkey));
+        }
+        c.backend.wipe().map_err(|e| e.to_string())?;
+        let bundle = match pub_root {
+            Some(pr) => {
+                let summary = self.summary_text(&state, &pubkeys);
+                Some(write_sums(pr, &summary)?)
+            }
+            None => None,
+        };
+        state.finished = true;
+        state.save(ks_root)?;
+        let mismatches = progress.mismatches();
+        let elapsed = progress.elapsed();
+        drop(progress);
+        self.done(&state, &pubkeys, built, mismatches, elapsed, bundle.as_deref())
+    }
+
+    fn summary_text(&self, state: &State, pubkeys: &[(Path, String)]) -> String {
+        let mut s = String::new();
+        s.push_str("pqkeygen offline keygen station: public bundle\n");
+        s.push_str(&format!("tool          pqkeygen {}\n", env!("CARGO_PKG_VERSION")));
+        let commit = self.checks.as_ref().map_or("unknown", |c| c.commit.as_str());
+        s.push_str(&format!("commit        {commit}\n"));
+        s.push_str(&format!("leanvm        {}\n", output::LEANVM_DESCRIBE));
+        s.push_str(&format!("iso sha256    {}\n", state.iso_sha256.as_deref().unwrap_or("unknown")));
+        s.push_str(&format!("network       {} (chain id {})\n", state.network, state.chain_id));
+        s.push_str(&format!("key height    {}{}\n", state.b, if state.b < 32 { " (trial key, pruned)" } else { "" }));
+        s.push_str(&format!("passes        {}\n", state.passes));
+        s.push_str(&format!("mnemonic      {}\n", state.languages.join("|")));
+        s.push_str("validators\n");
+        for (p, k) in pubkeys {
+            s.push_str(&format!("  {p}  {k}\n"));
+        }
+        s
+    }
+
+    /// Screen 6.
+    fn done(
+        &self,
+        state: &State,
+        pubkeys: &[(Path, String)],
+        built: usize,
+        mismatches: usize,
+        elapsed: f64,
+        bundle: Option<&str>,
+    ) -> Result<Next, String> {
+        self.screen("done");
+        self.say(&format!(
+            "DONE: {} validator keys on {} ({} built in this run, {} mismatches fixed, {}).",
+            pubkeys.len(),
+            state.network,
+            built,
+            mismatches,
+            hms(elapsed)
+        ));
+        for (p, k) in pubkeys {
+            self.say(&format!("  {p}  {}...{}", &k[..16], &k[k.len() - 8..]));
+        }
+        match bundle {
+            Some(h) => {
+                self.say("\nPublic bundle sha256 (sha256 of SHA256SUMS on the PUBLIC USB). Write it down:");
+                self.say(&grouped(h));
+            }
+            None => self.say("\nEvery rebuilt key matches the earlier PUBLIC USB."),
+        }
+        self.ask("\n[Enter] eject the USB disks: ")?;
+        self.host.close_all()?;
+        self.say("Both USB disks are closed. Remove them and store them apart.");
+        match self.ask("[Enter] power off   [m] menu: ")?.as_str() {
+            "m" => Ok(Next::Menu),
+            _ => Ok(Next::PowerOff),
+        }
+    }
+
+    /// Menu 4: opens the KEYSTORE USB read-only and checks every key; then, if given, the PUBLIC USB.
+    fn check_usb(&mut self) -> Result<Next, String> {
+        let (ks_disk, ks_root) = self.open_keystore_usb(true)?;
+        let out = ks_root.join(KEYS_DIR);
+        let manifests = read_manifests(&out)?;
+        if manifests.is_empty() {
+            return Err("no keys on this USB".into());
+        }
+        if let Ok(Some(s)) = State::load(&ks_root) {
+            self.say(&format!(
+                "Run record: {} validators on {}, {}.",
+                s.accounts.len(),
+                s.network,
+                if s.finished { "finished" } else { "NOT finished (use 5 to resume)" }
+            ));
+        }
+        let with_keystore = manifests.iter().any(|m| m.keystore.is_some());
+        let password = if with_keystore { Some(self.hidden("Keystore password: ")?) } else { None };
+        let mut bad = 0;
+        for m in &manifests {
+            let path = Path::validator(m.chain_id, m.account).map_err(|e| e.to_string())?;
+            let dir = output::validator_dir(&out, &path);
+            let mut problems = Vec::new();
+            if let Err(e) = output::check_bundle(&dir, m) {
+                problems.push(e.to_string());
+            }
+            if let (Some(name), Some(pw)) = (&m.keystore, &password) {
+                match std::fs::read_to_string(dir.join(name))
+                    .map_err(|e| e.to_string())
+                    .and_then(|j| Keystore::from_json(&j).map_err(|e| e.to_string()))
+                {
+                    Ok(ks) if ks.pubkey != m.pubkey => {
+                        problems.push("keystore pubkey differs from the manifest".into())
+                    }
+                    Ok(ks) => {
+                        if ks.decrypt(pw).is_err() {
+                            problems.push("the password does not open the keystore".into());
+                        }
+                    }
+                    Err(e) => problems.push(format!("keystore: {e}")),
+                }
+            } else if m.keystore.is_none() {
+                problems.push("no keystore".into());
+            }
+            if problems.is_empty() {
+                self.say(&format!("  OK    {path}  {}...", &m.pubkey[..16]));
+            } else {
+                bad += 1;
+                self.say(&format!("  FAIL  {path}: {}", problems.join("; ")));
+            }
+        }
+        self.say(&format!("\nKEYSTORE USB: {} keys, {} with problems.", manifests.len(), bad));
+        if self.ask("\nCompare with the PUBLIC USB too? [Enter] yes   [s] skip: ")? != "s" {
+            let before = self.disk_names();
+            self.say("Insert the PUBLIC USB (it is only read); leave the KEYSTORE USB in.");
+            self.ask("[Enter] when it is in: ")?;
+            let d = self.pick_disk("PUBLIC", Some(&ks_disk.name), &before)?;
+            let pr = self.host.open_public(&d, true)?;
+            match verify_sums(&pr) {
+                Ok(h) => {
+                    self.say("SHA256SUMS: every file matches. Public bundle sha256:");
+                    self.say(&grouped(&h));
+                }
+                Err(e) => {
+                    bad += 1;
+                    self.say(&format!("SHA256SUMS: FAIL: {e}"));
+                }
+            }
+            let public = read_manifests(&pr.join(KEYS_DIR))?;
+            for m in &manifests {
+                match public.iter().find(|p| p.path == m.path) {
+                    Some(p) if p.pubkey == m.pubkey => {}
+                    Some(_) => {
+                        bad += 1;
+                        self.say(&format!("  FAIL  {}: the public key differs", m.path));
+                    }
+                    None => {
+                        bad += 1;
+                        self.say(&format!("  FAIL  {}: missing on the PUBLIC USB", m.path));
+                    }
+                }
+            }
+        }
+        self.host.close_all()?;
+        self.say(&format!("\nCheck {}. The USB disks are closed.", if bad == 0 { "PASSED" } else { "FAILED" }));
+        self.ask("[Enter] back to the menu: ")?;
+        Ok(Next::Menu)
+    }
+}
+
+fn grid(phrase: &str) -> Zeroizing<String> {
+    words::grid(phrase)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `0-4, 7, 9-10`.
+fn compact(v: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+            j += 1;
+        }
+        parts.push(if i == j { v[i].to_string() } else { format!("{}-{}", v[i], v[j]) });
+        i = j + 1;
+    }
+    parts.join(", ")
+}
+
+/// Every `keys/*/manifest.json` under `dir`, sorted by account. A missing directory is an empty list.
+fn read_manifests(dir: &FsPath) -> Result<Vec<output::Manifest>, String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
+    let mut v = Vec::new();
+    for e in entries.filter_map(|e| e.ok()) {
+        let f = e.path().join("manifest.json");
+        if let Ok(b) = std::fs::read(&f) {
+            v.push(output::Manifest::from_json(&b).map_err(|e| format!("{}: {e}", f.display()))?);
+        }
+    }
+    v.sort_by_key(|m| (m.chain_id, m.account));
+    Ok(v)
+}
+
+/// Writes `bytes` and syncs. No chmod: the PUBLIC USB is FAT.
+fn write_synced(path: &FsPath, bytes: &[u8]) -> Result<(), String> {
+    let mut f = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The public files of one validator to the PUBLIC USB, then checked against its manifest there.
+fn copy_public(out: &FsPath, pub_root: &FsPath, path: &Path) -> Result<(), String> {
+    let src = output::validator_dir(out, path);
+    let dst = output::validator_dir(&pub_root.join(KEYS_DIR), path);
+    std::fs::create_dir_all(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for name in ["xmss.cache", "vrf.cache", "keystore.treecache", "manifest.json"] {
+        let s = src.join(name);
+        if s.exists() {
+            let bytes = std::fs::read(&s).map_err(|e| format!("{}: {e}", s.display()))?;
+            write_synced(&dst.join(name), &bytes)?;
+        }
+    }
+    let m = output::done(&pub_root.join(KEYS_DIR), path).ok_or("manifest unreadable on the PUBLIC USB")?;
+    output::check_bundle(&dst, &m).map_err(|e| format!("PUBLIC USB: {e}"))
+}
+
+/// Every file under `root/keys` and the summary, as `sha256  relative/path` lines, sorted.
+fn sums_lines(root: &FsPath) -> Result<String, String> {
+    fn walk(root: &FsPath, dir: &FsPath, v: &mut Vec<String>) -> Result<(), String> {
+        for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            if p.is_dir() {
+                walk(root, &p, v)?;
+            } else {
+                let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let rel = p.strip_prefix(root).expect("under root").to_string_lossy().into_owned();
+                v.push(format!("{}  {rel}", output::sha256_hex(&bytes)));
+            }
+        }
+        Ok(())
+    }
+    let mut v = Vec::new();
+    walk(root, &root.join(KEYS_DIR), &mut v)?;
+    let summary = std::fs::read(root.join(SUMMARY_FILE)).map_err(|e| format!("{SUMMARY_FILE}: {e}"))?;
+    v.push(format!("{}  {SUMMARY_FILE}", output::sha256_hex(&summary)));
+    v.sort_by(|a, b| a[66..].cmp(&b[66..]));
+    Ok(v.iter().map(|l| format!("{l}\n")).collect())
+}
+
+/// Writes the summary and SHA256SUMS; returns sha256 of SHA256SUMS, the hash the operator writes down.
+fn write_sums(root: &FsPath, summary: &str) -> Result<String, String> {
+    write_synced(&root.join(SUMMARY_FILE), summary.as_bytes())?;
+    let sums = sums_lines(root)?;
+    write_synced(&root.join(SUMS_FILE), sums.as_bytes())?;
+    Ok(output::sha256_hex(sums.as_bytes()))
+}
+
+/// Checks SHA256SUMS against the files; returns its sha256.
+fn verify_sums(root: &FsPath) -> Result<String, String> {
+    let have = std::fs::read_to_string(root.join(SUMS_FILE)).map_err(|e| format!("{SUMS_FILE}: {e}"))?;
+    let now = sums_lines(root)?;
+    if have != now {
+        return Err("the files differ from SHA256SUMS".into());
+    }
+    Ok(output::sha256_hex(have.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests;

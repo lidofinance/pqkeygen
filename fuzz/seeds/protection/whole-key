@@ -1,0 +1,1 @@
+{"metadata": {"interchange_format_version": "6", "genesis_validators_root": "0x1111111111111111111111111111111111111111111111111111111111111111"}, "data": [{"pubkey": "0x22222222222222222222222222222222222222222222222222222222222222222222222222222222", "used_leaf_ranges": [{"first": "0", "last": "4294967295"}], "signed_blocks": [], "signed_attestations": []}]}

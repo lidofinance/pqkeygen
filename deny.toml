@@ -1,0 +1,50 @@
+# cargo deny check: advisories, licences, banned crates and sources.
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+
+# The vendored leanVM manifests have no licence field. These are the CRC-32 hashes of upstream's licence files.
+[[licenses.clarify]]
+crate = "keccak256"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENSE-APACHE", hash = 0xde1187fd },
+    { path = "../../LICENSE-MIT", hash = 0xcdd17e32 },
+]
+
+[[licenses.clarify]]
+crate = "lean_vrf"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENSE-APACHE", hash = 0xde1187fd },
+    { path = "../../LICENSE-MIT", hash = 0xcdd17e32 },
+]
+
+[[licenses.clarify]]
+crate = "lean_xmss"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENSE-APACHE", hash = 0xde1187fd },
+    { path = "../../LICENSE-MIT", hash = 0xcdd17e32 },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

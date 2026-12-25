@@ -1,0 +1,3 @@
+# Public test data: the pubkey of the two ERC-8519 test keystores.
+crates/core/tests/keystore.rs:generic-api-key:27
+crates/core/tests/keystore.rs:generic-api-key:48

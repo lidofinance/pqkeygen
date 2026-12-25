@@ -1,0 +1,56 @@
+# The unsafe code under AddressSanitizer and Miri (ci/memory.sh; README,
+# Fuzzing and memory checks, says what they reach). Runs nightly and by
+# hand. The nightly Rust (ci/nightly.env) is for this workflow and
+# fuzz-nightly only.
+name: memory-nightly
+
+on:
+  schedule:
+    - cron: "13 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  asan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: . ci/nightly.env && rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - run: ci/memory.sh asan
+
+  # Mesa's llvmpipe runs the Vulkan shaders on the CPU.
+  asan-vulkan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools libvulkan1 mesa-vulkan-drivers
+      - run: . ci/nightly.env && rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - run: ci/memory.sh vulkan
+
+  miri:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: . ci/nightly.env && rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src --component miri
+      - run: ci/memory.sh miri

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runs inside the image after the packages are installed.
+set -eu
+
+# The kernel's initramfs is the root file system: the kernel runs /init.
+ln -sf usr/lib/systemd/systemd /init
+
+# No swap of any kind, no network services, no timers that expect a network. No login prompts: the station
+# menu owns tty1 and ttyS0, and the other consoles stay without a getty.
+for u in swap.target systemd-networkd.service systemd-networkd.socket systemd-resolved.service \
+         systemd-timesyncd.service systemd-networkd-wait-online.service getty@.service serial-getty@.service \
+         getty.target console-getty.service; do
+    ln -sf /dev/null "/etc/systemd/system/$u"
+done
+mkdir -p /etc/systemd/system/multi-user.target.wants
+for tty in tty1 ttyS0; do
+    ln -sf /usr/lib/systemd/system/pqkeygen-station@.service \
+        "/etc/systemd/system/multi-user.target.wants/pqkeygen-station@$tty.service"
+done
+
+# The nvidia variant's kernel modules (in-container.sh says why they come this way).
+if [ -d /var/cache/pqkeygen-debs ]; then
+    dpkg -i /var/cache/pqkeygen-debs/*.deb
+    rm -rf /var/cache/pqkeygen-debs /usr/lib/modules/kernel
+fi
+
+# Leave out network, wireless, Bluetooth and other drivers the station does not need. The GPU drivers of the
+# kernel have no firmware in this image (no linux-firmware), so they go too; the nvidia variant brings its own
+# modules and firmware.
+for k in /usr/lib/modules/*; do
+    for d in drivers/net drivers/bluetooth drivers/infiniband drivers/nfc drivers/firewire drivers/isdn \
+             drivers/media drivers/staging drivers/iio drivers/gpu/drm/amd drivers/gpu/drm/nouveau \
+             drivers/gpu/drm/i915 drivers/gpu/drm/xe drivers/gpu/drm/radeon sound \
+             net/wireless net/mac80211 net/bluetooth net/nfc net/can net/sunrpc net/ceph; do
+        rm -rf "$k/kernel/$d"
+    done
+    depmod -a "$(basename "$k")"
+done

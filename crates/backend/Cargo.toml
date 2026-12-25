@@ -1,0 +1,47 @@
+[package]
+name = "pqkeygen-backend"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+build = "build.rs"
+# Lets the CLI's build script read the rpath the sycl and hip builds need (DEP_PQKEYGEN_BACKEND_*).
+links = "pqkeygen_backend"
+
+[features]
+default = []
+# NVIDIA CUDA. Building needs nvcc: CUDA_HOME (default /usr/local/cuda), PQKEYGEN_CUDA_ARCH (default sm_75 to
+# sm_120 SASS plus compute_120 PTX; see build.rs).
+cuda = []
+# Vulkan compute, any vendor with shaderInt64. Building needs glslangValidator (GLSLANG_VALIDATOR or PATH).
+vulkan = ["dep:ash"]
+# AMD HIP, from the CUDA kernel source. Building needs hipcc: ROCM_PATH (default /opt/rocm), PQKEYGEN_HIP_ARCH
+# (default: three gfx targets, the four generic ISAs and amdgcnspirv; see README); PQKEYGEN_HIP_PLATFORM=nvidia builds it for NVIDIA through HIP instead.
+hip = []
+# SYCL 2020. Building needs DPC++: DPCPP_HOME (default /opt/dpcpp), PQKEYGEN_SYCL_TARGETS (default spir64).
+sycl = []
+# Apple Metal, macOS only (elsewhere the feature builds nothing). The kernel source is compiled at run time by the
+# Metal framework, so building needs no Xcode tools. PQKEYGEN_METAL_PRECOMPILE=1 at build time embeds a .metallib
+# from xcrun metal instead, if xcrun has it (build.rs).
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:dispatch2"]
+
+[dependencies]
+lean_xmss.workspace = true
+lean_vrf.workspace = true
+keccak256.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.3", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+objc2-metal = { version = "0.3.2", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
+
+[dev-dependencies]
+getrandom.workspace = true
+
+[[test]]
+name = "vulkan_main"
+harness = false

@@ -1,0 +1,51 @@
+# Every fuzz target (fuzz/), three minutes each from its seeds. Runs
+# nightly and by hand; pull requests do not fuzz. On a failure the logs
+# and the failing inputs are uploaded as an artifact. The nightly Rust
+# (ci/nightly.env) is for this workflow and memory-nightly only.
+name: fuzz-nightly
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  fuzz:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: . ci/nightly.env && rustup toolchain install "$NIGHTLY" --profile minimal
+      - name: cargo-fuzz
+        env:
+          VERSION: "0.13.2"
+          SHA256: b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/cargo-fuzz.tgz" "https://github.com/rust-fuzz/cargo-fuzz/releases/download/$VERSION/cargo-fuzz-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/cargo-fuzz.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-fuzz.tgz" -C "$RUNNER_TEMP/bin" cargo-fuzz
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: |
+          set -o pipefail
+          ci/fuzz.sh 180 2>&1 | tee fuzz.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: fuzz-nightly
+          path: |
+            fuzz.log
+            fuzz/artifacts/

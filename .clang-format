@@ -1,0 +1,11 @@
+# The GPU kernels in crates/backend: CUDA/HIP, SYCL and Metal (ci/lint.sh). Not the Vulkan shader: clang-format has
+# no GLSL.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 120
+AlignEscapedNewlines: Left
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+AttributeMacros: [__launch_bounds__]
+ReflowComments: Never
+SortIncludes: Never

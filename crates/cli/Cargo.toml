@@ -1,0 +1,28 @@
+[package]
+name = "pqkeygen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+cuda = ["pqkeygen-backend/cuda"]
+vulkan = ["pqkeygen-backend/vulkan"]
+hip = ["pqkeygen-backend/hip"]
+sycl = ["pqkeygen-backend/sycl"]
+metal = ["pqkeygen-backend/metal"]
+
+[dependencies]
+pqkeygen-core.workspace = true
+pqkeygen-backend.workspace = true
+zeroize.workspace = true
+libc.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+unicode-normalization.workspace = true
+lean_xmss.workspace = true
+lean_vrf.workspace = true

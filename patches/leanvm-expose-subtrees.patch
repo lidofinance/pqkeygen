@@ -1,0 +1,218 @@
+From 627b0d85977e88e0d9776bb79cd1ca6613203f25 Mon Sep 17 00:00:00 2001
+From: cnupy <38653063+cnupy@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:14:16 +0000
+Subject: [PATCH] feat(lean_xmss, lean_vrf): expose the subtree code under
+ internals
+
+A key generator that builds the cached layer of a key in parts (one node per thread or GPU call, then a fold)
+needs the subtree code key generation already uses, so its nodes are the ones from_cache_bytes loads.
+
+lean_xmss::internals now re-exports CACHED_LEVEL, subtree and surrogate from the tree module: visibility only.
+lean_vrf gets an internals module with subtrees, surrogate and layer, each a one-line call of the private
+function, so the crate root's API does not change.
+
+Tests: the exposed functions give each node of the cache of pruned keys, its bytes, and the root.
+---
+ crates/lean_vrf/src/lib.rs                    | 30 +++++++++++++
+ crates/lean_vrf/tests/lean_vrf.rs             | 31 +++++++++++++
+ crates/lean_xmss/src/lib.rs                   |  8 ++--
+ crates/lean_xmss/src/tree.rs                  |  6 +--
+ crates/lean_xmss/tests/lean_xmss/internals.rs | 43 +++++++++++++++++++
+ crates/lean_xmss/tests/lean_xmss/main.rs      |  1 +
+ 6 files changed, 113 insertions(+), 6 deletions(-)
+ create mode 100644 crates/lean_xmss/tests/lean_xmss/internals.rs
+
+diff --git a/crates/lean_vrf/src/lib.rs b/crates/lean_vrf/src/lib.rs
+index 4d391ce570..8bf3bc657f 100644
+--- a/crates/lean_vrf/src/lib.rs
++++ b/crates/lean_vrf/src/lib.rs
+@@ -202,6 +202,36 @@ impl VrfKey {
+     }
+ }
+ 
++/// The tree's building blocks, for tools that build a key's cached layer in parts. Not the API: that is the crate
++/// root.
++pub mod internals {
++    use std::ops::Range;
++
++    use crate::VrfValue;
++
++    /// The secrets of the slots `below` and the levels of the subtrees of height `height` over them, from the leaves
++    /// up. A node above no slot of `range` is its surrogate. [`VrfKey::pruned`](crate::VrfKey::pruned) takes its
++    /// cached layer from the top levels.
++    pub fn subtrees(
++        seed: &[u8; 32],
++        range: &Range<u64>,
++        below: Range<u64>,
++        height: usize,
++    ) -> (Vec<VrfValue>, Vec<Vec<VrfValue>>) {
++        crate::subtrees(seed, range, below, height)
++    }
++
++    /// The surrogate of the subtree at height `level` and index `index`.
++    pub fn surrogate(seed: &[u8; 32], level: usize, index: u64) -> VrfValue {
++        crate::surrogate(seed, level, index)
++    }
++
++    /// The cached layer's height and its first and last node index, for `slots` (end exclusive) not empty.
++    pub fn layer(slots: &Range<u64>) -> (usize, u64, u64) {
++        crate::layer(slots)
++    }
++}
++
+ /// The secrets of the slots `below` and the levels of the subtrees of height `height` over them, from
+ /// the leaves up, each level hashed in one batch. A node above no slot of `range` is its surrogate.
+ fn subtrees(
+diff --git a/crates/lean_vrf/tests/lean_vrf.rs b/crates/lean_vrf/tests/lean_vrf.rs
+index 2bf6c39b5b..0f170bc25a 100644
+--- a/crates/lean_vrf/tests/lean_vrf.rs
++++ b/crates/lean_vrf/tests/lean_vrf.rs
+@@ -177,6 +177,37 @@ fn vrf_cache_bytes() {
+     }
+ }
+ 
++/// For each range, `internals::subtrees` gives each node of the cache of `VrfKey::pruned` at the height
++/// `internals::layer` gives, the bytes are the cache's, and `internals::surrogate` folds them to the root.
++#[test]
++fn internals_build_the_cache_and_root() {
++    for slots in RANGES {
++        let key = VrfKey::pruned(seed(), slots.clone()).unwrap();
++        let range = u64::from(*slots.start())..u64::from(*slots.end()) + 1;
++        let (level, mut first, last) = internals::layer(&range);
++        let mut nodes: Vec<VrfValue> = (first..=last)
++            .map(|j| internals::subtrees(&seed(), &range, j << level..(j + 1) << level, level).1[level][0])
++            .collect();
++        let bytes = [
++            &slots.start().to_le_bytes()[..],
++            &slots.end().to_le_bytes(),
++            nodes.as_flattened(),
++        ]
++        .concat();
++        assert_eq!(bytes, key.cache_to_bytes(), "{slots:?}");
++        for z in level..VRF_TREE_DEPTH {
++            let child = |j: u64| match nodes.get(j.wrapping_sub(first) as usize) {
++                Some(node) => *node,
++                None => internals::surrogate(&seed(), z, j),
++            };
++            let up = (first / 2..=(first + nodes.len() as u64 - 1) / 2)
++                .map(|j| Spec::shake40(&[&child(2 * j), &child(2 * j + 1)]));
++            (nodes, first) = (up.collect(), first / 2);
++        }
++        assert_eq!(nodes, [key.root()], "{slots:?}");
++    }
++}
++
+ /// `VrfKey::new`'s root is the full tree's, as [`Spec`] computes it. Slow: it hashes every slot of the
+ /// tree, twice.
+ #[test]
+diff --git a/crates/lean_xmss/src/lib.rs b/crates/lean_xmss/src/lib.rs
+index 0b4ecdde92..64879bc44d 100644
+--- a/crates/lean_xmss/src/lib.rs
++++ b/crates/lean_xmss/src/lib.rs
+@@ -69,11 +69,13 @@ pub(crate) const LEAF_INDEX_SIZE: usize = size_of::<LeafIndex>();
+ /// then the path.
+ pub const SIG_SIZE: usize = LEAF_INDEX_SIZE + RANDOMIZER_LEN + V * N + LOG_LIFETIME * N;
+ 
+-/// The scheme's parameters and building blocks, for the aggregation guest and the tests. Not the API: that is the
+-/// crate root.
++/// The scheme's parameters and building blocks, for the aggregation guest, tools that build a key's tree in parts and
++/// the tests. Not the API: that is the crate root.
+ pub mod internals {
+     pub use crate::hash::*;
+-    pub use crate::tree::{node, node_adrs};
++    pub use crate::tree::{CACHED_LEVEL, node, node_adrs};
++    #[cfg(feature = "std")]
++    pub use crate::tree::{subtree, surrogate};
+     pub use crate::wots::*;
+     use crate::{LOG_LIFETIME, LeanXmssPublicKey, LeanXmssSignature, Randomizer};
+ 
+diff --git a/crates/lean_xmss/src/tree.rs b/crates/lean_xmss/src/tree.rs
+index 40b75e725a..3e4f063ff6 100644
+--- a/crates/lean_xmss/src/tree.rs
++++ b/crates/lean_xmss/src/tree.rs
+@@ -4,7 +4,7 @@
+ use crate::*;
+ 
+ /// The lowest level a [`Tree`] stores, whose nodes each have `2^10` leaves under them.
+-pub(crate) const CACHED_LEVEL: usize = 10;
++pub const CACHED_LEVEL: usize = 10;
+ 
+ /// The Merkle node at height `level` and index `j`: `Th(P, ADRSc(TREE, 0, level, j), left | right)`.
+ pub fn node(pp: &PublicParam, level: usize, j: u32, children: &[Digest; 2]) -> Digest {
+@@ -39,7 +39,7 @@ fn node_or_surrogate(pp: &PublicParam, seed: &SecretKey, nodes: &[Digest], first
+ 
+ /// The surrogate node `j` of `level`: the first `n` bytes of SHAKE256 of `P | ADRSc(SURROGATE, 0, level, j) | S`.
+ #[cfg(feature = "std")]
+-fn surrogate(pp: &PublicParam, seed: &SecretKey, level: usize, j: u32) -> Digest {
++pub fn surrogate(pp: &PublicParam, seed: &SecretKey, level: usize, j: u32) -> Digest {
+     let mut out = [[0; N]];
+     secrets(pp, seed, &adrs(ADRS_SURROGATE, 0, level as u32, j), &mut out);
+     out[0]
+@@ -76,7 +76,7 @@ fn cached_nodes(b: u32) -> usize {
+ 
+ /// Levels `0..=CACHED_LEVEL` under the [`CACHED_LEVEL`] node above `leaf`.
+ #[cfg(feature = "std")]
+-pub(crate) fn subtree(pp: &PublicParam, seed: &SecretKey, b: u32, leaf: LeafIndex) -> Vec<Vec<Digest>> {
++pub fn subtree(pp: &PublicParam, seed: &SecretKey, b: u32, leaf: LeafIndex) -> Vec<Vec<Digest>> {
+     let first = above(leaf, CACHED_LEVEL) << CACHED_LEVEL;
+     let base = wots_public_leaves(pp, seed, first, 1 << (b as usize).min(CACHED_LEVEL));
+     levels(pp, seed, first, 0, CACHED_LEVEL, base)
+diff --git a/crates/lean_xmss/tests/lean_xmss/internals.rs b/crates/lean_xmss/tests/lean_xmss/internals.rs
+new file mode 100644
+index 0000000000..5a863e5840
+--- /dev/null
++++ b/crates/lean_xmss/tests/lean_xmss/internals.rs
+@@ -0,0 +1,43 @@
++//! The tree's building blocks in `internals` give the key `pruned` builds: its cache and its root.
++
++use lean_xmss::internals::*;
++use lean_xmss::*;
++
++/// The root over the nodes at [`CACHED_LEVEL`] of the key of `seed` pruned at `b`. On each level, the last real node
++/// of an odd count has a surrogate as its sibling.
++fn root_over(pp: &PublicParam, seed: &SecretKey, cached: &[Digest]) -> Digest {
++    let mut nodes = cached.to_vec();
++    for level in CACHED_LEVEL..LOG_LIFETIME {
++        let child = |j: usize| {
++            nodes
++                .get(j)
++                .copied()
++                .unwrap_or_else(|| surrogate(pp, seed, level, j as u32))
++        };
++        let up = (0..nodes.len().div_ceil(2)).map(|j| node(pp, level + 1, j as u32, &[child(2 * j), child(2 * j + 1)]));
++        nodes = up.collect();
++    }
++    nodes[0]
++}
++
++/// For `b` below, at and above [`CACHED_LEVEL`]: `subtree` gives each node of the cache of `pruned`, its bytes are the
++/// cache's, and `surrogate` and `node` fold them to the public key's root, under which `from_cache_bytes` loads them.
++#[test]
++fn internals_build_the_cache_and_root() {
++    let seed: SecretKey = core::array::from_fn(|i| (5 * i + 1) as u8);
++    for b in [0, 3, 10, 11, 12] {
++        let sk = LeanXmssExpandedSecretKey::pruned(&seed, b).unwrap();
++        let pk = sk.public_key();
++        let last = ((1u64 << b) - 1) as LeafIndex;
++        let (pp, _) = key_values(&seed, &(0..=last));
++        assert_eq!(pp, *pk_public_param(&pk), "b = {b}");
++        let count = 1u32 << b.saturating_sub(CACHED_LEVEL as u32);
++        let cached: Vec<Digest> = (0..count)
++            .map(|j| subtree(&pp, &seed, b, j << CACHED_LEVEL)[CACHED_LEVEL][0])
++            .collect();
++        let bytes = [&0u32.to_le_bytes()[..], &last.to_le_bytes(), cached.as_flattened()].concat();
++        assert_eq!(bytes, sk.cache_to_bytes(), "b = {b}");
++        assert_eq!(root_over(&pp, &seed, &cached), *pk_root(&pk), "b = {b}");
++        assert!(LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &pk, &bytes).is_some());
++    }
++}
+diff --git a/crates/lean_xmss/tests/lean_xmss/main.rs b/crates/lean_xmss/tests/lean_xmss/main.rs
+index 0ed43d67bd..a8e13015d2 100644
+--- a/crates/lean_xmss/tests/lean_xmss/main.rs
++++ b/crates/lean_xmss/tests/lean_xmss/main.rs
+@@ -1 +1,2 @@
++mod internals;
+ mod scheme;
+-- 
+2.43.0
+

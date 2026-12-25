@@ -1,0 +1,2 @@
+# The root file system is the initramfs (rootfs, in RAM). /tmp gets its own tmpfs.
+tmpfs /tmp  tmpfs mode=1777,nosuid,nodev 0 0
