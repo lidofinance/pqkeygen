@@ -26,8 +26,6 @@ trap 'rm -f "$notes"' EXIT
 "$here/notes.sh" "$dist" "$attested" >"$notes"
 prerelease=()
 [[ $tag != *-* ]] || prerelease=(--prerelease)
-# Last, right before the upload.
-if [ -n "$(find "$dist" -iname '*nvidia*')" ]; then "$here/require-private.sh"; fi
 # gh does not look for an existing release when it makes a draft.
 releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name') || die "cannot read the releases"
 if grep -qxF -- "$tag" <<<"$releases"; then die "$tag has a release or a draft already"; fi

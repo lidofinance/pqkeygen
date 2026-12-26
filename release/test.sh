@@ -68,27 +68,6 @@ else:
 GH
 chmod +x "$tmp/bin/gh"
 export PATH=$tmp/bin:$PATH GH_DIR=$tmp/gh GITHUB_REPOSITORY=example/repo
-visibility() { printf '{"visibility": %s}\n' "$1" >"$GH_DIR/repo"; }
-
-echo "== the NVIDIA ISO only in a private repo"
-guard=$repo/release/require-private.sh isos=$repo/ci/iso-variants.sh
-visibility '"private"'
-expect ok private -- "$guard"
-expect ok "private: both ISOs" '["cpu","nvidia"]' -- "$isos"
-visibility '"public"'
-expect fail public "is public" -- "$guard"
-expect ok "public: cpu only" 'isos=["cpu"]' -- "$isos"
-visibility '"internal"'
-expect fail internal "is internal" -- "$guard"
-expect ok "internal: cpu only" 'isos=["cpu"]' -- "$isos"
-visibility null
-expect fail "no visibility in the answer" "gave no visibility" -- "$guard"
-expect fail "no visibility in the answer: no list" -- "$isos"
-visibility '"Private "'
-expect fail "unknown visibility" "gave no visibility" -- "$guard"
-expect fail "API error" "cannot read" -- without "$GH_DIR/repo" "$guard"
-expect fail "API error: no list" "cannot read" -- without "$GH_DIR/repo" "$isos"
-expect fail "no repository name" -- env -u GITHUB_REPOSITORY "$guard"
 
 echo "== the hash comparison"
 compare=$repo/release/compare.sh sums=$tmp/SHA256SUMS
@@ -150,9 +129,6 @@ nv=$tmp/nv
 cp -R "$a" "$nv"
 echo iso >"$nv/pqkeygen-nvidia.iso"
 "$compare" "$nv" "$nv" "$tmp/nvsums" >/dev/null
-visibility '"public"'
-expect fail "draft: NVIDIA ISO, public repo" "is public" -- "$draft" "$tag" "$nv" "$tmp/nvsums" yes
-expect fail "draft: NVIDIA ISO, no answer" "cannot read" -- without "$GH_DIR/repo" "$draft" "$tag" "$nv" "$tmp/nvsums" yes
 echo v0.0.1 >"$GH_DIR/releases"
 expect fail "draft: releases not readable" "cannot read the releases" -- without "$GH_DIR/releases" "$draft" "$tag" "$a" "$sums" yes
 echo "$tag" >>"$GH_DIR/releases"
@@ -163,13 +139,14 @@ touch "$GH_DIR/upload-fails"
 expect fail "draft: the upload fails" "could not make the draft" -- "$draft" "$tag" "$a" "$sums" yes
 expect ok "its partial draft is deleted" -- grep -qx -e "$tag" "$GH_DIR/deleted"
 rm "$GH_DIR/upload-fails"
-expect ok "draft: no NVIDIA file, public repo" -- "$draft" "$tag" "$a" "$sums" yes
+expect ok "draft" -- "$draft" "$tag" "$a" "$sums" yes
 expect ok "it is a draft" -- grep -qx -e --draft "$GH_DIR/created"
-visibility '"private"'
-expect ok "draft: NVIDIA ISO, private repo" -- "$draft" "$tag" "$nv" "$tmp/nvsums" yes
+expect ok "draft: NVIDIA ISO" -- "$draft" "$tag" "$nv" "$tmp/nvsums" yes
 expect ok "it has the ISO" -- grep -q 'pqkeygen-nvidia.iso$' "$GH_DIR/created"
 expect ok "the notes have the status line" "**For Ethereum devnets and testnets, not for mainnet.**" -- "$repo/release/notes.sh" "$a" yes
 expect ok "the notes say there is no attestation" "no build attestation" -- "$repo/release/notes.sh" "$a" no
+expect ok "the notes say where the source is" "apt source --snapshot 2" -- "$repo/release/notes.sh" "$a" yes
+expect ok "the notes name NVIDIA's licence" "NVIDIA's driver licence" -- "$repo/release/notes.sh" "$nv" yes
 
 echo "== the notices of a binary"
 vendor=$tmp/vendor lic=$tmp/licenses

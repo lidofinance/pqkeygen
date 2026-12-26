@@ -5,6 +5,8 @@
 set -euo pipefail
 dist=${1:?} attested=${2:?}
 repo=${GITHUB_REPOSITORY:-lidofinance/pqkeygen}
+snapshot=$(sed -n 's/^Snapshot=//p' "$(dirname "$0")/../iso/mkosi.conf")
+[ -n "$snapshot" ] || { echo "notes: no snapshot in iso/mkosi.conf" >&2; exit 1; }
 cat <<NOTES
 **For Ethereum devnets and testnets, not for mainnet.**
 
@@ -12,8 +14,8 @@ cat <<NOTES
 
 - \`pqkeygen-*-linux-x86_64-VARIANT.tar.gz\`: the binary for one kind of GPU. docs/building.md says what each
   variant needs on the machine that runs it.
-- \`pqkeygen-*-VARIANT.iso\`: the offline keygen station. \`.iso.notices.txt\` has its licences, \`.iso.sources.txt\` its
-  Ubuntu source packages.
+- \`pqkeygen-*-VARIANT.iso\`: the offline keygen station. \`.iso.notices.txt\` has its licences, \`.iso.sources.txt\` the
+  list of its Ubuntu source packages.
 - \`*.spdx.json\`: the SBOM of the file it is named after.
 
 Every archive has its third-party licences in \`THIRD-PARTY-NOTICES.txt\`. The \`cuda\` binary contains NVIDIA's static
@@ -22,8 +24,22 @@ NOTES
 if [ -n "$(find "$dist" -iname '*nvidia*')" ]; then
     cat <<NOTES
 
-The \`nvidia\` ISO contains NVIDIA's driver libraries and firmware. Do not pass it on outside Lido. Delete it from this
-release before the repository becomes public.
+The \`nvidia\` ISO contains NVIDIA's driver libraries and firmware, unmodified and under NVIDIA's driver licence, which is in
+\`.iso.notices.txt\`. It is for NVIDIA GPUs only. That licence does not allow GeForce and Titan cards in data centers.
+NOTES
+fi
+if [ -n "$(find "$dist" -name '*.iso')" ]; then
+    cat <<NOTES
+
+## Source code of the ISOs
+
+The ISOs contain unmodified Ubuntu packages, many of them under the GPL. \`.iso.sources.txt\` lists the source package and
+version of each. Get them from [Ubuntu's snapshot archive](https://snapshot.ubuntu.com/), with \`deb-src\` turned on:
+
+    apt source --snapshot $snapshot --only-source NAME=VERSION
+
+or from \`https://launchpad.net/ubuntu/+source/NAME/VERSION\`. The signed kernel, GRUB and shim are built from the source
+packages \`linux\`, \`grub2\` and \`shim\`.
 NOTES
 fi
 cat <<NOTES

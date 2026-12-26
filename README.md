@@ -45,9 +45,7 @@ For a quick rehearsal, add `--b 20 --pruned`. That makes small trial keys withou
 
 ### 3. Know your files
 
-The folder has the structure and the file names of the
-[EthStaker deposit CLI](https://github.com/ethstaker/ethstaker-deposit-cli), so tools that import its leanXMSS keys find
-what they need in `validator_keys`:
+`validator_keys` has everything that a signer imports, with ERC-8519 keystores and EIP-8559 files:
 
 ```
 keys/
@@ -70,7 +68,7 @@ the run.
 | `keystore-*.treecache`, `keystore-*.vrfcache` | no | stored tree nodes, to load the key without a rebuild |
 | `manifest.json` | no | the finished keys: public keys, file hashes and the checks done |
 
-EthStaker has no `.vrfcache` and no `manifest.json`. Small trial keys have an `.xmsscache` instead of the `.treecache`.
+Small trial keys have an `.xmsscache` instead of the `.treecache`.
 
 The mnemonic, the BIP-39 passphrase, the keystore password and `ckpt.key` are secret too. To add validators later, run
 `generate` with the same mnemonic, the same `--out` and a wider range. Finished keys stay as they are.
@@ -135,7 +133,7 @@ pqkeygen never sends anything itself. After that, import each key into your sign
 |---|---|---|---|---|
 | NVIDIA, RTX 20xx or newer | `cuda` | `cuda` | RTX 5060 Ti | 3.11 s |
 | AMD | `rocm` | `hip` | RX 7700 XT | not run; 2^26 leaves took 15.83 s |
-| Intel GPU | `sycl` | `sycl` | UHD 770 | 124 s |
+| Intel GPU | `sycl` | `sycl` | RTX 5060 Ti, not yet on an Arc card | 3.26 s |
 | Apple GPU | [cargo on the Mac](docs/building.md#build-with-cargo) | `metal` | Apple M1 | 33.20 s |
 | other GPU with Vulkan | `vulkan` | `vulkan` | RTX 5060 Ti, Windows driver | 5.015 s |
 | no GPU | `cpu` | `cpu` | i7-13700, 8 threads | 93 s |

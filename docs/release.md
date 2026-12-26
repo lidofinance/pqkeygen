@@ -23,12 +23,12 @@ If a job fails, no draft exists. If the `draft` job says that it could not delet
 
 | Job | What it does |
 |---|---|
-| `plan` | `release/check-tag.sh`: the tag is `v` plus the version in `Cargo.toml`, annotated, with a signature GitHub has verified, on a commit of `main`. `ci/iso-variants.sh`: the `nvidia` ISO only in a private repo |
+| `plan` | `release/check-tag.sh`: the tag is `v` plus the version in `Cargo.toml`, annotated, with a signature GitHub has verified, on a commit of `main` |
 | `binary` | each of the five variants twice, in lanes a and b: `container/build.sh --notices`, `release/package.sh binary` |
 | `iso` | each ISO twice, from its lane's binary: `iso/build.sh`, `release/package.sh iso`; lane a boots it (`iso/test.sh`) |
 | `compare` | `release/compare.sh`: every file of the two lanes has the same hash, or the release stops; writes `SHA256SUMS` |
 | `attest` | GitHub's build provenance for every file in `SHA256SUMS` |
-| `draft` | `release/draft.sh`: checks the tag, the hashes and, for the `nvidia` ISO, the repo's visibility again, then makes the draft |
+| `draft` | `release/draft.sh`: checks the tag and the hashes again, then makes the draft |
 
 The two lanes run on separate machines, but both are GitHub's. To compare with a build of your own, in a clean checkout
 of the tag:
@@ -45,18 +45,6 @@ of the tag:
   any signature GitHub has verified, so this rule decides who can release.
 - Artifact attestations need no setting. In a private repo they need GitHub Enterprise Cloud. If the `attest` job fails
   for that reason, set the repository variable `ATTESTATIONS` to `off`; the release notes then say there is none.
-
-## Before the repository becomes public
-
-Releases and workflow artifacts that already exist become public with the repository. Delete every one that contains
-the `nvidia` ISO first ([licensing.md](licensing.md)):
-
-    gh release list
-    gh release delete-asset TAG FILE            # each pqkeygen-*-nvidia.iso*
-    gh api --paginate repos/lidofinance/pqkeygen/actions/artifacts --jq '.artifacts[] | "\(.id) \(.name) \(.created_at)"' | grep nvidia
-    gh api -X DELETE repos/lidofinance/pqkeygen/actions/artifacts/ID
-
-Then run both lists again. After the change the workflows leave the `nvidia` ISO out by themselves.
 
 ## Not in a release
 

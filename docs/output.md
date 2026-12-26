@@ -1,6 +1,6 @@
 # Output files
 
-`generate` writes the structure of the EthStaker deposit CLI, with its file names. Directories are 0700 and files 0600.
+`generate` writes these files. Directories are 0700 and files 0600.
 
     <out>/manifest.json
     <out>/validator_keys/keystore-<key>-<time>.json
@@ -10,7 +10,7 @@
     <out>/pq_registrations/pq_registration_data-<time>.json       (from register)
 
 `<key>` is `m_5326_3600_<chain id>_0_<index>`, the derivation path. `<time>` is the unix time at which the run started,
-the same for all its keys, as in EthStaker's names. A key keeps its time for good.
+the same for all its keys. A key keeps its time for good.
 
 | File | Content | Secret |
 |---|---|---|
@@ -21,8 +21,8 @@ the same for all its keys, as in EthStaker's names. A key keeps its time for goo
 | `signing_protection-*.json` | EIP-8559 file (version 6) with the chain's genesis validators root and one item for the key with no used leaves | no |
 | `manifest.json` | the finished keys, [below](#the-manifest) | no |
 
-EthStaker writes the keystore, the `.treecache` and the `signing_protection` file under the same names. The other files
-are pqkeygen's own. `register` and the station load the leanXMSS nodes from the `.treecache`: they put leanVM's 8-byte
+The keystore, the `.treecache` and the `signing_protection` file have standard formats. The other files are pqkeygen's
+own. `register` and the station load the leanXMSS nodes from the `.treecache`: they put leanVM's 8-byte
 header in place of the 2-byte one and give the result to `LeanXmssExpandedSecretKey::from_cache_bytes`, which checks the
 nodes against the public key.
 
@@ -89,7 +89,7 @@ pqkeygen never guesses about files it cannot explain. It changes nothing and say
 
 - `manifest.json` does not parse, or is missing while key files are there. Put back a good copy. The station's PUBLIC
   stick has one.
-- `validator_keys` has files of a key that the manifest does not list, for example keys EthStaker made.
+- `validator_keys` has files of a key that the manifest does not list, for example keys of another tool.
 - A key has a second `signing_protection` file or keystore, or one with another time in its name.
 - The manifest names a `signing_protection` file that is gone. An empty new one would forget used leaves.
 - The directory has the structure from before `validator_keys` (`m_5326_3600_...` folders). There is no conversion.

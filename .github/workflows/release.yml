@@ -21,8 +21,6 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      isos: ${{ steps.isos.outputs.isos }}
     steps:
       # The history, to check that the tag is on main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -33,10 +31,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: release/check-tag.sh "$GITHUB_REF_NAME"
-      - id: isos
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/iso-variants.sh >>"$GITHUB_OUTPUT"
 
   binary:
     needs: plan
@@ -70,13 +64,13 @@ jobs:
           retention-days: 5
 
   iso:
-    needs: [plan, binary]
+    needs: binary
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       matrix:
         lane: [a, b]
-        variant: ${{ fromJSON(needs.plan.outputs.isos) }}
+        variant: [cpu, nvidia]
     env:
       VARIANT: ${{ matrix.variant }}
       BINARY: ${{ matrix.variant == 'nvidia' && 'cuda' || 'cpu' }}
@@ -93,11 +87,6 @@ jobs:
       # One lane is enough: there is no release unless both are identical.
       - if: matrix.lane == 'a'
         run: iso/test.sh "out/iso/pqkeygen-$VARIANT.iso" out/iso-test
-      # Fails, so nothing is uploaded, unless GitHub says "private".
-      - if: matrix.variant == 'nvidia'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: release/require-private.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ matrix.lane }}-iso-${{ matrix.variant }}

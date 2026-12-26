@@ -17,7 +17,7 @@ the wrong value can be sent again as it is.
 
 ## The list of validators
 
-`--from-json` takes the format of the EthStaker deposit CLI's `--from_json`:
+`--from-json` takes a file like this:
 
     {"role": "validator", "chain_id": 31337,
      "data": [{"pubkey": "0x...", "index": 0}, {"pubkey": "0x...", "index": 1, "sweep_threshold": 64}]}
@@ -97,7 +97,7 @@ pq_data (80: P | root | VRF root) | sweep_threshold (2) | proof (2,264)`.
 
 The leaf is ERC-8570's `occasional_leaf` (ethereum/ERCs PR 2401 at `25b16f9`): `sha256(message) mod 2^20` over the exact
 40-byte message, or the next leaf up, wrapping inside leaves `0` to `2^20 - 1`, that the key's EIP-8559 history does not
-list. A pruned key smaller than `2^20` leaves uses all its leaves, as the EthStaker CLI does. For each validator, under
+list. A pruned key smaller than `2^20` leaves uses all its leaves. For each validator, under
 a lock file next to the EIP-8559 file, `register`:
 
 1. reads the file (`--signing-protection F`, default the key's `signing_protection` file in `<out>/validator_keys`) and
@@ -142,11 +142,9 @@ refuses to run with a network interface up unless `--allow-network` is given.
 
 `<out>/pq_registrations/pq_registration_data-<unix time>.json`, rewritten after each validator: a JSON array with one
 entry for each validator that the folder has registered at this contract, old and new. So the newest file is always
-complete. Each entry has every key of an EthStaker deposit CLI (`pq-registration`) validator entry and the same meaning
-(`role`, `bls_pubkey`, `xmss_pubkey`, `vrf_root`, `sweep_threshold`, `pq_data`, `signature`, `calldata`, `chain_id`,
-`network_name`), except `deposit_cli_version`. pqkeygen adds `leaf_index`, `path`, `eip8483` and `eip8483_source`,
-`contract`, `value_wei` (decimal string), `tool` and `tool_version`. EthStaker has no field for the EIP-8483 version:
-its files are hegota-devnet-1 ones.
+complete. Each entry has `role`, `bls_pubkey`, `xmss_pubkey`, `vrf_root`, `sweep_threshold`, `pq_data`, `signature`,
+`calldata`, `chain_id`, `network_name`, `leaf_index`, `path`, `eip8483` and `eip8483_source`, `contract`, `value_wei`
+(decimal string), `tool` and `tool_version`.
 
 `register` prints the SHA-256 of the file. Before you send the calls, check the file on the online computer:
 
@@ -165,14 +163,14 @@ says what the calldata says. It prints the list code of the validators in the fi
   fails the contract check, changing the sweep threshold or the VRF bytes does not.
 - The full 2^32 test key (`full32`, from `build-test-seed`) signs at an `OCCASIONAL` leaf for both versions, in
   `crates/core/tests/register.rs` and through the CLI (`crates/cli/tests/register.rs`, test-seed mode).
-- `ci/ethstaker-crosscheck.py` rebuilds a hegota-devnet-1 registration with the EthStaker deposit CLI's own code (`main`
-  at `afc4a20`, py-lean-pq 0.25.0): the same leaf and the same 2,394 bytes for accounts 0 and 1 of the test mnemonic at
+- `ci/ethstaker-crosscheck.py` rebuilds a hegota-devnet-1 registration with an independent implementation
+  (py-lean-pq 0.25.0): the same leaf and the same 2,394 bytes for accounts 0 and 1 of the test mnemonic at
   `b = 12`, sweep threshold 64.
 - `ci/ethstaker-from-json.py`, run by a test in `crates/cli/tests/register.rs`, gives the same `validators.json` and
-  `network.json` to EthStaker's `pq-registration`: the same key index for every BLS public key and the same calldata,
+  `network.json` to that implementation: the same key index for every BLS public key and the same calldata,
   with and without `index`.
 - `ci/ethstaker-layout.py`, run by a test in `crates/cli/tests/register.rs`, gives an output directory with pruned keys
-  to EthStaker's `pq-registration --pq_keystores_folder`. It finds and opens the keystores and records its leaves in the
+  to it. It finds and opens the keystores and records its leaves in the
   same `signing_protection` files. `register` then signs at the next leaves.
 
 ## Not covered
