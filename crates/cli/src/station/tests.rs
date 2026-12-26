@@ -128,6 +128,20 @@ fn details_input() -> Vec<&'static str> {
     vec!["", "2", "2", "0", "2", "", "10", ""]
 }
 
+#[test]
+fn enter_alone_picks_hoodi() {
+    let host = Fake::new("network");
+    let mut input = details_input();
+    input[2] = "";
+    input.extend([PW, PW, MNEMONIC, "", ""]);
+    input.extend(usb_input());
+    input.extend(["", ""]);
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    assert!(term.text().contains("Network          hoodi (chain id 560048)"), "{}", term.text());
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
 fn usb_input() -> Vec<&'static str> {
     // KEYSTORE: inserted, disk 1, ERASE, passphrase twice; PUBLIC: inserted, the only other disk, ERASE.
     vec!["", "1", "ERASE", LUKS, LUKS, "", "", "ERASE"]
@@ -148,6 +162,36 @@ fn files(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     v.sort();
     v
+}
+
+#[test]
+fn both_passwords_have_a_minimum_and_differ() {
+    let host = Fake::new("passwords");
+    let short = "elevenchars";
+    assert_eq!(short.chars().count(), MIN_PASSWORD - 1);
+    let mut input = details_input();
+    let tabs = "\t".repeat(MIN_PASSWORD);
+    input.extend([short, &tabs, PW, PW, MNEMONIC, "", ""]);
+    input.extend(["", "1", "ERASE", short, &tabs, PW, LUKS, LUKS, "", "", "ERASE"]);
+    input.extend(["", ""]); // eject, power off
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    let text = term.text();
+    assert_eq!(text.matches("Too short: at least 12 characters.").count(), 4, "{text}");
+    assert_eq!(text.matches("This is the keystore password. Choose another one.").count(), 1, "{text}");
+    assert_eq!(host.luks.lock().unwrap().as_deref(), Some(LUKS));
+
+    // A run cut before its first key asks for a new keystore password: not the LUKS passphrase just typed.
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    std::fs::remove_dir_all(host.ks().join("keys")).unwrap();
+    let term = Script::new(&["", "5", "", "1", LUKS, MNEMONIC, "", LUKS, PW, PW, "", "", "", ""]);
+    run(&term, &host).unwrap();
+    let text = term.text();
+    assert_eq!(text.matches("This is the LUKS passphrase. Choose another one.").count(), 1, "{text}");
+    assert!(text.contains("DONE: 2 validator keys on hoodi (2 built in this run"), "{text}");
+    let _ = std::fs::remove_dir_all(&host.root);
 }
 
 #[test]
@@ -268,6 +312,7 @@ fn recover_compares_with_the_public_usb() {
     assert!(text.contains("2 validators on hoodi (chain id 560048), height 10, indices 0-1"), "{text}");
     assert_eq!(text.matches("   matches the earlier PUBLIC USB").count(), 2, "{text}");
     assert!(text.contains("Every rebuilt key matches"), "{text}");
+    assert_eq!(text.matches(RECOVER_WARNING).count(), 2, "at the start and at the end: {text}");
 
     // Another mnemonic: the first key already differs and the run stops.
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";

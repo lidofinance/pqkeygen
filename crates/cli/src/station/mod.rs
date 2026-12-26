@@ -30,7 +30,7 @@ use pqkeygen_backend::{DeviceKind, Kind, Spec, SubtreeBackend, VrfJob, XmssJob};
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
-use pqkeygen_core::keystore::{Kdf, Keystore};
+use pqkeygen_core::keystore::{Kdf, Keystore, encode_password};
 use pqkeygen_core::{ecc, output};
 use zeroize::Zeroizing;
 
@@ -147,6 +147,16 @@ pub struct Station<'a> {
 }
 
 const CANCEL: &str = "cancelled";
+/// The fewest characters of a new keystore password or LUKS passphrase, control codes not counted: the keystore
+/// drops them.
+const MIN_PASSWORD: usize = 12;
+/// Recover cannot know which leaves the keys used: that is only in the old KEYSTORE USB's files or their backup.
+const RECOVER_WARNING: &str = "\
+WARNING: a recovered key does not know which leaves it has used. Its new
+signing_protection.json, if there is one, lists none. If a key ever signed,
+also only its registration, put your latest copy of its old
+signing_protection.json in place of the new one before the key signs again.
+Signing two messages at one leaf can let others forge signatures.";
 
 /// Hex in groups of four, eight groups a line: easier to copy onto paper.
 fn grouped(h: &str) -> String {
@@ -401,7 +411,7 @@ impl<'a> Station<'a> {
                 Some(p) => p.clone(),
                 None => {
                     self.say("Network: 1 mainnet, 2 hoodi, 3 sepolia, 4 other chain id");
-                    let (network, chain_id) = match self.number("Network", 1u32)? {
+                    let (network, chain_id) = match self.number("Network", 2u32)? {
                         1 => ("mainnet".to_string(), 1),
                         2 => ("hoodi".to_string(), 560048),
                         3 => ("sepolia".to_string(), 11155111),
@@ -465,8 +475,9 @@ impl<'a> Station<'a> {
         }
     }
 
-    /// The keystore password, twice. With `check`, once, and it must open that keystore.
-    fn keystore_password(&self, check: Option<&FsPath>) -> Result<Zeroizing<String>, String> {
+    /// The keystore password, twice; not `luks`, the passphrase of a KEYSTORE USB opened before. With `check`, once,
+    /// and it must open that keystore.
+    fn keystore_password(&self, check: Option<&FsPath>, luks: Option<&str>) -> Result<Zeroizing<String>, String> {
         loop {
             if let Some(ks) = check {
                 let pw = self.hidden("Keystore password of this run: ")?;
@@ -479,19 +490,20 @@ impl<'a> Station<'a> {
                     }
                 }
             }
-            self.say("\nThe keystore password encrypts each validator's ERC-8519 keystore. Use 16 or more characters.");
+            self.say("\nThe keystore password encrypts each validator's ERC-8519 keystore.");
             let a = self.hidden("Keystore password: ")?;
-            if a.chars().count() < 8 {
-                self.say("Too short: at least 8 characters.");
+            if a.chars().filter(|c| !c.is_control()).count() < MIN_PASSWORD {
+                self.say(&format!("Too short: at least {MIN_PASSWORD} characters."));
+                continue;
+            }
+            if luks.is_some_and(|l| encode_password(l) == encode_password(&a)) {
+                self.say("This is the LUKS passphrase. Choose another one.");
                 continue;
             }
             let b = self.hidden("Again: ")?;
             if a != b {
                 self.say("The two entries differ.");
                 continue;
-            }
-            if pqkeygen_core::keystore::encode_password(&a).len() < 12 {
-                self.say("Note: ERC-8519 asks for a password with 128 bits of entropy; this one is short.");
             }
             return Ok(a);
         }
@@ -638,8 +650,8 @@ impl<'a> Station<'a> {
         Ok(())
     }
 
-    /// Screen 5, keystore USB: picked, erased, LUKS2 with a new passphrase, mounted.
-    fn new_keystore_usb(&self) -> Result<(Disk, PathBuf), String> {
+    /// Screen 5, keystore USB: picked, erased, LUKS2 with a new passphrase other than the keystore password, mounted.
+    fn new_keystore_usb(&self, keystore_password: &str) -> Result<(Disk, PathBuf), String> {
         self.screen("KEYSTORE USB");
         let before = self.disk_names();
         self.say("Insert the KEYSTORE USB stick. It will be erased and encrypted (LUKS2). It holds the keystores,");
@@ -648,10 +660,17 @@ impl<'a> Station<'a> {
         let d = self.pick_disk("KEYSTORE", None, &before)?;
         self.confirm_erase(&d)?;
         let pass = loop {
-            self.say("\nThe LUKS passphrase opens the KEYSTORE USB. Keep it apart from the stick.");
+            self.say(
+                "\nThe LUKS passphrase opens the KEYSTORE USB. Keep it apart from the stick. It must differ from the",
+            );
+            self.say("keystore password.");
             let a = self.hidden("LUKS passphrase: ")?;
-            if a.chars().count() < 8 {
-                self.say("Too short: at least 8 characters.");
+            if a.chars().filter(|c| !c.is_control()).count() < MIN_PASSWORD {
+                self.say(&format!("Too short: at least {MIN_PASSWORD} characters."));
+                continue;
+            }
+            if encode_password(&a) == encode_password(keystore_password) {
+                self.say("This is the keystore password. Choose another one.");
                 continue;
             }
             if self.hidden("Again: ")? == a {
@@ -665,7 +684,7 @@ impl<'a> Station<'a> {
         Ok((d, root))
     }
 
-    fn open_keystore_usb(&self, read_only: bool) -> Result<(Disk, PathBuf), String> {
+    fn open_keystore_usb(&self, read_only: bool) -> Result<(Disk, PathBuf, Zeroizing<String>), String> {
         self.screen("KEYSTORE USB");
         let before = self.disk_names();
         self.say("Insert the KEYSTORE USB stick.");
@@ -677,7 +696,7 @@ impl<'a> Station<'a> {
         for _ in 0..3 {
             let pass = self.hidden("LUKS passphrase: ")?;
             match self.host.open_keystore(&d, &pass, read_only) {
-                Ok(root) => return Ok((d, root)),
+                Ok(root) => return Ok((d, root, pass)),
                 Err(e) => self.say(&format!("Cannot open it: {e}")),
             }
         }
@@ -708,7 +727,7 @@ impl<'a> Station<'a> {
 
     fn create(&mut self, mode: Mode) -> Result<Next, String> {
         let p = self.details(None)?;
-        let password = self.keystore_password(None)?;
+        let password = self.keystore_password(None, None)?;
         let secret = match mode {
             Mode::New => self.mnemonic_new()?,
             _ => {
@@ -716,7 +735,7 @@ impl<'a> Station<'a> {
                 self.mnemonic_existing(true)?
             }
         };
-        let (ks_disk, ks_root) = self.new_keystore_usb()?;
+        let (ks_disk, ks_root) = self.new_keystore_usb(&password)?;
         let pub_root = self.public_usb(&ks_disk, false)?;
         let state = State {
             version: 1,
@@ -740,6 +759,7 @@ impl<'a> Station<'a> {
 
     fn recover(&mut self) -> Result<Next, String> {
         self.screen("recover");
+        self.say(&format!("{RECOVER_WARNING}\n"));
         let before = self.disk_names();
         self.say("Insert the earlier PUBLIC USB (it is only read).");
         self.ask("[Enter] when it is in: ")?;
@@ -768,10 +788,10 @@ impl<'a> Station<'a> {
             passes: 2,
         };
         let p = self.details(Some(fixed))?;
-        let password = self.keystore_password(None)?;
+        let password = self.keystore_password(None, None)?;
         self.screen("mnemonic");
         let secret = self.mnemonic_existing(true)?;
-        let (_, ks_root) = self.new_keystore_usb()?;
+        let (_, ks_root) = self.new_keystore_usb(&password)?;
         let state = State {
             version: 1,
             mode: Mode::Recover,
@@ -793,7 +813,7 @@ impl<'a> Station<'a> {
     }
 
     fn resume(&mut self) -> Result<Next, String> {
-        let (ks_disk, ks_root) = self.open_keystore_usb(false)?;
+        let (ks_disk, ks_root, luks) = self.open_keystore_usb(false)?;
         let state = State::load(&ks_root)?.ok_or("no station run on this USB")?;
         if state.finished {
             return Err("the run on this USB has finished; use 4 (check a key USB)".into());
@@ -832,7 +852,7 @@ impl<'a> Station<'a> {
             let f = output::validator_dir(&out, &p).join("keystore.json");
             f.exists().then_some(f)
         });
-        let password = self.keystore_password(existing.as_deref())?;
+        let password = self.keystore_password(existing.as_deref(), Some(&luks))?;
         let pub_root = match state.mode {
             Mode::Recover => None,
             _ => Some(self.public_usb(&ks_disk, true)?),
@@ -984,7 +1004,10 @@ impl<'a> Station<'a> {
                 self.say("\nPublic bundle sha256 (sha256 of SHA256SUMS on the PUBLIC USB). Write it down:");
                 self.say(&grouped(h));
             }
-            None => self.say("\nEvery rebuilt key matches the earlier PUBLIC USB."),
+            None => {
+                self.say("\nEvery rebuilt key matches the earlier PUBLIC USB.");
+                self.say(&format!("\n{RECOVER_WARNING}"));
+            }
         }
         self.ask("\n[Enter] eject the USB disks: ")?;
         self.host.close_all()?;
@@ -997,7 +1020,7 @@ impl<'a> Station<'a> {
 
     /// Menu 4: opens the KEYSTORE USB read-only and checks every key; then, if given, the PUBLIC USB.
     fn check_usb(&mut self) -> Result<Next, String> {
-        let (ks_disk, ks_root) = self.open_keystore_usb(true)?;
+        let (ks_disk, ks_root, _) = self.open_keystore_usb(true)?;
         let out = ks_root.join(KEYS_DIR);
         let manifests = read_manifests(&out)?;
         if manifests.is_empty() {
