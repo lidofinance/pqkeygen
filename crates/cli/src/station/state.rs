@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+use pqkeygen_core::hex;
+use pqkeygen_core::network::{self, Network};
+use pqkeygen_core::validators::{File, List};
 use sha2::{Digest, Sha256};
 
 pub const STATE_FILE: &str = "station-state.json";
@@ -43,6 +46,34 @@ pub struct State {
     /// Also the `<time>` in the names of the run's key files, before and after a power cut.
     pub started_unix: u64,
     pub finished: bool,
+    /// For a network that is not built in: what its network file said.
+    #[serde(default)]
+    pub network_file: Option<NetworkRecord>,
+    /// The built-in network whose registration contract this network has, as the operator said.
+    #[serde(default)]
+    pub registration_contract: Option<String>,
+    /// Volume serial number and size of the stick that brought the validators. It is never erased.
+    #[serde(default)]
+    pub list_stick: Option<(u32, u64)>,
+    /// The validators of the keys, in the format of validators.json, with every index.
+    #[serde(default)]
+    pub validators: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkRecord {
+    genesis_validators_root: String,
+    genesis_fork_version: String,
+}
+
+impl NetworkRecord {
+    /// `None` for a built-in network.
+    pub fn of(n: &Network) -> Option<Self> {
+        (!n.is_built_in()).then(|| Self {
+            genesis_validators_root: hex::encode(&n.genesis_validators_root),
+            genesis_fork_version: hex::encode(&n.genesis_fork_version),
+        })
+    }
 }
 
 /// sha256 of a domain and the BIP-39 seed: tells whether a mnemonic typed after a power cut is the one the run
@@ -51,7 +82,7 @@ pub fn fingerprint(seed: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(b"pqkeygen station seed fingerprint v1");
     h.update(seed);
-    pqkeygen_core::hex::encode(&h.finalize())
+    hex::encode(&h.finalize())
 }
 
 pub fn path(root: &Path) -> PathBuf {
@@ -59,6 +90,42 @@ pub fn path(root: &Path) -> PathBuf {
 }
 
 impl State {
+    /// The network of the run, with the contract the operator named.
+    pub fn net(&self) -> Result<Network, String> {
+        if let Some(n) = network::by_chain_id(self.chain_id) {
+            return Ok(n);
+        }
+        let f = self
+            .network_file
+            .as_ref()
+            .ok_or_else(|| format!("the run record has no genesis validators root for chain id {}", self.chain_id))?;
+        let bad = || format!("{STATE_FILE}: the network is damaged");
+        let n = Network {
+            name: self.network.clone(),
+            chain_id: self.chain_id,
+            genesis_validators_root: hex::decode_array(&f.genesis_validators_root).ok_or_else(bad)?,
+            genesis_fork_version: hex::decode_array(&f.genesis_fork_version).ok_or_else(bad)?,
+            contract: None,
+        };
+        match &self.registration_contract {
+            Some(like) => n.with_rules(like),
+            None => Ok(n),
+        }
+    }
+
+    pub fn list(&self) -> Result<Option<List>, String> {
+        let Some(v) = &self.validators else { return Ok(None) };
+        let file = File::parse(v.to_string().as_bytes()).map_err(|e| format!("{STATE_FILE}: {e}"))?;
+        file.list(&self.net()?, None).map(Some)
+    }
+
+    /// The name of the run's folder on the PUBLIC USB: `pqkeygen-<network>-<time>`, safe on any file system.
+    pub fn folder(&self) -> String {
+        let safe = |c: char| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' };
+        let name: String = self.network.chars().map(safe).collect();
+        format!("{}{name}-{}", super::stick::FOLDER, self.started_unix)
+    }
+
     pub fn load(root: &Path) -> Result<Option<State>, String> {
         match std::fs::read(path(root)) {
             Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| format!("{STATE_FILE}: {e}")),

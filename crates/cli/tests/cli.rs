@@ -50,7 +50,7 @@ fn generate(dir: &Path, backend: &str, b: u32, accounts: &str, extra: &[&str]) -
 fn generate_bare(dir: &Path, backend: &str, b: u32, accounts: &str, extra: &[&str]) -> Command {
     let (m, p) = secrets(dir);
     let mut c = Command::new(bin());
-    c.args(["generate", "--chain-id", "560048", "--validators", accounts, "--b", &b.to_string(), "--pruned"])
+    c.args(["generate", "--network", "hoodi", "--validators", accounts, "--b", &b.to_string(), "--pruned"])
         .args(["--backend", backend, "--no-keystore", "--allow-network", "--mnemonic-file"])
         .arg(&m)
         .arg("--passphrase-file")
@@ -205,7 +205,9 @@ fn refuses_unsafe_invocations() {
     // No mnemonic file and stdin is not a terminal.
     let out = run({
         let mut c = Command::new(bin());
-        c.args(["generate", "--chain-id", "1", "--validators", "0", "--out"]).arg(dir.join("o")).stdin(Stdio::null());
+        c.args(["generate", "--network", "mainnet", "--validators", "0", "--out"])
+            .arg(dir.join("o"))
+            .stdin(Stdio::null());
         c
     });
     assert!(!out.status.success());
@@ -221,13 +223,23 @@ fn refuses_unsafe_invocations() {
     let (m, p) = secrets(&dir);
     let out = run({
         let mut c = Command::new(bin());
-        c.args(["generate", "--chain-id", "1", "--validators", "0", "--b", "16", "--no-keystore", "--mnemonic-file"])
-            .arg(&m)
-            .arg("--passphrase-file")
-            .arg(&p)
-            .arg("--out")
-            .arg(dir.join("o"))
-            .stdin(Stdio::null());
+        c.args([
+            "generate",
+            "--network",
+            "mainnet",
+            "--validators",
+            "0",
+            "--b",
+            "16",
+            "--no-keystore",
+            "--mnemonic-file",
+        ])
+        .arg(&m)
+        .arg("--passphrase-file")
+        .arg(&p)
+        .arg("--out")
+        .arg(dir.join("o"))
+        .stdin(Stdio::null());
         c
     });
     assert!(!out.status.success());
@@ -266,7 +278,7 @@ fn refuses_to_run_online_by_default() {
     let dir = tmp("online");
     let (m, p) = secrets(&dir);
     let mut c = Command::new(bin());
-    c.args(["generate", "--chain-id", "560048", "--validators", "0", "--b", "12", "--pruned", "--no-keystore"])
+    c.args(["generate", "--network", "hoodi", "--validators", "0", "--b", "12", "--pruned", "--no-keystore"])
         .arg("--i-accept-single-pass")
         .arg("--mnemonic-file")
         .arg(&m)
@@ -289,20 +301,14 @@ fn refuses_to_run_online_by_default() {
 }
 
 #[test]
-fn treecache_is_default_and_can_be_skipped() {
-    let help = run({
-        let mut c = Command::new(bin());
-        c.arg("--help");
-        c
-    });
-    let text = String::from_utf8_lossy(&help.stdout);
-    assert!(text.contains("--no-treecache") && text.contains("written by default"), "{text}");
-    assert!(!text.contains("  --treecache"), "the opt-in flag is gone");
-    let dir = tmp("notc");
-    assert!(run(generate(&dir, "cpu", 12, "0", &["--no-treecache"])).status.success());
-    check_account(&dir.join("out"), 12, 0);
-    let bad = run(generate(&dir, "cpu", 12, "1", &["--treecache"]));
-    assert!(!bad.status.success(), "--treecache is no longer a flag");
+fn an_unknown_option_stops_the_run() {
+    let dir = tmp("unknown");
+    for option in ["--no-treecache", "--treecache"] {
+        let o = run(generate(&dir, "cpu", 12, "0", &[option]));
+        let log = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && log.contains(&format!("unknown argument \"{option}\"")), "{log}");
+    }
+    assert!(!dir.join("out").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -665,7 +671,7 @@ fn a_detected_language_is_confirmed_on_a_terminal() {
 fn a_typed_mnemonic_never_shows_on_the_terminal() {
     use std::io::{Read, Write};
     let dir = tmp("typed");
-    let args = "generate --chain-id 560048 --validators 0 --b 12 --pruned --no-keystore --no-passphrase \
+    let args = "generate --network hoodi --validators 0 --b 12 --pruned --no-keystore --no-passphrase \
                 --allow-network --i-accept-single-pass --mnemonic-language english";
     let line = format!("'{}' {args} --out '{}'", bin(), dir.join("out").display());
     if !cfg!(target_os = "linux") {

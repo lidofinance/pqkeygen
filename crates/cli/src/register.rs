@@ -4,50 +4,56 @@
 //! The key comes from the validator's ERC-8519 keystore and caches in the generate output, or is rebuilt from
 //! the mnemonic (`--from-mnemonic`, the same build and checks as generate). The leaf is ERC-8570's occasional leaf
 //! over the key's EIP-8559 history, and is written to the EIP-8559 file before the key signs.
+//!
+//! [`Old`], [`plan`] and [`carry_out`] do the work, for this command and for the station. A key that has a proof for the
+//! same validator and contract does not sign again: its old proof is used again. A key index stays with one BLS public
+//! key for good.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Instant;
 
 use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
-use pqkeygen_core::hex;
 use pqkeygen_core::keygen::{self, KeySpec};
 use pqkeygen_core::keystore::Keystore;
+use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, Found, KeyEntry, Names};
 use pqkeygen_core::protection::{self, Interchange};
-use pqkeygen_core::register::{self, Eip8483, Registration, Request};
+use pqkeygen_core::register::{self, Eip8483, Entry, Registration, Request};
+use pqkeygen_core::validators::{self, DEPOSIT_WARNING, File, Link, List};
+use pqkeygen_core::{ckpt, hex};
 use zeroize::Zeroizing;
 
-use super::{Args, b_arg, common, confirm_language, elapsed, parse_range, secret, sys, test_mode};
-
-/// Why chain id 1 is refused.
-pub const MAINNET_REFUSED: &str = "chain id 1 (mainnet): refused. EIP-8483 is a draft and its two versions differ \
-                                   in domain, byte order, contract and fee; pqkeygen signs mainnet registrations only \
-                                   once EIP-8483 is final. Nothing was signed.";
+use super::{Args, b_arg, common, confirm_language, elapsed, kill_point, network_arg, secret, sys, test_mode};
 
 pub const USAGE: &str = "\
-  pqkeygen register --eip8483 VERSION --chain-id ID --validators A..B --out DIR --bls-pubkeys-file F [options]
+  pqkeygen register --network NAME --from-json FILE --out DIR [options]
 
 register: signs each validator's EIP-8483 proof of possession at its ERC-8570 occasional leaf, records the leaf in
 the validator's EIP-8559 file before signing, and writes the registration calldata to
 DIR/pq_registrations/pq_registration_data-<unix time>.json. Send each calldata from the validator's withdrawal
 address. Nothing else is signed: EIP-8483 needs the BLS public key only, no BLS signature.
 
+A key that has a proof for the same validator and contract does not sign again. The new file has every registration of
+DIR for this contract, old and new.
+
 register options:
-  --eip8483 VERSION          hegota-devnet-1 (EIPs 113fd339: contract 0x8874...8483, fee 0.0005 ETH) or
-                             eip8483-pr12998 (hegota-devnet-2 draft: contract 0x4971...8483, no fee). Required.
-  --chain-id ID              chain id, signed into the proof. Required. Chain id 1 (mainnet) is refused until
-                             EIP-8483 is final.
-  --validators A..B          accounts, as for generate. Required.
+  --network NAME             as for generate. Refused if pqkeygen does not know the network's registration contract.
+  --network-file FILE        as for generate, for another network
+  --registration-contract NAME  with --network-file: the network has the contract of hegota-devnet-1 (0x8874...8483,
+                             fee 0.0005 ETH) or of the hegota-devnet-2 draft (0x4971...8483, no fee). Take it from the
+                             page of your network.
+  --from-json FILE           the validators, in the format of the EthStaker deposit CLI's --from_json, or a
+                             deposit_data-*.json. Required.
+  --start-index N            the key index of the first validator in a file without indices (default 0)
   --out DIR                  the generate output directory: keys are read from DIR/validator_keys/ as DIR/manifest.json
                              lists them, and each EIP-8559 file is updated there. Required.
-  --bls-pubkeys-file F       the validators' BLS public keys, 48-byte hex, one per line, in account order (blank
-                             lines and lines starting with # are skipped). Required.
-  --sweep-threshold N        whole ETH, the same for every validator: 0 (none, default) or 32 to 8192. Not signed.
-  --genesis-validators-root H  the chain's, for the EIP-8559 file (built in for mainnet, sepolia and hoodi)
+  --yes                      the network, the contract and the list are right: go on without asking
+  --accept-changes           go on without asking although the list changes an older registration
+  --not-in-signer            none of the keys is in a validator client or signer: go on without asking
   --signing-protection F     the EIP-8559 file to read and update for every validator (default: each validator's
                              signing_protection file in DIR/validator_keys/, which is updated in any case if it is
-                             there). Give the file of every signer that ever signed with these keys.
+                             there). Required if a key is already in a signer: export the signer's file.
   --no-history               a key with no EIP-8559 file has never signed: go on without asking (needed when stdin
                              is not a terminal and a file is missing)
   --keystore-password-file F keystore password from a file (keystore mode, the default)
@@ -58,27 +64,229 @@ register options:
   --allow-network            run even while a network interface other than loopback is up
 ";
 
-/// Reads the BLS public keys, one per line.
-fn bls_pubkeys(file: &FsPath, n: usize) -> Result<Vec<[u8; 48]>, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut keys: Vec<[u8; 48]> = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let k = hex::decode_array::<48>(line)
-            .ok_or_else(|| format!("{} line {}: not a 48-byte hex BLS public key", file.display(), i + 1))?;
-        register::check_bls_pubkey(&k).map_err(|e| format!("{} line {}: {e}", file.display(), i + 1))?;
-        if keys.contains(&k) {
-            return Err(format!("{} line {}: the same BLS public key twice", file.display(), i + 1));
-        }
-        keys.push(k);
+/// The folder with the registration files, in the output directory and on the PUBLIC USB.
+pub const REG_DIR: &str = "pq_registrations";
+const REG_FILE: &str = "pq_registration_data-";
+
+/// The network, with the contract that `--registration-contract` names for one from a file.
+pub fn network_with_rules(args: &mut Args) -> Result<Network, String> {
+    let network = network_arg(args)?;
+    match args.value("--registration-contract")? {
+        Some(like) => network.with_rules(&like),
+        None if network.is_built_in() || network.contract.is_some() => Ok(network),
+        None => Err(format!(
+            "{} is from a file: name its contract with --registration-contract {}. If the network has none yet, your \
+             keys are fine. Register later. Nothing was signed",
+            network.name,
+            network::rules().iter().map(|r| r.0).collect::<Vec<_>>().join(" or ")
+        )),
     }
-    if keys.len() != n {
-        return Err(format!("{}: {} BLS public keys for {n} validators", file.display(), keys.len()));
+}
+
+/// Where the calls go, for the operator to compare with the network's page.
+pub fn target(network: &Network, eip8483: Eip8483) -> String {
+    format!(
+        "Network      {} (chain id {})\nContract     {} ({})\nValue        {}",
+        network.name,
+        network.chain_id,
+        eip8483.validator_contract(),
+        eip8483.name(),
+        eip8483.value_text()
+    )
+}
+
+/// The registration files of a directory, oldest first.
+#[derive(Default)]
+pub struct Old {
+    pub files: Vec<OldFile>,
+}
+
+pub struct OldFile {
+    pub name: String,
+    pub time: u64,
+    /// What the station copies to the PUBLIC USB.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub bytes: Vec<u8>,
+    pub entries: Vec<Entry>,
+}
+
+fn same_call(a: &Entry, b: &Entry) -> bool {
+    let (a, b) = ((a.index, &a.registration), (b.index, &b.registration));
+    a.0 == b.0 && a.1.request.eip8483 == b.1.request.eip8483 && a.1.calldata == b.1.calldata
+}
+
+/// Puts `e` in the place of what `entries` had for its index or its validator.
+fn put(entries: &mut Vec<Entry>, e: Entry) {
+    entries.retain(|o| o.index != e.index && o.registration.request.bls_pubkey != e.registration.request.bls_pubkey);
+    entries.push(e);
+    entries.sort_by_key(|e| e.index);
+}
+
+/// The name of a registration file.
+pub fn file_name(time: u64) -> String {
+    format!("{REG_FILE}{time}.json")
+}
+
+impl Old {
+    /// Reads `root/pq_registrations`. A file that does not parse stops the tool: it could hold leaves that were used.
+    pub fn read(root: &FsPath) -> Result<Self, String> {
+        let dir = root.join(REG_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            r => r.map_err(|e| format!("{}: {e}", dir.display()))?,
+        };
+        let mut files = Vec::new();
+        for e in entries {
+            let name = e.map_err(|e| format!("{}: {e}", dir.display()))?.file_name().to_string_lossy().into_owned();
+            // Temporary files of a cut run do not end in .json.
+            let Some(rest) = name.strip_prefix(REG_FILE).and_then(|n| n.strip_suffix(".json")) else { continue };
+            let shown = pqkeygen_core::json::printable(&name, 80);
+            let bad = |why: String| {
+                format!(
+                    "{}: {why}. pqkeygen has to know every registration of these keys, so nothing was signed. If this \
+                     file is not from pqkeygen, move it away",
+                    dir.join(&shown).display()
+                )
+            };
+            let time = rest.parse().ok().filter(|t: &u64| t.to_string() == rest);
+            let time = time.ok_or_else(|| bad("the name has no unix time".into()))?;
+            let bytes = output::read_untrusted(&dir.join(&name), register::MAX_FILE).map_err(|e| bad(e.to_string()))?;
+            let entries = register::read_entries(&bytes).map_err(bad)?;
+            files.push(OldFile { name, time, bytes, entries });
+        }
+        files.sort_by_key(|f| f.time);
+        Ok(Self { files })
     }
-    Ok(keys)
+
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.files.iter().flat_map(|f| &f.entries)
+    }
+
+    /// The newest registration of every validator for the job's chain and contract.
+    fn current(&self, job: &Job) -> Vec<Entry> {
+        let mut now = Vec::new();
+        for e in self.entries().filter(|e| job.has(e)) {
+            put(&mut now, e.clone());
+        }
+        now
+    }
+}
+
+/// What one registration run works on.
+pub struct Job<'a> {
+    pub out: &'a FsPath,
+    pub network: &'a Network,
+    pub eip8483: Eip8483,
+    /// `--signing-protection`: the EIP-8559 file to use beside each key's own.
+    pub given_file: Option<&'a FsPath>,
+    /// The time in the name of an EIP-8559 file for a key that is not in `out`.
+    pub time: u64,
+}
+
+impl Job<'_> {
+    /// `e` is for this chain and contract.
+    fn has(&self, e: &Entry) -> bool {
+        let r = &e.registration.request;
+        r.chain_id == self.network.chain_id && r.eip8483 == self.eip8483
+    }
+}
+
+/// What to do for one validator.
+pub struct Planned {
+    pub path: Path,
+    pub link: Link,
+    /// The registration whose proof is used again. `None`: the key signs.
+    pub old: Option<Entry>,
+    /// How this differs from an older registration or list, for the operator.
+    pub changes: Vec<String>,
+    /// Leaves the key has used, from registration files and other exports.
+    pub leaves: Vec<(u32, u32)>,
+}
+
+fn short(bls: &[u8; 48]) -> String {
+    format!("0x{}...{}", hex::encode(&bls[..6]), hex::encode(&bls[44..]))
+}
+
+/// Whether a public key is the one of a path.
+pub type IsKey<'a> = dyn Fn(&Path, &[u8; 40]) -> Result<bool, String> + 'a;
+
+/// Checks `list` against the older registrations and against `before`, a list read earlier in the same run. `is_key`
+/// says whether a public key is the one of a path; it fails if there is no key.
+///
+/// A key index that has signed for one validator is never linked to another: two validators with one key would sign at
+/// the same leaves. A validator can move to a new key, which the operator has to confirm.
+pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &IsKey) -> Result<Vec<Planned>, String> {
+    let chain_id = job.network.chain_id;
+    let current = old.current(job);
+    let mut plan = Vec::new();
+    for link in list.links() {
+        let path = Path::validator(chain_id, link.index).map_err(|e| e.to_string())?;
+        let mut p = Planned { path, link: *link, old: None, changes: Vec::new(), leaves: Vec::new() };
+        for e in old.entries().filter(|e| e.registration.request.chain_id == chain_id && e.index == link.index) {
+            let r = &e.registration;
+            if r.request.bls_pubkey != link.bls_pubkey {
+                return Err(format!(
+                    "index {}: this key has signed for the validator {}. It cannot be linked to {} too: two validators \
+                     with one key would use the same one-time leaves. Give {} a key with another index. Nothing was \
+                     signed",
+                    link.index,
+                    short(&r.request.bls_pubkey),
+                    short(&link.bls_pubkey),
+                    short(&link.bls_pubkey)
+                ));
+            }
+            if !is_key(&path, &r.xmss_pubkey)? {
+                return Err(format!(
+                    "{path}: a registration file has another key for this index (pubkey {}). Nothing was signed",
+                    hex::encode(&r.xmss_pubkey)
+                ));
+            }
+            p.leaves.push((r.leaf, r.leaf));
+            if r.request.eip8483 == job.eip8483 {
+                p.old = Some(e.clone());
+            }
+        }
+        for e in current.iter().filter(|e| e.registration.request.bls_pubkey == link.bls_pubkey) {
+            if e.index != link.index {
+                p.changes.push(format!("the key of this validator was index {}, now {}", e.index, link.index));
+            }
+        }
+        if let Some(e) = &p.old {
+            let was = e.registration.request.sweep_threshold;
+            if was != link.sweep_threshold {
+                p.changes.push(format!("the sweep threshold was {was} ETH, now {} ETH", link.sweep_threshold));
+            }
+        }
+        for b in before.iter().flat_map(|l| l.links()) {
+            if b.index == link.index && b.bls_pubkey != link.bls_pubkey {
+                p.changes.push(format!(
+                    "the validator of index {} was {} in the list before, now {}",
+                    link.index,
+                    short(&b.bls_pubkey),
+                    short(&link.bls_pubkey)
+                ));
+            } else if b.index == link.index && p.old.is_none() && b.sweep_threshold != link.sweep_threshold {
+                p.changes.push(format!(
+                    "the sweep threshold was {} ETH in the list before, now {} ETH",
+                    b.sweep_threshold, link.sweep_threshold
+                ));
+            }
+        }
+        plan.push(p);
+    }
+    Ok(plan)
+}
+
+/// One line for each validator: index, BLS public key, what happens; then its changes.
+pub fn lines(p: &Planned, pubkey: Option<&str>) -> String {
+    let key = pubkey.map_or(String::new(), |k| format!("  key {}...", &k[..16.min(k.len())]));
+    let sweep = match p.link.sweep_threshold {
+        0 => String::new(),
+        n => format!("  sweep {n} ETH"),
+    };
+    let old = if p.old.is_some() { "  signed before, not again" } else { "" };
+    let changes: Vec<String> = p.changes.iter().map(|c| format!("\n        CHANGED: {c}")).collect();
+    format!("{:>6}  {}{key}{sweep}{old}{}", p.link.index, short(&p.link.bls_pubkey), changes.concat())
 }
 
 /// Where a key comes from.
@@ -97,8 +305,8 @@ enum Source {
     TestSeed { xmss: Zeroizing<[u8; 32]>, vrf: Zeroizing<[u8; 32]>, bundle: PathBuf },
 }
 
-/// A loaded key: the signing key, its VRF root, and the leaves it has.
-struct Loaded {
+/// A loaded key: the signing key and its VRF root.
+pub struct Loaded {
     sk: LeanXmssExpandedSecretKey,
     vrf_root: [u8; 40],
 }
@@ -114,7 +322,7 @@ fn load(out: &FsPath, e: &KeyEntry, seeds: &KeySeeds, pubkey: &[u8; 40]) -> Resu
 
 /// The keystore-mode key of `path` from `out`: the account seed under the password, the public key from the
 /// keystore (its checksum covers it), and the caches.
-fn load_keystore(out: &FsPath, path: &Path, password: &str) -> Result<Loaded, String> {
+pub fn load_keystore(out: &FsPath, path: &Path, password: &str) -> Result<Loaded, String> {
     let e = output::done(out, path).map_err(|e| e.to_string())?.ok_or_else(|| {
         format!("{path}: {} does not list this key. Without a keystore, use --from-mnemonic", output::MANIFEST)
     })?;
@@ -133,24 +341,16 @@ fn load_keystore(out: &FsPath, path: &Path, password: &str) -> Result<Loaded, St
     load(out, &e, &KeySeeds::from_account_seed(&account_seed), &pubkey)
 }
 
-/// The EIP-8559 files of one validator.
-struct History {
-    /// The file to read and to update: `--signing-protection`, else the key's own.
-    main: PathBuf,
-    /// The key's own file, if there is one and `main` is another.
-    own: Option<PathBuf>,
-}
-
-/// Finds the validator's EIP-8559 files. The key's own file is the one with the key's time in its name. Fails if there is
-/// another one for the key, if the manifest names it and it is gone, or if the key was never finished. `time` names the
-/// file of a key that is not in `out`, which --from-mnemonic can sign for.
-fn history(out: &FsPath, path: &Path, given: &Option<PathBuf>, time: u64) -> Result<History, String> {
+/// Finds the validator's EIP-8559 files: the one to read and to update, and the key's own if that is another. The key's
+/// own file is the one with the key's time in its name. Fails if there is another one for the key, if the manifest names it
+/// and it is gone, or if the key was never finished.
+fn history_files(job: &Job, path: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
     let text = |e: output::Error| e.to_string();
-    let manifest = output::read_manifest(out).map_err(text)?;
-    let time = match output::find(out, &manifest, path).map_err(text)? {
+    let manifest = output::read_manifest(job.out).map_err(text)?;
+    let time = match output::find(job.out, &manifest, path).map_err(text)? {
         Found::Done(e) => {
-            if given.is_none() {
-                output::check_history(out, &e).map_err(text)?;
+            if job.given_file.is_none() {
+                output::check_history(job.out, &e).map_err(text)?;
             }
             e.time
         }
@@ -161,113 +361,224 @@ fn history(out: &FsPath, path: &Path, given: &Option<PathBuf>, time: u64) -> Res
                  was signed"
             ));
         }
-        Found::Nothing => time,
+        Found::Nothing => job.time,
     };
-    let own = out.join(output::KEYS_DIR).join(Names::new(path, time).signing_protection());
-    let Some(given) = given else { return Ok(History { main: own, own: None }) };
+    let own = job.out.join(output::KEYS_DIR).join(Names::new(path, time).signing_protection());
+    let Some(given) = job.given_file else { return Ok((own, None)) };
     let same = match (given.canonicalize(), own.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    Ok(History { main: given.clone(), own: (!same && own.exists()).then_some(own) })
+    Ok((given.to_path_buf(), (!same && own.exists()).then_some(own)))
 }
 
-/// Signs one registration: the history read and the leaf recorded under the locks, the files written before the key
-/// signs.
-fn register_one(loaded: &Loaded, request: &Request, run: &Run, path: &Path) -> Result<(Registration, PathBuf), String> {
+/// Runs `f` on the key's history under the locks. The history has the leaves of every file and `leaves`. `f` gets a
+/// function that stores it: when that returns, every leaf is on the disk.
+fn with_history<T>(
+    job: &Job,
+    path: &Path,
+    pubkey: &[u8; 40],
+    leaves: &[(u32, u32)],
+    f: impl FnOnce(&mut Interchange, &mut dyn FnMut(&Interchange) -> Result<(), String>) -> Result<T, String>,
+) -> Result<(T, PathBuf), String> {
     let text = |e: protection::Error| e.to_string();
-    let _folder = output::Lock::acquire(&run.out).map_err(|e| e.to_string())?;
+    let _folder = output::Lock::acquire(job.out).map_err(|e| e.to_string())?;
     // Again, now that no other pqkeygen can change the directory.
-    let History { main, own } = history(&run.out, path, &run.given_file, run.time)?;
+    let (main, own) = history_files(job, path)?;
     if let Some(parent) = main.parent().filter(|p| !p.as_os_str().is_empty()) {
-        pqkeygen_core::ckpt::create_private_dir(parent).map_err(|e| e.to_string())?;
+        ckpt::create_private_dir(parent).map_err(|e| e.to_string())?;
     }
     let _lock = protection::Lock::acquire(&main).map_err(text)?;
     let _own_lock = own.as_deref().map(protection::Lock::acquire).transpose().map_err(text)?;
+    let gvr = &job.network.genesis_validators_root;
     let read = |f: &FsPath| -> Result<Interchange, String> {
-        Ok(protection::read(f, &run.gvr).map_err(text)?.unwrap_or_else(|| Interchange::new(run.gvr)))
+        Ok(protection::read(f, gvr).map_err(text)?.unwrap_or_else(|| Interchange::new(*gvr)))
     };
     let mut used = read(&main)?;
-    let pubkey = loaded.sk.public_key().to_bytes();
     let mut own = own.map(|f| read(&f).map(|h| (f, h))).transpose()?;
     if let Some((_, h)) = &own {
-        used.add_ranges(&pubkey, &h.history(&pubkey));
+        used.add_ranges(pubkey, &h.history(pubkey));
     }
-    let reg = register::register(&loaded.sk, &loaded.vrf_root, request, &mut used, |h| {
+    used.add_ranges(pubkey, leaves);
+    let mut store = |h: &Interchange| {
         protection::write(&main, h).map_err(text)?;
         if let Some((f, own)) = &mut own {
-            own.add_ranges(&pubkey, &h.history(&pubkey));
+            own.add_ranges(pubkey, &h.history(pubkey));
             protection::write(f, own).map_err(text)?;
         }
-        if run.given_file.is_none() {
-            output::record_history(&run.out, path).map_err(|e| e.to_string())?;
+        if job.given_file.is_none() {
+            output::record_history(job.out, path).map_err(|e| e.to_string())?;
         }
         Ok(())
+    };
+    let r = f(&mut used, &mut store)?;
+    Ok((r, main))
+}
+
+/// Signs one registration. The leaf is on the disk before the key signs.
+fn sign_one(job: &Job, loaded: &Loaded, p: &Planned) -> Result<(Registration, PathBuf), String> {
+    let request = Request {
+        eip8483: job.eip8483,
+        chain_id: job.network.chain_id,
+        bls_pubkey: p.link.bls_pubkey,
+        sweep_threshold: p.link.sweep_threshold,
+    };
+    with_history(job, &p.path, &loaded.sk.public_key().to_bytes(), &p.leaves, |used, store| {
+        register::register(&loaded.sk, &loaded.vrf_root, &request, used, |h| {
+            store(h)?;
+            kill_point("leaf recorded");
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
     })
-    .map_err(|e| e.to_string())?;
-    Ok((reg, main))
+}
+
+/// Puts the leaves of old registrations into the key's EIP-8559 file if it lacks one, as an older copy of the file does.
+fn remember_leaves(job: &Job, pubkey: &[u8; 40], p: &Planned) -> Result<(), String> {
+    let (main, own) = history_files(job, &p.path)?;
+    let gvr = &job.network.genesis_validators_root;
+    let has_all = |f: &FsPath| -> Result<bool, String> {
+        let h = protection::read(f, gvr).map_err(|e| e.to_string())?.map_or(Vec::new(), |h| h.history(pubkey));
+        Ok(p.leaves.iter().all(|l| h.iter().any(|r| r.0 <= l.0 && l.1 <= r.1)))
+    };
+    if has_all(&main)? && own.as_deref().map_or(Ok(true), has_all)? {
+        return Ok(());
+    }
+    with_history(job, &p.path, pubkey, &p.leaves, |used, store| store(used)).map(|_| ())
+}
+
+/// The result of [`carry_out`].
+pub struct Done {
+    /// The file with every registration of the directory for this contract.
+    pub file: PathBuf,
+    pub signed: usize,
+    pub sha256: String,
+}
+
+/// Signs what the plan says and writes the registration file after every key. `guard` runs before each key and stops the
+/// run if the disk is gone.
+pub fn carry_out(
+    job: &Job,
+    old: &Old,
+    plan: &[Planned],
+    load: &mut dyn FnMut(&Path) -> Result<Loaded, String>,
+    guard: &dyn Fn() -> Result<(), String>,
+    say: &dyn Fn(&str),
+) -> Result<Done, String> {
+    let dir = job.out.join(REG_DIR);
+    ckpt::create_private_dir(&dir).map_err(|e| e.to_string())?;
+    let mut entries = old.current(job);
+    // The newest file for this contract, if it already has all of that.
+    let last = old.files.iter().rfind(|f| f.entries.iter().any(|e| job.has(e)));
+    let is_last = |entries: &[Entry]| {
+        last.is_some_and(|f| {
+            f.entries.len() == entries.len() && f.entries.iter().zip(entries).all(|(a, b)| same_call(a, b))
+        })
+    };
+    let new_time = output::unix_now().max(old.files.last().map_or(0, |f| f.time + 1));
+    let new_file = dir.join(file_name(new_time));
+    let mut signed = 0;
+    for p in plan {
+        guard()?;
+        let entry = match &p.old {
+            Some(e) => {
+                remember_leaves(job, &e.registration.xmss_pubkey, p)?;
+                say(&format!("{}: signed before at leaf {}, the proof is used again", p.path, e.registration.leaf));
+                e.with_sweep_threshold(p.link.sweep_threshold).map_err(|e| format!("{}: {e}", p.path))?
+            }
+            None => {
+                let loaded = load(&p.path)?;
+                let (registration, file) = sign_one(job, &loaded, p).map_err(|e| format!("{}: {e}", p.path))?;
+                kill_point("signed");
+                signed += 1;
+                say(&format!(
+                    "{}: proof of possession at leaf {} for BLS 0x{}, leaf recorded in {}",
+                    p.path,
+                    registration.leaf,
+                    hex::encode(&p.link.bls_pubkey),
+                    file.display()
+                ));
+                Entry { index: p.link.index, network_name: job.network.name.clone(), registration }
+            }
+        };
+        put(&mut entries, entry);
+        if !is_last(&entries) {
+            ckpt::write_private(&new_file, register::write_entries(&entries).as_bytes()).map_err(|e| e.to_string())?;
+            output::sync_dir(&dir).map_err(|e| e.to_string())?;
+            kill_point("registration written");
+        }
+    }
+    let file = match last {
+        Some(f) if is_last(&entries) => dir.join(&f.name),
+        _ => new_file,
+    };
+    let bytes = output::read_at_most(&file, register::MAX_FILE).map_err(|e| e.to_string())?;
+    let back = register::read_entries(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+    if back.len() != entries.len() || !back.iter().zip(&entries).all(|(a, b)| same_call(a, b)) {
+        return Err(format!("VERIFICATION FAILED: {} reads back with other registrations", file.display()));
+    }
+    Ok(Done { file, signed, sha256: output::sha256_hex(&bytes) })
+}
+
+/// Holds the lock of the registrations in `out`: a second run waits, and then sees what the first one registered.
+pub fn lock(out: &FsPath) -> Result<protection::Lock, String> {
+    ckpt::create_private_dir(out).map_err(|e| e.to_string())?;
+    protection::Lock::acquire(&out.join(REG_DIR)).map_err(|e| e.to_string())
+}
+
+/// A yes/no question that a flag can answer. Without a terminal the flag is needed.
+fn confirm(question: &str, want: &str, answered: bool, flag: &str) -> Result<(), String> {
+    if answered {
+        eprintln!("{flag}: going on");
+        return Ok(());
+    }
+    if !sys::stdin_is_tty() {
+        return Err(format!("stdin is not a terminal, so nobody can confirm that. Pass {flag}. Nothing was signed."));
+    }
+    let answer = sys::prompt_line(&format!("{question} Type {want} to go on [no]: "));
+    if answer.map_err(|e| format!("terminal: {e}"))?.trim() == want {
+        Ok(())
+    } else {
+        Err("stopped. Nothing was signed.".into())
+    }
 }
 
 /// Asks once, before any key is loaded, about the validators that have no EIP-8559 file: ERC-8570 asks occasional
 /// signers to get the key's file, and a key that signed elsewhere could sign at one of its leaves again.
-fn confirm_missing_history(missing: &[PathBuf], no_history: bool) -> Result<(), String> {
+fn confirm_missing_history(missing: &[String], no_history: bool) -> Result<(), String> {
     if missing.is_empty() {
         return Ok(());
     }
-    let list: Vec<String> = missing.iter().map(|f| format!("  {}", f.display())).collect();
     eprintln!(
-        "No EIP-8559 signing protection file for {} validator(s):\n{}\nWithout it, pqkeygen takes the key as one that \
-         has never signed: no proof of possession by another tool, never imported into a validator client or signer. \
-         If one has, stop and pass that tool's file with --signing-protection.",
+        "No EIP-8559 signing protection record for {} validator(s):\n  {}\nWithout it, pqkeygen takes the key as one \
+         that has never signed: no proof of possession by another tool, never imported into a validator client or \
+         signer. If one has, stop and pass that tool's file with --signing-protection.",
         missing.len(),
-        list.join("\n")
+        missing.join("\n  ")
     );
-    if no_history {
-        eprintln!("--no-history: going on");
-        return Ok(());
-    }
-    if !sys::stdin_is_tty() {
-        return Err("stdin is not a terminal, so nobody can confirm that. Pass --signing-protection with the file, \
-                    or --no-history. Nothing was signed."
-            .into());
-    }
-    let answer = sys::prompt_line("Have these keys never signed? Type yes to go on [no]: ")
-        .map_err(|e| format!("terminal: {e}"))?;
-    if answer.trim().eq_ignore_ascii_case("yes") {
-        Ok(())
-    } else {
-        Err("stopped: missing EIP-8559 files not accepted. Nothing was signed.".into())
-    }
-}
-
-/// Writes the registrations so far, in account order, to `file`.
-fn write_registrations(file: &FsPath, entries: &[serde_json::Value]) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(entries).expect("JSON values serialize");
-    pqkeygen_core::ckpt::write_private(file, json.as_bytes()).map_err(|e| e.to_string())
+    confirm("Have these keys never signed?", "yes", no_history, "--no-history")
 }
 
 pub fn run(mut args: Args) -> Result<(), String> {
     let t0 = Instant::now();
-    let eip8483: Eip8483 = args.value("--eip8483")?.ok_or("--eip8483 is required")?.parse()?;
-    let chain_id: u32 = args.num("--chain-id")?.ok_or("--chain-id is required")?;
-    if chain_id == 1 {
-        return Err(MAINNET_REFUSED.into());
-    }
-    let accounts = parse_range(&args.value("--validators")?.ok_or("--validators is required")?)?;
-    let bls_file = PathBuf::from(args.value("--bls-pubkeys-file")?.ok_or("--bls-pubkeys-file is required")?);
-    let sweep_threshold: u16 = args.num("--sweep-threshold")?.unwrap_or(0);
-    register::check_sweep_threshold(sweep_threshold).map_err(|e| e.to_string())?;
-    let gvr = match args.value("--genesis-validators-root")? {
-        Some(h) => hex::decode_array::<32>(&h).ok_or("--genesis-validators-root: 32 bytes of hex")?,
-        None => protection::known_genesis_validators_root(chain_id).ok_or_else(|| {
-            format!("chain {chain_id}: pass --genesis-validators-root, which the EIP-8559 file needs")
-        })?,
-    };
+    let network = network_with_rules(&mut args)?;
+    let eip8483 = network.registration()?;
+    let json_file = args.value("--from-json")?.ok_or("--from-json FILE is required")?;
+    let start: Option<u32> = args.num("--start-index")?;
     let given_file = args.value("--signing-protection")?.map(PathBuf::from);
-    let no_history = args.flag("--no-history");
-    let paths: Vec<Path> =
-        accounts.clone().map(|a| Path::validator(chain_id, a).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
-    let keys = bls_pubkeys(&bls_file, paths.len())?;
+    let answers = Answers {
+        yes: args.flag("--yes"),
+        changes: args.flag("--accept-changes"),
+        not_in_signer: args.flag("--not-in-signer"),
+        no_history: args.flag("--no-history"),
+    };
+    let bytes = output::read_at_most(&PathBuf::from(&json_file), validators::MAX_FILE).map_err(|e| e.to_string())?;
+    let text = |e: String| format!("{json_file}: {e}. Nothing was signed");
+    let file = File::parse(&bytes).map_err(text)?;
+    let list = file.list(&network, start).map_err(text)?;
+    if file.is_deposit_file() {
+        eprintln!("{DEPOSIT_WARNING}\n");
+    }
 
     let source = if args.flag("--from-mnemonic") {
         let b = b_arg(&mut args)?;
@@ -288,7 +599,7 @@ pub fn run(mut args: Args) -> Result<(), String> {
         }
         let vrf = args.value("--vrf-seed-hex")?.ok_or("--vrf-seed-hex is required with --xmss-seed-hex")?;
         let bundle = PathBuf::from(args.value("--bundle")?.ok_or("--bundle is required with --xmss-seed-hex")?);
-        if paths.len() != 1 {
+        if list.links().len() != 1 {
             return Err("--xmss-seed-hex signs for one validator".into());
         }
         Source::TestSeed {
@@ -317,47 +628,51 @@ pub fn run(mut args: Args) -> Result<(), String> {
             (out, None)
         }
     };
-    let time = output::unix_now();
-    let run = Run { t0, time, eip8483, chain_id, sweep_threshold, gvr, given_file, no_history, out };
-    sign_all(&run, &paths, &keys, source, build)
+    let given_file = given_file.as_deref();
+    let job = Job { out: &out, network: &network, eip8483, given_file, time: output::unix_now() };
+    sign_all(&job, &list, source, build, &answers, t0)
 }
 
-/// The settings of one register run.
-struct Run {
-    t0: Instant,
-    time: u64,
-    eip8483: Eip8483,
-    chain_id: u32,
-    sweep_threshold: u16,
-    gvr: [u8; 32],
-    given_file: Option<PathBuf>,
+/// The questions that flags have answered.
+struct Answers {
+    yes: bool,
+    changes: bool,
+    not_in_signer: bool,
     no_history: bool,
-    out: PathBuf,
 }
 
 fn sign_all(
-    run: &Run,
-    paths: &[Path],
-    keys: &[[u8; 48]],
+    job: &Job,
+    list: &List,
     source: Source,
     mut build: Option<super::Common>,
+    answers: &Answers,
+    t0: Instant,
 ) -> Result<(), String> {
-    let Run { t0, eip8483, chain_id, sweep_threshold, ref given_file, no_history, ref out, .. } = *run;
-    let mut missing: Vec<PathBuf> = Vec::new();
-    for p in paths {
-        let main = history(out, p, given_file, run.time)?.main;
-        if !main.exists() {
-            missing.push(main);
+    let out = job.out;
+    let text = |e: output::Error| e.to_string();
+    let paths = list.links().iter().map(|l| Path::validator(list.chain_id, l.index).map_err(|e| e.to_string()));
+    let paths: Vec<Path> = paths.collect::<Result<_, _>>()?;
+    let manifest = output::read_manifest(out).map_err(text)?;
+    if let Source::Keystore { .. } = source {
+        let none: Vec<u32> = paths.iter().filter(|p| manifest.get(p).is_none()).map(|p| p.account).collect();
+        if !none.is_empty() {
+            return Err(format!(
+                "{} has no key for index {}. {} does not list {}. Nothing was signed. Make the keys first, or use \
+                 --from-mnemonic for keys without a keystore",
+                out.display(),
+                output::ranges(&none),
+                output::MANIFEST,
+                paths.iter().find(|p| manifest.get(p).is_none()).expect("one")
+            ));
         }
     }
-    missing.dedup();
-    confirm_missing_history(&missing, no_history)?;
+    for p in &paths {
+        history_files(job, p)?;
+    }
+    let _lock = lock(out)?;
 
-    // Secrets, asked once for every validator.
-    let password = match &source {
-        Source::Keystore { password_file } => Some(secret(password_file.clone(), "keystore password: ", false)?),
-        _ => None,
-    };
+    // The mnemonic comes first: only it says whether an old registration without a manifest is of this key.
     let seed = match &source {
         Source::Mnemonic { mnemonic_file, language, passphrase_file, no_passphrase, .. } => {
             let typed = secret(mnemonic_file.clone(), "mnemonic: ", false)?;
@@ -371,61 +686,113 @@ fn sign_all(
             };
             let seed = mnemonic.to_seed(&passphrase);
             // Before anything is built, signed or written.
-            output::check_mnemonic(out, &seed[..]).map_err(|e| e.to_string())?;
-            build.as_mut().expect("built for --from-mnemonic").open_ckpt_key()?;
+            output::check_mnemonic(out, &seed[..]).map_err(text)?;
             Some(seed)
         }
         _ => None,
     };
+    let is_key = |path: &Path, pubkey: &[u8; 40]| -> Result<bool, String> {
+        match (&source, &seed) {
+            (Source::TestSeed { bundle, .. }, _) => {
+                let m = output::read_manifest(bundle).map_err(text)?;
+                Ok(m.keys.iter().any(|k| k.pubkey == hex::encode(pubkey)))
+            }
+            (Source::Mnemonic { b, .. }, Some(seed)) => {
+                Ok(pubkey.starts_with(&output::public_param(&seed[..], path, *b).map_err(text)?))
+            }
+            _ => Ok(manifest.get(path).is_some_and(|k| k.pubkey == hex::encode(pubkey))),
+        }
+    };
+    let old = Old::read(out)?;
+    let plan = plan(job, &old, list, None, &is_key)?;
 
-    let reg_dir = out.join("pq_registrations");
-    pqkeygen_core::ckpt::create_private_dir(&reg_dir).map_err(|e| e.to_string())?;
-    let reg_file = reg_dir.join(format!("pq_registration_data-{}.json", output::unix_now()));
-    let mut entries = Vec::new();
-    for (path, bls) in paths.iter().zip(keys) {
-        let loaded = match &source {
-            Source::Keystore { .. } => load_keystore(out, path, password.as_ref().expect("asked above"))?,
+    eprintln!("{}\n{}\n", target(job.network, job.eip8483), list.summary());
+    for p in &plan {
+        eprintln!("{}", lines(p, manifest.get(&p.path).map(|k| k.pubkey.as_str())));
+    }
+    if plan.iter().any(|p| !p.changes.is_empty()) {
+        confirm(
+            "\nThe list changes older registrations, see CHANGED above.",
+            "CHANGE",
+            answers.changes,
+            "--accept-changes",
+        )?;
+    }
+    confirm(
+        "\nCompare the contract address and the value with the page of the network, and the list code with the one of \
+         validators-file. Is everything right?",
+        "yes",
+        answers.yes,
+        "--yes",
+    )?;
+    let to_sign: Vec<&Planned> = plan.iter().filter(|p| p.old.is_none()).collect();
+    if !to_sign.is_empty() && job.given_file.is_none() {
+        eprintln!(
+            "If one of the keys that sign now is in a validator client or signer, stop, export that signer's EIP-8559 \
+             file and pass it with --signing-protection."
+        );
+        confirm("Is none of them in a signer?", "yes", answers.not_in_signer, "--not-in-signer")?;
+    }
+    let mut missing = Vec::new();
+    let gvr = &job.network.genesis_validators_root;
+    for p in &to_sign {
+        let (main, _) = history_files(job, &p.path)?;
+        let listed = match (protection::read(&main, gvr).map_err(|e| e.to_string())?, manifest.get(&p.path)) {
+            (None, _) => false,
+            (Some(h), Some(k)) if job.given_file.is_some() => h.pubkeys().iter().any(|pk| hex::encode(pk) == k.pubkey),
+            (Some(_), _) => true,
+        };
+        if !listed {
+            missing.push(format!("{}: {}", p.path, main.display()));
+        }
+    }
+    confirm_missing_history(&missing, answers.no_history)?;
+
+    let password = match &source {
+        Source::Keystore { password_file } if !to_sign.is_empty() => {
+            Some(secret(password_file.clone(), "keystore password: ", false)?)
+        }
+        _ => None,
+    };
+    if let Some(c) = build.as_mut() {
+        c.open_ckpt_key()?;
+    }
+    let mut load_key = |path: &Path| -> Result<Loaded, String> {
+        match &source {
+            Source::Keystore { .. } => load_keystore(out, path, password.as_ref().expect("asked above")),
             Source::TestSeed { xmss, vrf, bundle } => {
                 let seeds = KeySeeds { xmss: xmss.clone(), vrf: vrf.clone() };
-                let m = output::read_manifest(bundle).map_err(|e| e.to_string())?;
+                let m = output::read_manifest(bundle).map_err(text)?;
                 let [e] = m.keys.as_slice() else {
                     return Err(format!("{}: {} keys, want one", bundle.display(), m.keys.len()));
                 };
-                load(bundle, e, &seeds, &decode40(&e.pubkey, "manifest pubkey")?)?
+                load(bundle, e, &seeds, &decode40(&e.pubkey, "manifest pubkey")?)
             }
             Source::Mnemonic { b, .. } => {
                 let c = build.as_mut().expect("built for --from-mnemonic");
                 let account_seed =
                     derive::account_seed(&seed.as_ref().expect("asked above")[..], path).map_err(|e| e.to_string())?;
                 let seeds = KeySeeds::from_account_seed(&account_seed);
-                rebuild(c, &seeds, &KeySpec { path: *path, b: *b }, out, t0)?
+                rebuild(c, &seeds, &KeySpec { path: *path, b: *b }, out, t0)
             }
-        };
-        let request = Request { eip8483, chain_id, bls_pubkey: *bls, sweep_threshold };
-        let (reg, file) = register_one(&loaded, &request, run, path).map_err(|e| format!("{path}: {e}"))?;
-        eprintln!(
-            "{} {path}: proof of possession at leaf {} for BLS 0x{}, leaf recorded in {}",
-            elapsed(t0),
-            reg.leaf,
-            hex::encode(bls),
-            file.display()
-        );
-        entries.push(reg.to_json(&path.to_string()));
-        write_registrations(&reg_file, &entries)?;
-    }
+        }
+    };
+    let say = |line: &str| eprintln!("{} {line}", elapsed(t0));
+    let done = carry_out(job, &old, &plan, &mut load_key, &|| Ok(()), &say)?;
     if let Some(c) = build.as_mut() {
         c.backend.wipe().map_err(|e| e.to_string())?;
     }
     eprintln!(
-        "{} done: {} registration(s) in {}\nSend each calldata to {} from the validator's withdrawal address with \
-         value {} wei ({}).\nImport each key's EIP-8559 file, as it is now, into every signer of the key together \
-         with the key, and never sign for it again with a copy of an older file.",
+        "{} done: {} signed, {} signed before\n{}\nFile         {}\nsha256       {}\nThe file has every registration \
+         for this contract. Send each calldata from the validator's withdrawal address. If a call fails, send the same \
+         calldata again.\nThen import each key's EIP-8559 file, as it is now, into the signer together with the key. \
+         After that only the signer's own export is a valid copy.",
         elapsed(t0),
-        entries.len(),
-        reg_file.display(),
-        eip8483.validator_contract(),
-        eip8483.value_wei(),
-        eip8483.name()
+        done.signed,
+        plan.len() - done.signed,
+        target(job.network, job.eip8483),
+        done.file.display(),
+        done.sha256
     );
     Ok(())
 }

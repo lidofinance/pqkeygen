@@ -7,7 +7,7 @@
 //!   keystore-<key>-<time>.treecache      ERC-8519 tree cache (version 1, level 10), full keys
 //!   keystore-<key>-<time>.vrfcache       leanVM's leanVRF cache (LE32 first slot | LE32 last slot | cached nodes)
 //!   keystore-<key>-<time>.xmsscache      leanVM's leanXMSS cache (LE32 first leaf | LE32 last leaf | level-10
-//!                                        nodes), for keys without a .treecache
+//!                                        nodes), for pruned keys
 //!   signing_protection-<key>-<time>.json EIP-8559: the leaves the key has used
 //! ```
 //!
@@ -155,10 +155,10 @@ pub struct KeyEntry {
     pub vrf_slots: [u32; 2],
     /// `None` with `--no-keystore`.
     pub keystore: Option<String>,
-    /// The EIP-8559 file. `None` until there is one: `generate` writes it when it knows the chain's genesis validators
-    /// root, else `register` does. No hash, because the file changes with every signature.
+    /// The EIP-8559 file. `None` for a key from raw test seeds, and for a key that an older pqkeygen made on a chain it
+    /// did not know, until `register` writes one. No hash, because the file changes with every signature.
     pub signing_protection: Option<String>,
-    /// The leanXMSS nodes, in exactly one of two formats: `treecache` for full keys, else `xmss_cache`.
+    /// The leanXMSS nodes, in exactly one of two formats: `treecache` for full keys, `xmss_cache` for pruned ones.
     pub treecache: Option<FileInfo>,
     pub xmss_cache: Option<FileInfo>,
     pub vrf_cache: FileInfo,
@@ -399,6 +399,47 @@ pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Reads a file, or fails if it has more than `max` bytes.
+pub fn read_at_most(path: &FsPath, max: u64) -> Result<Vec<u8>, Error> {
+    let f = fs::File::open(path).map_err(io(path))?;
+    read_open(f, path, max)
+}
+
+/// [`read_at_most`] for a file on a USB stick, which can hold anything: only a regular file, and no link is followed.
+pub fn read_untrusted(path: &FsPath, max: u64) -> Result<Vec<u8>, Error> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let f = fs::OpenOptions::new().read(true).custom_flags(flags).open(path).map_err(io(path))?;
+    if !f.metadata().map_err(io(path))?.is_file() {
+        return Err(Error::Folder(format!("{} is not a regular file", path.display())));
+    }
+    read_open(f, path, max)
+}
+
+fn read_open(f: fs::File, path: &FsPath, max: u64) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    f.take(max + 1).read_to_end(&mut bytes).map_err(io(path))?;
+    if bytes.len() as u64 > max {
+        return Err(Error::Folder(format!("{} has more than {max} bytes", path.display())));
+    }
+    Ok(bytes)
+}
+
+/// `0-4, 7, 9-10` for a sorted list.
+pub fn ranges(v: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+            j += 1;
+        }
+        parts.push(if i == j { v[i].to_string() } else { format!("{}-{}", v[i], v[j]) });
+        i = j + 1;
+    }
+    parts.join(", ")
+}
+
 /// The ERC-8519 tree cache of a full key's leanVM cache: version 1, level 10, the `2^22` nodes. `None` for a
 /// pruned key, whose nodes are not the full tree's.
 pub fn erc8519_tree_cache(xmss_cache: &[u8]) -> Option<Vec<u8>> {
@@ -421,7 +462,7 @@ fn io(path: &FsPath) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |e| Error::Read(path.display().to_string(), e)
 }
 
-fn sync_dir(dir: &FsPath) -> Result<(), Error> {
+pub fn sync_dir(dir: &FsPath) -> Result<(), Error> {
     fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
 }
 
@@ -772,9 +813,8 @@ fn foreign_history(out: &FsPath, path: &Path, time: u64) -> Error {
 fn read_history(out: &FsPath, path: &Path, time: u64, gvr: Option<&[u8; 32]>) -> Result<Interchange, Error> {
     let name = Names::new(path, time).signing_protection();
     let file = out.join(KEYS_DIR).join(&name);
-    let gvr = gvr.ok_or_else(|| {
-        Error::Folder(format!("{path}: pass --genesis-validators-root to go on with {}", file.display()))
-    })?;
+    let gvr = gvr
+        .ok_or_else(|| Error::Folder(format!("{path}: a key from a test seed cannot take over {}", file.display())))?;
     protection::read(&file, gvr)?.ok_or_else(|| Error::Folder(format!("{} is gone", file.display())))
 }
 
@@ -783,9 +823,8 @@ pub struct NewKey<'a> {
     pub spec: &'a KeySpec,
     pub key: &'a KeyOutput,
     pub keystore: Option<&'a Keystore>,
-    /// Store a full key's nodes as `.treecache`; else, and for a pruned key, as `.xmsscache`.
-    pub treecache: bool,
-    /// The chain's genesis validators root, for the key's empty EIP-8559 file. `None` writes no such file.
+    /// The chain's genesis validators root, for the key's empty EIP-8559 file. `None`, for raw test seeds, writes no such
+    /// file.
     pub gvr: Option<&'a [u8; 32]>,
     pub backend: &'a pqkeygen_backend::BackendInfo,
     pub run: &'a RunNotes,
@@ -897,8 +936,7 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
     let vrf_cache =
         put(names.vrfcache(), "leanvm-0.25 leanVRF cache: LE32 first | LE32 last | cached nodes", &key.vrf_cache)?;
     step("vrfcache");
-    let tree = new.treecache.then(|| erc8519_tree_cache(&key.xmss_cache)).flatten();
-    let (treecache, xmss_cache) = match tree {
+    let (treecache, xmss_cache) = match erc8519_tree_cache(&key.xmss_cache) {
         Some(tc) => {
             if leanvm_cache(&tc).as_ref() != Some(&key.xmss_cache) {
                 return Err(Error::Check(format!("{path}: the .treecache does not give the nodes back")));
@@ -981,15 +1019,6 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
     };
     manifest.put(entry.clone());
     write_manifest(out, &manifest, step)?;
-    if let Some(old) = old
-        && old.nodes().file != entry.nodes().file
-    {
-        // The same nodes in the other format, which the manifest no longer lists.
-        let f = at(&old.nodes().file);
-        if exists(&f)? {
-            fs::remove_file(&f).map_err(io(&f))?;
-        }
-    }
     remove_note(out, &manifest)?;
     Ok(Written::New(entry))
 }

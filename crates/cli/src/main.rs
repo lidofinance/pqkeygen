@@ -1,14 +1,16 @@
 //! pqkeygen: leanXMSS and leanVRF validator keys from an operator's mnemonic, on a pluggable backend.
 //!
 //!   pqkeygen list-backends
-//!   pqkeygen generate --chain-id ID --validators A..B --out DIR [options]
+//!   pqkeygen generate --network NAME --validators A..B --out DIR [options]
 //!   pqkeygen build-test-seed --xmss-seed-hex H --vrf-seed-hex H --b B --out DIR [--backend B]   (TEST SEEDS ONLY)
-//!   pqkeygen register --eip8483 VERSION --chain-id ID --validators A..B --out DIR --bls-pubkeys-file F [options]
+//!   pqkeygen register --network NAME --from-json FILE --out DIR [options]
+//!   pqkeygen validators-file | check-registration   (on an online computer, before and after register)
 //!   pqkeygen station   (the menu of the offline keygen ISO; see station/mod.rs)
 //!
 //! Secrets never come as flags. The mnemonic, BIP-39 passphrase and keystore password come from the terminal (no
 //! echo) or from files (`/dev/fd/N` works). Without --mnemonic-file, stdin must be a terminal.
 
+mod lists;
 mod register;
 // The station mounts and formats disks with Linux calls; it runs only on the ISO.
 #[cfg(target_os = "linux")]
@@ -24,20 +26,24 @@ use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
 use pqkeygen_core::keystore::{self, Kdf, Keystore};
-use pqkeygen_core::protection;
+use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::{ecc, hex, output};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
 usage:
   pqkeygen list-backends
-  pqkeygen generate --chain-id ID --validators A..B --out DIR [options]
-  pqkeygen register --eip8483 VERSION --chain-id ID --validators A..B --out DIR --bls-pubkeys-file F [options]
-                             (pqkeygen help: the register options)
+  pqkeygen generate --network NAME --validators A..B --out DIR [options]
+  pqkeygen register --network NAME --from-json FILE --out DIR [options]
+  pqkeygen validators-file --network NAME --deposit-data FILE|--pubkeys FILE [options]
+  pqkeygen check-registration --network NAME --file FILE [options]
+                             (pqkeygen help: the options of the last three)
   pqkeygen station           the guided keygen of the offline station ISO (runs as root, erases USB disks)
 
 generate options:
-  --chain-id ID              ERC-8517 chain id (1 mainnet, 560048 hoodi). Required.
+  --network NAME             mainnet, hoodi or sepolia. This or --network-file is required.
+  --network-file FILE        another network: a JSON file in the format of the EthStaker deposit CLI's
+                             --devnet_chain_setting, with chain_id and genesis_validator_root
   --validators A..B          accounts A to B-1; also A..=B or a single A. Required.
   --out DIR                  output directory (0700): manifest.json and validator_keys/. A rerun skips the keys the
                              manifest has and adds the others. Required.
@@ -59,8 +65,6 @@ generate options:
   --keystore-password-file F ERC-8519 keystore password from a file
   --no-keystore              write no keystore (public bundle only, e.g. on a keygen station)
   --kdf scrypt|pbkdf2        keystore KDF (default scrypt, n = 2^18)
-  --no-treecache             store a full key's tree nodes as .xmsscache (leanVM's format) instead of the ERC-8519
-                             .treecache, which is written by default and which other tools read
   --samples N                level-10 nodes the CPU recomputes per key (default 256, plus first and last)
   --auth-paths N             auth paths checked per key (default 16, plus first and last)
   --passes N                 build every cached node N times (1 to 5) and accept it when all builds agree; a
@@ -71,8 +75,6 @@ generate options:
   --allow-network            run even while a network interface other than loopback is up (default: refuse)
   --force                    build finished validators again, over their files. It must give the same key. The
                              signing_protection file stays as it is
-  --genesis-validators-root H  the chain's, for each key's empty EIP-8559 file (built in for mainnet, sepolia and
-                             hoodi; on other chains without it no file is written)
 ";
 
 struct Args {
@@ -120,6 +122,19 @@ impl Args {
     }
 }
 
+/// The network of `--network` or `--network-file`.
+fn network_arg(args: &mut Args) -> Result<Network, String> {
+    match (args.value("--network")?, args.value("--network-file")?) {
+        (Some(name), None) => network::by_name(&name),
+        (None, Some(f)) => {
+            let bytes = output::read_at_most(&PathBuf::from(&f), network::MAX_FILE).map_err(|e| e.to_string())?;
+            Network::from_file(&bytes).map_err(|e| format!("{f}: {e}"))
+        }
+        (Some(_), Some(_)) => Err("give --network or --network-file, not both".into()),
+        (None, None) => Err("--network NAME or --network-file FILE is required".into()),
+    }
+}
+
 /// `A..B`, `A..=B` or `A`.
 fn parse_range(s: &str) -> Result<std::ops::Range<u32>, String> {
     let bad = || format!("--validators: {s:?} is not A..B, A..=B or A");
@@ -156,12 +171,14 @@ fn main() -> ExitCode {
         "generate" => generate(args),
         "build-test-seed" => build_test_seed(args),
         "register" => register::run(args),
+        "validators-file" => lists::validators_file(args),
+        "check-registration" => lists::check_registration(args),
         #[cfg(target_os = "linux")]
         "station" => station::run(args),
         #[cfg(not(target_os = "linux"))]
         "station" => Err("the station runs on Linux only (the offline keygen ISO)".into()),
         "-h" | "--help" | "help" => {
-            print!("{USAGE}\n{}", register::USAGE);
+            print!("{USAGE}\n{}\n{}", register::USAGE, lists::USAGE);
             Ok(())
         }
         other => Err(format!("unknown command {other:?}\n\n{USAGE}")),
@@ -374,7 +391,7 @@ fn b_arg(args: &mut Args) -> Result<u32, String> {
 
 fn generate(mut args: Args) -> Result<(), String> {
     let t0 = Instant::now();
-    let chain_id: u32 = args.num("--chain-id")?.ok_or("--chain-id is required")?;
+    let Network { chain_id, genesis_validators_root: gvr, .. } = network_arg(&mut args)?;
     let accounts = parse_range(&args.value("--validators")?.ok_or("--validators is required")?)?;
     let b = b_arg(&mut args)?;
     let mnemonic_file = args.value("--mnemonic-file")?;
@@ -392,12 +409,7 @@ fn generate(mut args: Args) -> Result<(), String> {
         Some("pbkdf2") => Kdf::PBKDF2,
         Some(other) => return Err(format!("--kdf {other}: scrypt or pbkdf2")),
     };
-    let treecache = !args.flag("--no-treecache");
     let force = args.flag("--force");
-    let gvr = match args.value("--genesis-validators-root")? {
-        Some(h) => Some(hex::decode_array::<32>(&h).ok_or("--genesis-validators-root: 32 bytes of hex")?),
-        None => protection::known_genesis_validators_root(chain_id),
-    };
     // Validate every path and index before asking for any secret.
     let paths: Vec<Path> =
         accounts.clone().map(|a| Path::validator(chain_id, a).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
@@ -406,7 +418,7 @@ fn generate(mut args: Args) -> Result<(), String> {
     }
     let out = PathBuf::from(args.peek("--out").ok_or("--out is required")?);
     for path in &paths {
-        output::before_build(&out, path, force, gvr.as_ref(), None).map_err(|e| e.to_string())?;
+        output::before_build(&out, path, force, Some(&gvr), None).map_err(|e| e.to_string())?;
     }
     let setup = common(&mut args)?;
     args.done()?;
@@ -428,7 +440,7 @@ fn generate(mut args: Args) -> Result<(), String> {
     output::check_mnemonic(&c.out, &seed[..]).map_err(|e| e.to_string())?;
     let before = |path: &Path| {
         let p = output::public_param(&seed[..], path, b)?;
-        output::before_build(&out, path, force, gvr.as_ref(), Some(&p))
+        output::before_build(&out, path, force, Some(&gvr), Some(&p))
     };
     for path in &paths {
         before(path).map_err(|e| e.to_string())?;
@@ -444,12 +456,6 @@ fn generate(mut args: Args) -> Result<(), String> {
         Some(pw)
     };
 
-    if gvr.is_none() {
-        eprintln!(
-            "note: chain {chain_id} has no built-in genesis validators root, so no EIP-8559 file is written. \
-             Pass --genesis-validators-root to write one; register writes it on first use."
-        );
-    }
     let mut built = 0;
     for path in &paths {
         // Again: another process may have finished the key by now.
@@ -464,7 +470,7 @@ fn generate(mut args: Args) -> Result<(), String> {
             password.as_ref().map(|pw| make_keystore(&account_seed, pw, pubkey, path, kdf)).transpose()
         };
         let say = |line: &str| eprintln!("{} {path}: {line}", elapsed(t0));
-        let store = Store { keystore: &ks, treecache, gvr: gvr.as_ref(), force, seed: Some(&seed[..]) };
+        let store = Store { keystore: &ks, gvr: Some(&gvr), force, seed: Some(&seed[..]) };
         if build_one(&mut c, &seeds, &spec, &store, &say)? {
             built += 1;
         }
@@ -529,7 +535,6 @@ type KeystoreFn<'a> = dyn Fn(&[u8; 40]) -> Result<Option<Keystore>, String> + 'a
 /// How a key is stored.
 struct Store<'a> {
     keystore: &'a KeystoreFn<'a>,
-    treecache: bool,
     gvr: Option<&'a [u8; 32]>,
     force: bool,
     seed: Option<&'a [u8]>,
@@ -573,7 +578,6 @@ fn build_one(
         spec,
         key: &key,
         keystore: ks.as_ref(),
-        treecache: store.treecache,
         gvr: store.gvr,
         backend: &c.backend.info(),
         run: &c.run,
@@ -609,7 +613,8 @@ fn build_one(
     Ok(true)
 }
 
-/// In test mode, PQKEYGEN_KILL_AT names the step of [`output::write_key`] at which the process kills itself.
+/// In test mode, PQKEYGEN_KILL_AT names the step of [`output::write_key`], of `register` or of a copy to the PUBLIC USB at
+/// which the process kills itself.
 fn kill_point(step: &str) {
     if test_mode() && std::env::var("PQKEYGEN_KILL_AT").as_deref() == Ok(step) {
         unsafe { libc::raise(libc::SIGKILL) };
@@ -647,7 +652,6 @@ fn build_test_seed(mut args: Args) -> Result<(), String> {
         hex::decode_array(&args.value("--vrf-seed-hex")?.ok_or("--vrf-seed-hex")?).ok_or("vrf seed: 32 bytes hex")?;
     let account: u32 = args.num("--account")?.unwrap_or(0);
     let b = b_arg(&mut args)?;
-    let treecache = !args.flag("--no-treecache");
     let setup = common(&mut args)?;
     args.done()?;
     let mut c = setup.confirm()?;
@@ -660,7 +664,7 @@ fn build_test_seed(mut args: Args) -> Result<(), String> {
         return Ok(());
     }
     c.open_ckpt_key()?;
-    let store = Store { keystore: &|_| Ok(None), treecache, gvr: None, force: false, seed: None };
+    let store = Store { keystore: &|_| Ok(None), gvr: None, force: false, seed: None };
     build_one(&mut c, &seeds, &spec, &store, &say)?;
     c.backend.wipe().map_err(|e| e.to_string())?;
     c.warn_again();

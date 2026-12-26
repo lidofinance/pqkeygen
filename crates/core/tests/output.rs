@@ -51,25 +51,14 @@ fn write(
     ks: Option<&keystore::Keystore>,
     run: &RunNotes,
 ) -> KeyEntry {
-    let new = NewKey {
-        spec,
-        key,
-        keystore: ks,
-        treecache: true,
-        gvr: None,
-        backend: &cpu_info(),
-        run,
-        force: false,
-        seed: None,
-    };
+    let new = NewKey { spec, key, keystore: ks, gvr: None, backend: &cpu_info(), run, force: false, seed: None };
     match output::write_key(out, &new, &no_step).unwrap() {
         Written::New(e) => e,
         Written::Already(_) => panic!("already there"),
     }
 }
 
-/// A full key with made-up nodes, which `write_key` does not look into: the nodes go to the .treecache alone, or with
-/// --no-treecache to the .xmsscache alone, and `--force` changes from one to the other.
+/// A full key with made-up nodes, which `write_key` does not look into: the nodes go to the .treecache alone.
 #[test]
 fn a_full_key_stores_its_nodes_once() {
     let root = std::env::temp_dir().join(format!("pqkeygen-nodes-{}", std::process::id()));
@@ -86,18 +75,9 @@ fn a_full_key_stores_its_nodes_once() {
     let ecc = Ecc { status: Status::Unknown, controllers: vec![], corrected: None, uncorrected: None };
     let run = RunNotes { time: 100, ecc, single_pass_accepted_by: None, mnemonic_languages: vec![] };
     let later = RunNotes { time: 200, ..run.clone() };
-    let store = |treecache, force, run| {
-        let new = NewKey {
-            spec: &spec,
-            key: &key,
-            keystore: None,
-            treecache,
-            gvr: None,
-            backend: &cpu_info(),
-            run,
-            force,
-            seed: None,
-        };
+    let store = |force, run| {
+        let new =
+            NewKey { spec: &spec, key: &key, keystore: None, gvr: None, backend: &cpu_info(), run, force, seed: None };
         output::write_key(&root, &new, &no_step).unwrap()
     };
     let caches = || {
@@ -109,24 +89,22 @@ fn a_full_key_stores_its_nodes_once() {
         v
     };
     let n = Names::new(&spec.path, 100);
-    assert!(matches!(store(true, false, &run), Written::New(e) if e.treecache.is_some() && e.xmss_cache.is_none()));
+    assert!(matches!(store(false, &run), Written::New(e) if e.treecache.is_some() && e.xmss_cache.is_none()));
     assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
     let tc = std::fs::read(root.join(KEYS_DIR).join(n.treecache())).unwrap();
     assert_eq!(output::leanvm_cache(&tc).unwrap(), key.xmss_cache);
     // A second run without --force writes nothing.
-    assert!(matches!(store(false, false, &later), Written::Already(e) if e.time == 100));
+    assert!(matches!(store(false, &later), Written::Already(e) if e.time == 100));
     assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
     // --force keeps the time.
-    assert!(matches!(store(false, true, &later), Written::New(e) if e.time == 100 && e.treecache.is_none()));
-    assert_eq!(caches(), [n.vrfcache(), n.xmsscache()]);
-    assert_eq!(std::fs::read(root.join(KEYS_DIR).join(n.xmsscache())).unwrap(), key.xmss_cache);
+    assert!(matches!(store(true, &later), Written::New(e) if e.time == 100 && e.treecache.is_some()));
+    assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
     // --force with another key: nothing changes.
     let other = KeyOutput { pubkey: [9; 40], vrf_cache: vec![1; 100], ..key };
     let new = NewKey {
         spec: &spec,
         key: &other,
         keystore: None,
-        treecache: true,
         gvr: None,
         backend: &cpu_info(),
         run: &later,
@@ -135,7 +113,7 @@ fn a_full_key_stores_its_nodes_once() {
     };
     let Err(e) = output::write_key(&root, &new, &no_step) else { panic!("another key was written") };
     assert!(e.to_string().contains("gives another key"), "{e}");
-    assert_eq!(caches(), [n.vrfcache(), n.xmsscache()]);
+    assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
     output::check_caches(&root, &output::done(&root, &spec.path).unwrap().unwrap()).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }

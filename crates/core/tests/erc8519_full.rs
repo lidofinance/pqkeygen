@@ -2,7 +2,7 @@
 //! the "abandon ... about" mnemonic, passphrase TREZOR). Building that key takes about 16 min on an RTX 5060 Ti, so
 //! this test is ignored and reads the key from PQKEYGEN_TC0_OUT, the output directory:
 //!
-//!   pqkeygen generate --chain-id 1 --validators 0 --backend cuda --out OUT ...
+//!   pqkeygen generate --network mainnet --validators 0 --backend cuda --out OUT ...
 //!   PQKEYGEN_TC0_OUT=OUT cargo test -p pqkeygen-core --test erc8519_full -- --ignored
 
 use lean_xmss::internals::node;

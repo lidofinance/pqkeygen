@@ -15,11 +15,10 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::hex;
+use crate::{hex, json as strict_json, network};
 
 /// `interchange_format_version` of EIP-8559.
 pub const INTERCHANGE_FORMAT_VERSION: &str = "6";
@@ -36,15 +35,9 @@ pub enum Error {
     OtherChain { found: String, want: String },
 }
 
-/// The genesis validators root of the chains whose root is fixed, by chain id: mainnet, Sepolia and Hoodi.
+/// The genesis validators root of a built-in chain.
 pub fn known_genesis_validators_root(chain_id: u32) -> Option<[u8; 32]> {
-    let hex = match chain_id {
-        1 => "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
-        11155111 => "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078",
-        560048 => "212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
-        _ => return None,
-    };
-    hex::decode_array(hex)
+    network::by_chain_id(chain_id).map(|n| n.genesis_validators_root)
 }
 
 /// One EIP-8559 file.
@@ -93,67 +86,6 @@ fn ranges_of(item: &Map<String, Value>) -> Result<Vec<(u32, u32)>, Error> {
         .collect()
 }
 
-/// A JSON value with no repeated object key at any depth. serde_json's own `Value` keeps the last of two equal keys, so
-/// a second `used_leaf_ranges` in an item would hide the leaves of the first.
-struct UniqueKeys(Value);
-
-impl<'de> Deserialize<'de> for UniqueKeys {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Value;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON value")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
-                let mut m = Map::new();
-                while let Some((k, UniqueKeys(v))) = entries.next_entry::<String, _>()? {
-                    if m.contains_key(&k) {
-                        return Err(A::Error::custom(format!("repeated key {k:?}")));
-                    }
-                    m.insert(k, v);
-                }
-                Ok(Value::Object(m))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
-                let mut s = Vec::new();
-                while let Some(UniqueKeys(v)) = items.next_element()? {
-                    s.push(v);
-                }
-                Ok(Value::Array(s))
-            }
-
-            fn visit_str<E>(self, s: &str) -> Result<Value, E> {
-                Ok(s.into())
-            }
-
-            fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
-                Ok(b.into())
-            }
-
-            fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-                Ok(n.into())
-            }
-
-            fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-                Ok(n.into())
-            }
-
-            fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
-                Ok(n.into())
-            }
-
-            fn visit_unit<E>(self) -> Result<Value, E> {
-                Ok(Value::Null)
-            }
-        }
-        d.deserialize_any(V).map(UniqueKeys)
-    }
-}
-
 impl Interchange {
     /// A file with no item.
     pub fn new(genesis_validators_root: [u8; 32]) -> Self {
@@ -162,7 +94,25 @@ impl Interchange {
 
     /// Parses a file and checks that it is for the chain of `genesis_validators_root`.
     pub fn parse(bytes: &[u8], genesis_validators_root: &[u8; 32]) -> Result<Self, Error> {
-        let UniqueKeys(doc) = serde_json::from_slice(bytes).map_err(|e| Error::Format(e.to_string()))?;
+        let i = Self::parse_any(bytes)?;
+        i.check_chain(genesis_validators_root)?;
+        Ok(i)
+    }
+
+    /// Fails unless the file is for the chain of `genesis_validators_root`.
+    pub fn check_chain(&self, genesis_validators_root: &[u8; 32]) -> Result<(), Error> {
+        if self.genesis_validators_root != *genesis_validators_root {
+            return Err(Error::OtherChain {
+                found: format!("0x{}", hex::encode(&self.genesis_validators_root)),
+                want: format!("0x{}", hex::encode(genesis_validators_root)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Parses a file of any chain.
+    pub fn parse_any(bytes: &[u8]) -> Result<Self, Error> {
+        let doc = strict_json::strict(bytes).map_err(Error::Format)?;
         let meta = doc.get("metadata").and_then(Value::as_object).ok_or_else(|| Error::Format("no metadata".into()))?;
         let version = meta.get("interchange_format_version").and_then(Value::as_str);
         if version != Some(INTERCHANGE_FORMAT_VERSION) {
@@ -176,12 +126,6 @@ impl Interchange {
             .filter(|s| s.starts_with("0x"))
             .and_then(hex::decode_array::<32>)
             .ok_or_else(|| Error::Format("genesis_validators_root is not 32 bytes of 0x-prefixed hex".into()))?;
-        if gvr != *genesis_validators_root {
-            return Err(Error::OtherChain {
-                found: format!("0x{}", hex::encode(&gvr)),
-                want: format!("0x{}", hex::encode(genesis_validators_root)),
-            });
-        }
         let data = doc.get("data").and_then(Value::as_array).ok_or_else(|| Error::Format("no data array".into()))?;
         let mut items = Vec::with_capacity(data.len());
         for item in data {
@@ -235,8 +179,9 @@ impl Interchange {
 
     /// Adds the ranges the key's history here lacks. For a key whose leaves are recorded in two files.
     pub fn add_ranges(&mut self, pubkey: &[u8; 40], ranges: &[(u32, u32)]) {
+        let mut known: std::collections::HashSet<_> = self.history(pubkey).into_iter().collect();
         for r in ranges {
-            if !self.history(pubkey).contains(r) {
+            if known.insert(*r) {
                 self.record_range(pubkey, r.0, r.1);
             }
         }

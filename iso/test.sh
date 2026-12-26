@@ -1,9 +1,9 @@
 #!/bin/bash
-# Boots an ISO headless in QEMU with iso/test-qemu.py, in a throwaway container (QEMU, OVMF and mtools from the ISO's
+# Boots an ISO headless in QEMU with iso/test-qemu.py, in a throwaway container (QEMU, OVMF, mtools and exfatprogs from the ISO's
 # Ubuntu snapshot). Uses KVM if the host has /dev/kvm, else plain emulation, which is several times slower.
 #
 # usage: iso/test.sh ISO WORKDIR [SCENARIO...]
-#   SCENARIO  as in iso/test-qemu.py (default: boot new)
+#   SCENARIO  as in iso/test-qemu.py (default: boot new register)
 # NO_KVM=1 leaves KVM out, to see how long the test takes without it.
 # WORKDIR gets out-SCENARIO.log, the serial logs and the disk images.
 set -euo pipefail
@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 iso=$(realpath "$1") work=$2
 shift 2
-[ $# -gt 0 ] || set -- boot new
+[ $# -gt 0 ] || set -- boot new register
 mkdir -p "$work"
 work=$(realpath "$work")
 image=$(sed -n 's/^image=\([^ ]*\).*/\1/p' "$here/build.sh")
@@ -29,7 +29,7 @@ trap "chown -R $HOST_UID /work" EXIT
 echo "Acquire::https::CaInfo \"/run/host-ca.crt\";" >/etc/apt/apt.conf.d/99host-ca
 apt-get update -qq --snapshot "$SNAPSHOT"
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --snapshot "$SNAPSHOT" \
-    qemu-system-x86 ovmf mtools python3 >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; exit 1; }
+    qemu-system-x86 ovmf mtools exfatprogs python3 >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; exit 1; }
 rc=0
 for s in "$@"; do
     echo "== $s"

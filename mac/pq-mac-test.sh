@@ -107,7 +107,7 @@ chmod 600 "$RUN/test-mnemonic.txt" "$RUN/test-pass.txt"
 # $RUN/gen-NAME/out. Its log is $RUN/gen-NAME.log; the exit code is returned.
 gen() {
   name=$1; backend=$2; shift 2
-  "$PQ" generate --chain-id 560048 --validators 0 --b 16 --pruned --no-keystore --allow-network \
+  "$PQ" generate --network hoodi --validators 0 --b 16 --pruned --no-keystore --allow-network \
     --backend "$backend" --mnemonic-file "$RUN/test-mnemonic.txt" --passphrase-file "$RUN/test-pass.txt" \
     --out "$RUN/gen-$name/out" --checkpoint-dir "$RUN/gen-$name/ckpt" "$@" < /dev/null > "$RUN/gen-$name.log" 2>&1
 }
@@ -184,7 +184,7 @@ note "same pubkey and vrf root on $GPU (vrf cpu and gpu, 2 and 3 passes) and cpu
 
 echo
 echo "--- online refusal (no --allow-network)"
-"$PQ" generate --chain-id 560048 --validators 0 --b 12 --pruned --no-keystore --i-accept-single-pass \
+"$PQ" generate --network hoodi --validators 0 --b 12 --pruned --no-keystore --i-accept-single-pass \
   --backend "$GPU" --mnemonic-file "$RUN/test-mnemonic.txt" --passphrase-file "$RUN/test-pass.txt" \
   --out "$RUN/online-test" < /dev/null
 rc=$?

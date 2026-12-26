@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use pqkeygen_core::ecc::{self, Ecc};
 use sha2::{Digest, Sha256};
 
+use super::bootsector::{FileSystem, Kind, identify};
+
 /// The facts of the self-check screen.
 #[derive(Clone, Debug)]
 pub struct Checks {
@@ -42,15 +44,15 @@ pub struct Disk {
     /// The LUKS2 label (`""` for an unlabelled one), for a disk whose first partition starts with a LUKS header.
     /// Sticks made before the station wrote a partition table have LUKS on the whole disk; they count too.
     pub luks: Option<String>,
-    /// The FAT volume label, for a disk whose first partition, or the whole disk, holds a FAT file system.
-    pub fat: Option<String>,
+    /// The FAT file system of the disk: of its largest partition that has one, or of the whole disk.
+    pub fs: Option<FileSystem>,
 }
 
 impl Disk {
     pub fn describe(&self) -> String {
-        let what = match (&self.luks, &self.fat) {
+        let what = match (&self.luks, &self.fs) {
             (Some(l), _) => format!("LUKS {l}"),
-            (_, Some(l)) => format!("FAT {l}"),
+            (_, Some(f)) => format!("{} {}", f.kind.name(), f.label),
             _ => String::new(),
         };
         format!(
@@ -64,7 +66,12 @@ impl Disk {
 }
 
 pub fn human_bytes(n: u64) -> String {
-    if n >= 1 << 30 { format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64) } else { format!("{} MiB", n >> 20) }
+    let mib = n as f64 / f64::from(1 << 20);
+    match n {
+        0..0xa0_0000 => format!("{mib:.1} MiB"),
+        0xa0_0000..0x4000_0000 => format!("{mib:.0} MiB"),
+        _ => format!("{:.1} GiB", mib / 1024.0),
+    }
 }
 
 pub const KEYSTORE_LABEL: &str = "PQKEYSTORE";
@@ -94,7 +101,10 @@ pub trait Host: Sync {
     fn open_keystore(&self, disk: &Disk, passphrase: &str, read_only: bool) -> Result<PathBuf, String>;
     /// Erases `disk`, writes [`PUBLIC_TABLE`] and a FAT32 file system on the partition, and mounts it.
     fn format_public(&self, disk: &Disk) -> Result<PathBuf, String>;
+    /// Mounts the FAT32 or exFAT file system of `disk`.
     fn open_public(&self, disk: &Disk, read_only: bool) -> Result<PathBuf, String>;
+    /// Free bytes in the file system of `dir`.
+    fn free_bytes(&self, dir: &Path) -> Result<u64, String>;
     /// Unmounts both, closes LUKS and flushes the disks. Safe to call when nothing is open.
     fn close_all(&self) -> Result<(), String>;
     /// `dir` is a mount point: the station writes nothing to a USB path that fell back to the RAM disk.
@@ -184,18 +194,23 @@ fn luks_label(dev: &Path) -> Option<String> {
     Some(if h[7] == 2 { String::from_utf8_lossy(&raw[..end]).into_owned() } else { String::new() })
 }
 
-fn fat_label(dev: &Path) -> Option<String> {
-    let s = read_at(dev, 0, 512)?;
-    if s[510..512] != [0x55, 0xaa] {
-        return None;
-    }
-    if &s[82..87] == b"FAT32" {
-        return Some(String::from_utf8_lossy(&s[71..82]).trim().to_string());
-    }
-    if &s[54..57] == b"FAT" {
-        return Some(String::from_utf8_lossy(&s[43..54]).trim().to_string());
-    }
-    None
+/// The FAT file system of a disk and its device. A stick made on a Mac has a small EFI partition before the one with the
+/// files, so the largest partition counts.
+fn fat_dev(disk: &str) -> Option<(PathBuf, FileSystem)> {
+    let base = Path::new("/sys/block").join(disk);
+    let mut parts: Vec<(u64, String)> = std::fs::read_dir(&base)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter(|e| e.path().join("partition").exists())
+                .map(|e| {
+                    (sys(e.path().join("size")).parse().unwrap_or(0), e.file_name().to_string_lossy().into_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    parts.sort();
+    let names = parts.into_iter().rev().map(|p| p.1).chain([disk.to_string()]);
+    names.map(|n| Path::new("/dev").join(n)).find_map(|d| identify(&read_at(&d, 0, 512)?).map(|f| (d, f)))
 }
 
 /// The first partition of a disk, if the kernel shows one.
@@ -258,6 +273,16 @@ fn umount(target: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn free_bytes(dir: &Path) -> Result<u64, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let d = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(d.as_ptr(), &mut s) } != 0 {
+        return Err(format!("{}: {}", dir.display(), std::io::Error::last_os_error()));
+    }
+    Ok(s.f_bavail as u64 * s.f_frsize as u64)
 }
 
 fn dev(disk: &Disk) -> String {
@@ -388,10 +413,8 @@ impl Host for Linux {
                     .to_string();
                 let usb = std::fs::canonicalize(&base).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
                 let luks = luks_dev(&name).and_then(|d| luks_label(&d));
-                let fat = partition_dev(&name)
-                    .and_then(|p| fat_label(&p))
-                    .or_else(|| fat_label(&Path::new("/dev").join(&name)));
-                Some(Disk { luks, fat, name, bytes, model, usb })
+                let fs = fat_dev(&name).map(|f| f.1);
+                Some(Disk { luks, fs, name, bytes, model, usb })
             })
             .collect()
     }
@@ -439,13 +462,17 @@ impl Host for Linux {
 
     fn open_public(&self, disk: &Disk, read_only: bool) -> Result<PathBuf, String> {
         umount(PUBLIC_DIR)?;
-        // The FAT file system in the first partition; the whole disk on a stick of the old layout or a superfloppy
-        // formatted elsewhere.
-        let d = partition_dev(&disk.name)
-            .filter(|p| fat_label(p).is_some())
-            .map_or_else(|| dev(disk), |p| p.to_string_lossy().into_owned());
-        mount(&d, PUBLIC_DIR, "vfat", read_only, "utf8,quiet,umask=0022")?;
+        let (d, fs) = fat_dev(&disk.name).ok_or_else(|| format!("{}: no FAT32 or exFAT file system", disk.name))?;
+        let (fstype, options) = match fs.kind {
+            Kind::ExFat => ("exfat", "iocharset=utf8,umask=0022"),
+            Kind::Fat32 | Kind::SmallFat => ("vfat", "utf8,quiet,umask=0022"),
+        };
+        mount(&d.to_string_lossy(), PUBLIC_DIR, fstype, read_only, options)?;
         Ok(PathBuf::from(PUBLIC_DIR))
+    }
+
+    fn free_bytes(&self, dir: &Path) -> Result<u64, String> {
+        free_bytes(dir)
     }
 
     fn close_all(&self) -> Result<(), String> {
@@ -559,7 +586,9 @@ mod tests {
         let e = mount("none", target, "pqkeygen-no-such-fs", true, "x=1").unwrap_err();
         assert!(e.contains("mount none on"), "{e}");
         let _ = umount(target);
+        assert!(free_bytes(&dir).unwrap() > 0);
         std::fs::remove_dir(&dir).unwrap();
+        assert!(free_bytes(&dir).is_err());
         eprintln!("GPU temperature: {:?}", Linux.gpu_temp());
     }
 }

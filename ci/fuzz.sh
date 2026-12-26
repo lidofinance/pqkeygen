@@ -27,7 +27,7 @@ for t in "$@"; do
     dirs=("fuzz/corpus/$t")
     [ -d "fuzz/seeds/$t" ] && dirs+=("fuzz/seeds/$t")
     args=(-max_total_time="$secs" -timeout=20 -rss_limit_mb=2048 -print_final_stats=1)
-    case $t in protection | keystore_json | manifest) args+=(-dict=fuzz/json.dict) ;; esac
+    case $t in protection | keystore_json | manifest | *_file) args+=(-dict=fuzz/json.dict) ;; esac
     cargo fuzz run --target "$target" "$t" "${dirs[@]}" -- "${args[@]}" || failed+=("$t")
 done
 rm -rf /dev/shm/pqkeygen-fuzz-*
