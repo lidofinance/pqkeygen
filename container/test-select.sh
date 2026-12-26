@@ -22,8 +22,8 @@ trap 'rm -f "$log"' EXIT
 
 # What each source looks like in the log.
 declare -A pattern=(
-    [rust]='dhi.io/rust:'
-    [cuda]='dhi.io/nvidia-cuda:'
+    [rust]='library/rust:'
+    [cuda]='developer.download.nvidia.com/'
     [rocm]='repo.radeon.com/'
     [sycl]='github.com/intel/llvm/'
     [glslang]='glslang-tools_'

@@ -6,13 +6,13 @@
 # rocm or sycl build. The CPU backend is always in.
 #
 #   GPU=cpu     Rust only
-#   GPU=cuda    + nvcc from the DHI CUDA 13.2 image (compiler, headers and the static runtime; no math libraries)
+#   GPU=cuda    + nvcc, headers and the static runtime from NVIDIA's CUDA 13.2.2 component archives (78 MB)
 #   GPU=rocm    + hipcc, ROCm LLVM, HIP headers and runtime, device libraries (ROCm 7.1.1 packages, pinned by SHA-256)
 #   GPU=sycl    + open-source DPC++ 7.2.1 (intel/llvm release, pinned by SHA-256), spir64 for Intel GPUs
 #   GPU=vulkan  + glslang
 #
-# Every toolchain stage starts from the DHI Rust image (Debian 13), because cargo runs the GPU compilers from the
-# build scripts. The DHI images share no layers, so a separate debian-base stage for ROCm would add a download.
+# Every toolchain stage starts from the official Rust image (Debian 13), because cargo runs the GPU compilers from the
+# build scripts. No image or download needs a login.
 #
 # Target amd-bench (container/build.sh rocm-bench) is an image, not binaries: the AMD rotate benchmark, see
 # container/amd-bench/README.md.
@@ -21,15 +21,20 @@
 # Cargo.lock (cargo vendor checks them). leanVM is in the source tree (third_party/leanvm). The compile step has no
 # network.
 
-ARG RUST_IMAGE=dhi.io/rust:1.100.1-debian13-dev@sha256:21fd8e4911d4f7b2c8d76290dfe7e364038d30c750196a3c2d60b903878d2a31
-ARG CUDA_IMAGE=dhi.io/nvidia-cuda:13.2.1-debian13-dev@sha256:60650052016bfdfb10c9d74aa698352852ae399959303302348903fa9eb1a47a
-ARG RUNTIME_IMAGE=dhi.io/debian-base:trixie@sha256:f25b24692a733466451dfb1a39af9bba2c665b5763d3f055d46530ca8f324ccf
+ARG RUST_IMAGE=rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
+ARG RUNTIME_IMAGE=debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG GPU=cpu
 ARG VULKAN=1
 
-FROM ${CUDA_IMAGE} AS cuda-image
-
+# Debian packages come from snapshot.debian.org. The slim image has gcc 14.2.0-19 and no g++; these are of the same version.
 FROM ${RUST_IMAGE} AS base
+ARG DEB=snapshot.debian.org/archive/debian/20251208T000000Z/pool/main
+ADD --checksum=sha256:f86661c021ab2acb39ceb87315e7c2d4d420fdadc19945d5d589f3953410445c https://$DEB/g/gcc-defaults/g++_14.2.0-1_amd64.deb /debs/
+ADD --checksum=sha256:15e10fc3948ec76be8d51b23e75ad9df9c39588c94f1f47059cee02c117c7583 https://$DEB/g/gcc-defaults/g++-x86-64-linux-gnu_14.2.0-1_amd64.deb /debs/
+ADD --checksum=sha256:4706ab29eab3d81e93582b45b229fdedc71f1eec3071996a448cf2c8beb83f3a https://$DEB/g/gcc-14/g++-14_14.2.0-19_amd64.deb /debs/
+ADD --checksum=sha256:c66b009fedd340520279d1af2f91d0668e9f64f0c08fe62179ca1c75e556be58 https://$DEB/g/gcc-14/g++-14-x86-64-linux-gnu_14.2.0-19_amd64.deb /debs/
+ADD --checksum=sha256:4b962fac5f1af0bd8b1b3f97e0f47b9d8e9a79e88802143f00ebfbd78ad87a7b https://$DEB/g/gcc-14/libstdc++-14-dev_14.2.0-19_amd64.deb /debs/
+RUN dpkg -i /debs/*.deb && rm -r /debs
 ENV CARGO_HOME=/cargo CARGO_TERM_COLOR=never
 WORKDIR /src
 
@@ -45,7 +50,6 @@ RUN for c in crates/*; do mkdir -p "$c/src" "$c/tests" && touch "$c/src/lib.rs" 
  && touch crates/backend/tests/vulkan_main.rs \
  && cargo vendor --locked --versioned-dirs /vendor > /vendor.toml
 
-# Debian packages come from snapshot.debian.org at the date of the DHI images' apt snapshot.
 FROM base AS glslang-full
 ARG DEB=snapshot.debian.org/archive/debian/20251208T000000Z/pool/main
 ADD --checksum=sha256:c3025c4af63244296bc9d466746763c809d3f3f126408fc2c7b07070886a7759 https://$DEB/g/glslang/glslang-tools_15.1.0+1.4.309.0-1_amd64.deb /debs/
@@ -74,17 +78,27 @@ FROM base AS tc-cpu
 FROM base AS tc-vulkan
 
 # nvcc and what it runs (cudafe++, cicc, ptxas, fatbinary), the headers and the static CUDA runtime; cuobjdump for
-# ci/check-cuda-archs.sh.
+# ci/check-cuda-archs.sh. The hashes are those of NVIDIA's redistrib_13.2.2.json.
+FROM base AS cuda-sdk
+ARG N=developer.download.nvidia.com/compute/cuda/redist
+ADD --unpack=true --checksum=sha256:b04e5ca5b41f8b5629ce5f16930920e6af437f32c9777fcb67e0361f732b6f43 https://$N/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-13.2.86-archive.tar.xz /nv/
+ADD --unpack=true --checksum=sha256:174ad29ab90c9301bd25f32f935345e65f19fbb0f39c15788daae25b0e924892 https://$N/cuda_crt/linux-x86_64/cuda_crt-linux-x86_64-13.2.86-archive.tar.xz /nv/
+ADD --unpack=true --checksum=sha256:d6be2b3546fa93e5dec9e3d118d31f9540d0b7af5319ee3c6726f202dfc5b5d4 https://$N/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.2.86-archive.tar.xz /nv/
+ADD --unpack=true --checksum=sha256:029fc2a43904a2208a83dfd5834c4c343394d1117279f849863ae94208a88b8a https://$N/libnvvm/linux-x86_64/libnvvm-linux-x86_64-13.2.86-archive.tar.xz /nv/
+ADD --unpack=true --checksum=sha256:0731c5f0d119c1361ce6bccb246b22beab4c08b0efc1423cb41f5f9682f8828e https://$N/cuda_cuobjdump/linux-x86_64/cuda_cuobjdump-linux-x86_64-13.2.86-archive.tar.xz /nv/
+# The layout of an installed toolkit, which nvcc.profile expects.
+RUN t=/sdk/targets/x86_64-linux && mkdir -p "$t/lib" /licenses \
+ && for d in /nv/*; do \
+        for p in bin nvvm; do [ ! -d "$d/$p" ] || cp -a "$d/$p" /sdk/; done; \
+        [ ! -d "$d/include" ] || cp -a "$d/include" "$t/"; \
+    done \
+ && cp /nv/cuda_cudart-*/lib/libcudart_static.a "$t/lib/" \
+ && cp /nv/cuda_cudart-*/LICENSE /licenses/NVIDIA-CUDA-EULA.txt \
+ && ln -s targets/x86_64-linux/include /sdk/include && ln -s targets/x86_64-linux/lib /sdk/lib64
+
 FROM base AS tc-cuda
-ARG C=/usr/local/cuda-13.2
-COPY --from=cuda-image $C/bin/nvcc $C/bin/nvcc.profile $C/bin/cudafe++ $C/bin/ptxas $C/bin/fatbinary $C/bin/nvlink $C/bin/bin2c \
-     $C/bin/cuobjdump $C/bin/
-COPY --from=cuda-image $C/bin/crt/ $C/bin/crt/
-COPY --from=cuda-image $C/nvvm/ $C/nvvm/
-COPY --from=cuda-image $C/targets/x86_64-linux/include/ $C/targets/x86_64-linux/include/
-COPY --from=cuda-image $C/targets/x86_64-linux/lib/libcudart_static.a $C/targets/x86_64-linux/lib/
-RUN ln -s targets/x86_64-linux/include $C/include && ln -s targets/x86_64-linux/lib $C/lib64
-ENV CUDA_HOME=$C
+COPY --from=cuda-sdk /sdk/ /usr/local/cuda-13.2/
+ENV CUDA_HOME=/usr/local/cuda-13.2
 
 # ROCm 7.1.1 from AMD's apt pool, unpacked (no dpkg database, no install scripts): hipcc, ROCm LLVM, HIP headers and
 # libamdhip64, the device libraries, and what libamdhip64 links (HSA runtime, rocprofiler-register, libnuma, libelf,
@@ -152,7 +166,7 @@ COPY . /src
 RUN --network=none container/amd-bench/compile.sh /out
 
 # What the HIP runtime loads: libamdhip64 and the HSA runtime (from the rocm-sdk stage's packages), comgr (dlopened
-# by libamdhip64), rocminfo, libdrm's amdgpu.ids for the marketing name, and libstdc++. Licence files stay.
+# by libamdhip64), rocminfo, and libdrm's amdgpu.ids for the marketing name. Licence files stay.
 FROM base AS rocm-runtime
 ARG R=repo.radeon.com/rocm/apt/7.1.1/pool/main
 ARG DEB=snapshot.debian.org/archive/debian/20251208T000000Z/pool/main
@@ -161,15 +175,12 @@ COPY --from=rocm-sdk /debs/hip-runtime-amd-rpath7.1.1_* /debs/hsa-rocr-rpath7.1.
 ADD --checksum=sha256:10f7548ce410f526e652840e6b40a6da6b39be2b2e66b971c668c5dd3cdb7b33 https://$R/c/comgr-rpath7.1.1/comgr-rpath7.1.1_3.0.0.70101-38~24.04_amd64.deb /rtdebs/
 ADD --checksum=sha256:44ae88c590798e5d1f8eb91a50dd488631d88b8a400828cc51df5e0051562469 https://$R/r/rocminfo-rpath7.1.1/rocminfo-rpath7.1.1_1.0.0.70101-38~24.04_amd64.deb /rtdebs/
 ADD --checksum=sha256:9a8a6c65c165e9964f106fb4ac710959b5d33e0790227e3ab6b27c4742d1254a https://$DEB/libd/libdrm/libdrm-common_2.4.124-2_all.deb /rtdebs/
-# The one library the base image lacks; the same gcc-14 version as its gcc-14-base and libgcc-s1.
-ADD --checksum=sha256:ab1fa05837aa7a92aae748fd07a18a35f7d18bb4a71c4724fe2bbf0e32089de0 https://$DEB/g/gcc-14/libstdc++6_14.2.0-19_amd64.deb /rtdebs/
 # The cd covers this one RUN; WORKDIR would create the directory before dpkg-deb unpacks it.
 # hadolint ignore=DL3003
 RUN for d in /rtdebs/*.deb; do dpkg-deb -x "$d" /rt; done \
  && cd /rt/opt/rocm-7.1.1 \
  && rm -rf include lib/cmake lib/pkgconfig lib/*.a share/hip share/rocprofiler-register libexec \
  && for f in bin/*; do [ "$f" = bin/rocminfo ] || rm -rf "$f"; done \
- && rm -rf /rt/usr/share/locale /rt/usr/share/gcc /rt/usr/share/gdb \
  && ln -s rocm-7.1.1 /rt/opt/rocm \
  && for d in bin lib lib64 sbin; do [ ! -e "/rt/$d" ] || { echo "/rt/$d would replace the base image's /$d" >&2; exit 1; }; done
 
@@ -178,8 +189,7 @@ COPY --from=rocm-runtime /rt/ /
 COPY --from=bench-build /out/ /bench/
 ENV PATH=/opt/rocm-7.1.1/bin:/usr/local/bin:/usr/bin:/bin
 # /dev/kfd and /dev/dri/renderD* belong to the host's render and video groups, whose ids differ from host to host.
-# Root reaches them with only --device; the binaries use test seeds and touch no key. Numeric, because the base
-# image has no passwd entry for root.
+# Root reaches them with only --device; the binaries use test seeds and touch no key.
 # hadolint ignore=DL3002
 USER 0:0
 WORKDIR /bench
@@ -212,7 +222,7 @@ RUN mkdir /licenses
 FROM licenses-cpu AS licenses-vulkan
 
 FROM licenses-cpu AS licenses-cuda
-COPY --from=cuda-image /usr/share/doc/cuda-cudart-dev-13-2/copyright /licenses/NVIDIA-CUDA-EULA.txt
+COPY --from=cuda-sdk /licenses/ /licenses/
 
 FROM licenses-cpu AS licenses-rocm
 COPY --from=rocm-sdk /licenses/ /licenses/

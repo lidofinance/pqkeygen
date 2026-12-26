@@ -1,10 +1,9 @@
 # Builds the offline ISOs, cpu and nvidia, and boots each one headless in
 # QEMU: the self-check screen, then two trial keys. The runner has no GPU, so
 # the nvidia ISO falls back to the CPU there. Runs on main, by hand, and on
-# pull requests that touch the ISO or the station. Needs the dhi.io login, as
-# containers.yml does. A run on main or by hand keeps the ISOs for a few days;
-# the nvidia ISO is only built and uploaded while the repository is private
-# (docs/licensing.md).
+# pull requests that touch the ISO or the station. A run on main or by hand
+# keeps the ISOs for a few days; the nvidia ISO is only built and uploaded
+# while the repository is private (docs/licensing.md).
 name: iso
 
 on:
@@ -13,7 +12,6 @@ on:
       - "iso/**"
       - "container/**"
       - "crates/cli/src/**"
-      - "ci/dhi-login.sh"
       - "ci/iso-variants.sh"
       - "release/require-private.sh"
       - ".github/workflows/iso.yml"
@@ -33,17 +31,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      login: ${{ steps.login.outputs.login }}
       isos: ${{ steps.isos.outputs.isos }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: login
-        env:
-          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
-          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
-        run: ci/dhi-login.sh check >>"$GITHUB_OUTPUT"
       - id: isos
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,7 +43,6 @@ jobs:
 
   iso:
     needs: plan
-    if: needs.plan.outputs.login == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -65,10 +56,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: ci/dhi-login.sh
-        env:
-          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
-          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
       - run: container/build.sh --notices "$BINARY"
       # Frees the disk for the ISO.
       - run: docker buildx rm pqkeygen

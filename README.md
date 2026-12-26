@@ -19,7 +19,6 @@ The steps below use the command line, on Linux with an NVIDIA GPU, for two valid
 You need Docker with buildx, bash and git. For another card, take the variant from the [table](#which-backend).
 
 ```sh
-docker login dhi.io          # the base images need a login, a free account is enough
 container/build.sh cuda      # writes out/cuda/bin/pqkeygen
 out/cuda/bin/pqkeygen list-backends
 ```

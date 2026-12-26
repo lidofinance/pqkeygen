@@ -41,9 +41,6 @@ of the tag:
 
 ## What an admin sets up
 
-- Repository secrets `DHI_USERNAME` and `DHI_TOKEN`: a Docker account and an access token with public read-only
-  permission, made for this repo alone. dhi.io refuses anonymous pulls. Every branch of this repo can read the secrets,
-  forks cannot. Without them `containers.yml` and `iso.yml` skip with a warning and a release fails.
 - A tag ruleset for `v*`: only maintainers create such tags, and nobody updates or deletes them. The workflow accepts
   any signature GitHub has verified, so this rule decides who can release.
 - Artifact attestations need no setting. In a private repo they need GitHub Enterprise Cloud. If the `attest` job fails

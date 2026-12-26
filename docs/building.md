@@ -20,8 +20,7 @@ the Docker image store. An operator picks the variant for their GPU and fetches 
 
 The container builds are Linux binaries. The Metal backend builds on the Mac itself, with [cargo](#build-with-cargo).
 
-The base images are Docker Hardened Images. `dhi.io` refuses anonymous pulls, so run `docker login dhi.io` first; a free
-Docker account is enough. The `rocm-bench` image pulls from there too.
+The base images are the official `rust` and `debian` images. Nothing needs a login.
 
 It needs Docker with buildx, bash and git, and uses a buildx builder named `pqkeygen` (docker-container driver), created
 on first use; `BUILDER=name` picks another. `CUDA_ARCH` and `HIP_ARCH` (default: the lists in
@@ -45,15 +44,15 @@ What each variant downloads (compressed, first build; later builds reuse the bui
 
 | Variant | Fetches | Size |
 |---|---|---|
-| cpu | `dhi.io/rust:1.100.1-debian13-dev` | 316 MB |
-| vulkan | + glslang and SPIRV-Tools (Debian 13 packages) | 323 MB |
-| cuda | + `dhi.io/nvidia-cuda:13.2.1-debian13-dev` (only nvcc, headers and the static runtime are copied out of it) | 1.72 GB |
-| rocm | + ROCm 7.1.1 packages from repo.radeon.com: rocm-llvm, hipcc, HIP headers and runtime, device libs, HSA runtime; libnuma, libelf, libdrm, libxml2 from Debian | 683 MB |
-| sycl | + DPC++ 7.2.1 (`sycl_linux.tar.gz` from intel/llvm's release) | 565 MB |
+| cpu | `rust:1.100.1-slim-trixie`, g++ 14 (Debian 13 packages) | 344 MB |
+| vulkan | + glslang and SPIRV-Tools (Debian 13 packages) | 351 MB |
+| cuda | + nvcc, headers and the static runtime of CUDA 13.2.2 (NVIDIA's component archives) | 429 MB |
+| rocm | + ROCm 7.1.1 packages from repo.radeon.com: rocm-llvm, hipcc, HIP headers and runtime, device libs, HSA runtime; libnuma, libelf, libdrm, libxml2 from Debian | 711 MB |
+| sycl | + DPC++ 7.2.1 (`sycl_linux.tar.gz` from intel/llvm's release) | 593 MB |
 
 Every input is pinned by SHA-256: the images by digest, packages and archives by `ADD --checksum` (Debian packages from
 snapshot.debian.org), crates by Cargo.lock through `cargo vendor`, leanVM by commit. The compile step runs with no
-network. The ROCm packages are AMD's Ubuntu 24.04 builds, unpacked on the DHI Debian 13 image with `dpkg-deb -x`.
+network. The ROCm packages are AMD's Ubuntu 24.04 builds, unpacked on the Debian 13 image with `dpkg-deb -x`.
 `container/test-select.sh rocm` (or any variant) checks that a build fetches its own toolchain and nothing else.
 
 ### Two builds give the same bytes

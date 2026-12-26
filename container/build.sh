@@ -127,7 +127,6 @@ for v in "${variants[@]}"; do
     (cd "$dest" && find "${dirs[@]}" -type f | LC_ALL=C sort | xargs sha256sum >SHA256SUMS)
 
     images=$(json_str "$(image RUST_IMAGE)")
-    if [ "$v" = cuda ]; then images+=", $(json_str "$(image CUDA_IMAGE)")"; fi
     {
         echo "{"
         echo "  \"variant\": $(json_str "$v"),"
