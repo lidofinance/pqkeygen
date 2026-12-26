@@ -1,6 +1,6 @@
 # pqkeygen
 
-> **Not audited. For Ethereum devnets and testnets. Not for mainnet.**
+> **For Ethereum devnets and testnets, not for mainnet. It has no audit, and none is planned.**
 
 Generates leanXMSS and leanVRF validator keys from an operator's own mnemonic, for Lido node operators. It runs
 offline (live USB) or on a confidential VM, writes an ERC-8519 keystore and a public bundle per validator, and
@@ -41,7 +41,9 @@ GPU targets; the cuda variant fails if its binary lacks one (`ci/check-cuda-arch
 | `lib/` | sycl only: `libpqkeygen_sycl.so` and the DPC++ runtime (libsycl, UMF, the Level Zero adapters), found by `$ORIGIN/../lib` |
 | `tests/` | with `--tests`: `conformance`, `vulkan_main` and the backend's unit tests, run from that directory |
 | `SHA256SUMS` | over `bin/`, `lib/` and `tests/` |
-| `build-info.json` | source commit (and whether the tree was dirty), leanVM commit, base images by digest, toolchain versions, build time, hashes, and BuildKit's provenance (every image and URL fetched, with digests) |
+| `build-info.json` | source commit (and whether the tree was dirty), leanVM commit, base images by digest, toolchain versions, hashes; two builds of a commit write the same file |
+| `buildkit.json` | build time and BuildKit's provenance (every image and URL fetched, with digests) |
+| `THIRD-PARTY-NOTICES.txt`, `packages.tsv` | with `--notices`: the licence texts of everything in the binary, and the list behind them ([docs/licensing.md](docs/licensing.md)) |
 | `toolchain.env`, `build.log` | the toolchain versions as the build saw them; BuildKit's plain log |
 
 What each variant downloads (compressed, first build; later builds reuse the builder's cache):
@@ -76,8 +78,11 @@ What the binaries need on the machine that runs them (glibc 2.34 or newer for al
 ## Offline ISO
 
 `iso/build.sh` builds a bootable Ubuntu 26.04 image without network that starts `pqkeygen station`, a guided keygen.
-It takes the output of `container/build.sh cpu` (or `cuda` with `-v nvidia`) and needs only Docker. The project
-publishes no ISO and no binaries; [docs/licensing.md](docs/licensing.md) says what to settle before anyone does.
+It takes the output of `container/build.sh cpu` (or `cuda` with `-v nvidia`) and needs only Docker. `iso/test.sh`
+boots an ISO headless in QEMU, in a container, and makes two trial keys with it.
+
+[docs/release.md](docs/release.md) says how a release is made and checked, and [docs/licensing.md](docs/licensing.md)
+what may be passed on. The `nvidia` ISO must not leave Lido.
 
 ## leanVM dependency
 

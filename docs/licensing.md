@@ -1,7 +1,11 @@
 # Licences of third-party parts
 
-The root `LICENSE` (Apache-2.0) covers the project's own code and documentation. The project publishes no binaries,
-images or ISOs. This page lists what a build contains, for anyone who wants to pass one on. It is not legal advice.
+The root `LICENSE` (Apache-2.0) covers the project's own code and documentation. This page lists what a build
+contains, for releases ([release.md](release.md)) and for anyone who wants to pass a build on. It is not legal advice.
+
+`container/build.sh --notices` writes the licence texts of a binary to `THIRD-PARTY-NOTICES.txt`, and `iso/build.sh`
+those of an ISO to `pqkeygen-<variant>.notices.txt`. Both fail if a text is missing. A crate that ships no licence file
+needs one in `container/licenses/<name>-<version>.txt`.
 
 ## In the source tree
 
@@ -54,10 +58,21 @@ offer the matching source.
 The `nvidia` variant adds packages from Ubuntu's `restricted` component: the CUDA user-space driver
 (`libnvidia-compute`: `libcuda`, `libnvidia-ml`), the GSP firmware (`nvidia-firmware`), and NVIDIA's open kernel
 modules, signed by Canonical. The driver libraries and the firmware are proprietary and come under the NVIDIA driver
-licence. Do not publish an `nvidia` ISO before a lawyer has checked those terms.
+licence. That licence does not allow modified files, so `iso/build.sh` checks that every file of these packages is in
+the image as Canonical packaged it. The licence texts are in the ISO, under `/usr/share/doc/<package>/copyright` and in
+`/usr/share/pqkeygen/THIRD-PARTY-NOTICES.txt`.
 
-## Before a release
+The `nvidia` ISO may be uploaded only while this repository is private (Ivan, 2026-12-26). The workflows ask GitHub
+before every upload and refuse unless the answer is `private`; `internal` does not count. A public release of it needs
+Lido legal's approval first.
 
-1. Collect the licence and notice files of the crates, the Rust standard library and the variant's row above, and
-   ship them next to the binary. No script in this repo does that yet.
-2. Settle the CUDA notice, and the ISO points if an ISO goes out.
+**Before the repository becomes public, delete every release and every workflow artifact that contains the `nvidia`
+ISO.** Old releases and artifacts become public with the repository. [release.md](release.md) has the commands.
+
+## Open before a public release
+
+1. The CUDA notice: is the text at the top of the `cuda` binary's notices, with the EULA in the same file, enough?
+2. The source offer for the GPL packages of an ISO. `pqkeygen-<version>-<variant>.iso.sources.txt` lists the source
+   packages; they are on snapshot.ubuntu.com at the `Snapshot=` time in `iso/mkosi.conf`. Someone must decide whether
+   Lido points there or keeps copies.
+3. The `nvidia` ISO (above).

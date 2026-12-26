@@ -1,0 +1,72 @@
+# Builds the five container variants with their third-party notices. Runs on
+# main, by hand, and on pull requests that touch what goes into a build. The
+# base images need a dhi.io login (docs/release.md); without it, as on pull
+# requests from forks, the builds are skipped with a warning.
+name: containers
+
+on:
+  pull_request:
+    paths:
+      - "container/**"
+      - "crates/**"
+      - "third_party/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".dockerignore"
+      - "ci/check-cuda-archs.sh"
+      - "ci/dhi-login.sh"
+      - "release/**"
+      - ".github/workflows/containers.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: containers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      login: ${{ steps.login.outputs.login }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: login
+        env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+        run: ci/dhi-login.sh check >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.login == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cpu, cuda, rocm, sycl, vulkan]
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ci/dhi-login.sh
+        env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+      # The cuda build runs ci/check-cuda-archs.sh on its binary and fails
+      # with it.
+      - run: container/build.sh --notices "$VARIANT"
+      # Packs it as a release does, so a missing part shows up here.
+      - run: release/package.sh binary "$VARIANT" "out/$VARIANT" out/dist
+      - if: always()
+        run: df -h /

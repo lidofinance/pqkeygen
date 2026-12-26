@@ -23,6 +23,15 @@ ls /build/debs
 # The pqkeygen binary and its build record go in as an extra tree.
 install -D -m 0755 /src/bin/bin/pqkeygen /build/bintree/usr/local/bin/pqkeygen
 install -D -m 0644 /src/bin/build-info.json /build/bintree/usr/share/pqkeygen/build-info.json
+if [ -e /src/bin/THIRD-PARTY-NOTICES.txt ]; then
+    install -D -m 0644 /src/bin/THIRD-PARTY-NOTICES.txt /build/bintree/usr/share/pqkeygen/THIRD-PARTY-NOTICES.txt
+fi
+# The licences of the boot loaders, which are on the ISO but not in its package list.
+for f in /build/efi/usr/share/doc/{shim-signed,grub-efi-amd64-signed}/copyright /usr/share/doc/grub-pc-bin/copyright; do
+    p=$(basename "$(dirname "$f")")
+    install -D -m 0644 "$f" "/build/boot/usr/share/doc/$p/copyright"
+    install -D -m 0644 "$f" "/build/bintree/usr/share/doc/$p/copyright"
+done
 
 # nvidia: Canonical's prebuilt open kernel modules (signed by "Canonical Ltd. Kernel Module Signing") and the CUDA
 # user-space driver (libcuda, libnvidia-ml) and GSP firmware, from the restricted component of the same snapshot;
@@ -43,15 +52,48 @@ if [ "$VARIANT" = nvidia ]; then
         > /build/bintree/etc/modules-load.d/nvidia.conf
 fi
 
-cp -a /src/iso /build/iso
+# Owner and modes as in git, whatever the checkout's umask was: mkosi copies them into the image.
+cp -R --no-preserve=mode,ownership /src/iso /build/iso
+chmod 0755 /build/iso/*.sh /build/iso/*.chroot
 cd /build/iso
 mkosi --snapshot "$SNAPSHOT" --source-date-epoch "$SOURCE_DATE_EPOCH" --extra-tree /build/bintree \
     --image-id "pqkeygen-$VARIANT" "${extra[@]}" --output-dir /build/output --force build
 t1=$(date +%s)
 
 name=pqkeygen-$VARIANT
-bash /build/iso/make-iso.sh "/build/output/$name" /build/efi "/out/$name.iso" "$VARIANT"
-cp "/build/output/$name.manifest" /out/ 2>/dev/null || true
+root=/build/output/$name
+
+# The source package of every package in the image, and of the boot loaders.
+{
+    python3 -c 'import json, sys
+for p in json.load(open(sys.argv[1]))["packages"]: print(p["name"] + "=" + p["version"])' "/build/output/$name.manifest"
+    # The variables are dpkg-deb's and dpkg-query's.
+    # shellcheck disable=SC2016
+    for d in /build/debs/*.deb; do dpkg-deb -W --showformat='${Package}=${Version}\n' "$d"; done
+    # shellcheck disable=SC2016
+    dpkg-query -W -f '${Package}=${Version}\n' grub-pc-bin
+} | xargs apt-cache show --snapshot "$SNAPSHOT" --no-all-versions |
+    awk '
+        /^Package: / { p = $2 }
+        /^Version: / { v = $2 }
+        /^Source: / { s = $2; sv = $3; gsub(/[()]/, "", sv) }
+        /^$/ { if (p) print p, v, (s ? s : p), (sv ? sv : v); p = v = s = sv = "" }
+        END { if (p) print p, v, (s ? s : p), (sv ? sv : v) }' | sort -u >/build/sources
+python3 /src/iso/notices.py "$VARIANT" "/build/output/$name.manifest" "$root" /build/boot /src/bin /build/sources "/out/$name"
+
+# NVIDIA's licence does not allow modified files: every file of its packages must be in the image as packaged. The
+# image leaves out documentation, except the copyright files.
+if [ "$VARIANT" = nvidia ]; then
+    mkdir /build/nvdebs /build/nvfiles
+    (cd /build/nvdebs && grep -o '^[^ ]*nvidia[^ ]* [^ ]*' /build/sources | tr ' ' = |
+        xargs apt-get download -qq --snapshot "$SNAPSHOT")
+    for d in /build/nvdebs/*.deb; do dpkg-deb -x "$d" /build/nvfiles; done
+    bash /src/iso/check-unmodified.sh /build/nvfiles "$root"
+fi
+
+bash /build/iso/make-iso.sh "$root" /build/efi "/out/$name.iso" "$VARIANT"
+cp "/build/output/$name.manifest" /out/
+if [ -e /src/bin/packages.tsv ]; then cp /src/bin/packages.tsv "/out/$name.packages.tsv"; fi
 (cd /out && sha256sum "$name.iso" > "$name.iso.sha256" && cat "$name.iso.sha256")
 t2=$(date +%s)
 echo "time: mkosi $((t1 - t0))s, iso $((t2 - t1))s, total $((t2 - t0))s"
