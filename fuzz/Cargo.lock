@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "pqkeygen-backend"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "keccak256",
  "lean_vrf",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "pqkeygen-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "aes",
  "bip39",
