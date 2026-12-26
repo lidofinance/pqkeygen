@@ -133,7 +133,7 @@ fn enter_alone_picks_hoodi() {
     let host = Fake::new("network");
     let mut input = details_input();
     input[2] = "";
-    input.extend([PW, PW, MNEMONIC, "", ""]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
     input.extend(usb_input());
     input.extend(["", ""]);
     let term = Script::new(&input);
@@ -149,7 +149,7 @@ fn usb_input() -> Vec<&'static str> {
 
 fn create_from_mnemonic(host: &Fake) -> Script {
     let mut input = details_input();
-    input.extend([PW, PW, MNEMONIC, "", ""]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
     input.extend(usb_input());
     input.extend(["", ""]); // eject, power off
     let term = Script::new(&input);
@@ -171,7 +171,7 @@ fn both_passwords_have_a_minimum_and_differ() {
     assert_eq!(short.chars().count(), MIN_PASSWORD - 1);
     let mut input = details_input();
     let tabs = "\t".repeat(MIN_PASSWORD);
-    input.extend([short, &tabs, PW, PW, MNEMONIC, "", ""]);
+    input.extend([short, &tabs, PW, PW, "12", MNEMONIC, "", ""]);
     input.extend(["", "1", "ERASE", short, &tabs, PW, LUKS, LUKS, "", "", "ERASE"]);
     input.extend(["", ""]); // eject, power off
     let term = Script::new(&input);
@@ -181,15 +181,15 @@ fn both_passwords_have_a_minimum_and_differ() {
     assert_eq!(text.matches("This is the keystore password. Choose another one.").count(), 1, "{text}");
     assert_eq!(host.luks.lock().unwrap().as_deref(), Some(LUKS));
 
-    // A run cut before its first key asks for a new keystore password: not the LUKS passphrase just typed.
+    // A run cut before its first key asks for a new keystore password: not the USB stick password just typed.
     let mut state = State::load(&host.ks()).unwrap().unwrap();
     state.finished = false;
     state.save(&host.ks()).unwrap();
     std::fs::remove_dir_all(host.ks().join("keys")).unwrap();
-    let term = Script::new(&["", "5", "", "1", LUKS, MNEMONIC, "", LUKS, PW, PW, "", "", "", ""]);
+    let term = Script::new(&["", "5", "", "1", LUKS, "12", MNEMONIC, "", LUKS, PW, PW, "", "", "", ""]);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert_eq!(text.matches("This is the LUKS passphrase. Choose another one.").count(), 1, "{text}");
+    assert_eq!(text.matches("This is the USB stick password. Choose another one.").count(), 1, "{text}");
     assert!(text.contains("DONE: 2 validator keys on hoodi (2 built in this run"), "{text}");
     let _ = std::fs::remove_dir_all(&host.root);
 }
@@ -251,7 +251,7 @@ fn create_check_and_resume() {
     state.save(&ks).unwrap();
     std::fs::remove_dir_all(ks.join("keys").join("m_5326_3600_560048_0_1")).unwrap();
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
-    let term = Script::new(&["", "5", "", "1", LUKS, wrong, "", MNEMONIC, "", PW, "", "", "", ""]);
+    let term = Script::new(&["", "5", "", "1", LUKS, "12", wrong, "", "12", MNEMONIC, "", PW, "", "", "", ""]);
     run(&term, &host).unwrap();
     let text = term.text();
     assert!(text.contains("1 of 2 validators done"), "{text}");
@@ -280,17 +280,22 @@ fn grep(dir: &std::path::Path, needle: &[u8]) -> bool {
 fn new_mnemonic_shown_then_retyped() {
     let host = Fake::new("new");
     let zero = format!("{} art", ["abandon"; 23].join(" "));
-    let typo = zero.replacen("abandon", "ability", 1);
     let mut input = vec!["", "1", "2", "0", "1", "", "10", "", PW, PW];
-    // Shown, Enter; a typo in word 1, type again; then right.
-    input.extend(["", typo.as_str(), "", zero.as_str()]);
+    // Shown, Enter. Word 1: a wrong word, a word in no list, then right by four letters. One word too far back and
+    // again. Then the words are asked for, shown a second time and typed.
+    input.extend(["", "ability", "abandn", "aban", "aban", "<", "s"]);
+    // Three words that do not match show them a third time. Then all in one line.
+    input.extend(["", "zoo", "zoo", "zoo", "", "", zero.as_str()]);
     input.extend(usb_input());
     input.extend(["", ""]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
     assert!(text.contains(" 1. abandon") && text.contains("24. art"), "{text}");
-    assert!(text.contains("Words 1 do not match"), "{text}");
+    assert!(text.contains("Word 1 does not match."), "{text}");
+    assert!(text.contains("Word 1 is not in the word list,"), "{text}");
+    assert_eq!(text.matches("Your new mnemonic. Write the 24 words").count(), 3, "{text}");
+    assert_eq!(text.matches("Word  2 of 24: ").count(), 2, "after one word, and again after going back: {text}");
     assert!(text.contains("The mnemonic matches"), "{text}");
     let state = State::load(&host.ks()).unwrap().unwrap();
     assert_eq!(state.mode, Mode::New);
@@ -301,11 +306,65 @@ fn new_mnemonic_shown_then_retyped() {
 }
 
 #[test]
+fn a_mnemonic_passphrase_changes_the_key() {
+    let key = |name: &str, passphrase: &[&'static str]| {
+        let host = Fake::new(name);
+        let mut input = details_input();
+        input.extend([PW, PW, "12", MNEMONIC, ""]);
+        input.extend(passphrase);
+        input.extend(usb_input());
+        input.extend(["", ""]);
+        let term = Script::new(&input);
+        run(&term, &host).unwrap();
+        let state = State::load(&host.ks()).unwrap().unwrap();
+        let p = Path::validator(560048, 0).unwrap();
+        let m = output::done(&host.ks().join("keys"), &p).unwrap();
+        let _ = std::fs::remove_dir_all(&host.root);
+        (state.passphrase, state.fingerprint, m.pubkey)
+    };
+    let with = key("passphrase", &["TREZOR", "TREZOR"]);
+    let without = key("no-passphrase", &[""]);
+    assert!(with.0 && !without.0);
+    let seed = Mnemonic::parse(MNEMONIC, None).unwrap().to_seed("TREZOR");
+    assert_eq!(with.1, state::fingerprint(&seed[..]));
+    assert_ne!(with.2, without.2, "another passphrase, another key");
+}
+
+#[test]
+fn existing_mnemonic_word_by_word() {
+    let host = Fake::new("words");
+    let mut input = details_input();
+    input.extend([PW, PW, "13", "12"]);
+    // Eleven words, one a line, some by four letters; a word of another list is refused. The last is wrong, so the
+    // checksum is; word 12 is corrected, first by four letters that also begin a French word.
+    input.extend(["abandon", "aban", "abaco", "ABANDON", "abandon", "abandon", "abandon"]);
+    input.extend(["abandon", "abandon", "abandon", "abandon", "abandon", "zoo"]);
+    input.extend(["12", "abou", "", "12", "about", "", ""]);
+    input.extend(usb_input());
+    input.extend(["", ""]);
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    let text = term.text();
+    assert!(text.contains("Word 3 is not in the english or french word list,"), "{text}");
+    assert!(text.contains("one is wrong or two are swapped"), "{text}");
+    assert!(text.contains("12. zoo"), "{text}");
+    assert!(text.contains("Mnemonic accepted: language english"), "{text}");
+    let state = State::load(&host.ks()).unwrap().unwrap();
+    let seed = Mnemonic::parse(MNEMONIC, None).unwrap().to_seed("");
+    assert_eq!(state.fingerprint, state::fingerprint(&seed[..]), "the same seed as from the whole phrase");
+    // The words leave the screen before the next question.
+    let after = &text[text.rfind("Word 12: ").unwrap()..];
+    assert!(after.find("[clear]").unwrap() < after.find("Mnemonic accepted").unwrap(), "{text}");
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+#[test]
 fn recover_compares_with_the_public_usb() {
     let host = Fake::new("recover");
     create_from_mnemonic(&host);
     // Recover: earlier PUBLIC USB is disk 2; details: passes default; password; mnemonic; new KEYSTORE USB.
-    let input = vec!["", "3", "", "2", "", "", "", PW, PW, MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", ""];
+    let input =
+        vec!["", "3", "", "2", "", "", "", PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", ""];
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
@@ -316,7 +375,7 @@ fn recover_compares_with_the_public_usb() {
 
     // Another mnemonic: the first key already differs and the run stops.
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
-    let input = vec!["", "3", "", "2", "", "", "", PW, PW, wrong, "", "", "", "1", "ERASE", LUKS, LUKS, "", "p"];
+    let input = vec!["", "3", "", "2", "", "", "", PW, PW, "12", wrong, "", "", "", "1", "ERASE", LUKS, LUKS, "", "p"];
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();

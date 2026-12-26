@@ -4,7 +4,7 @@
 //! 1. Self-check: ISO hash, offline, no swap, Secure Boot, lockdown, GPU, ECC, RAM.
 //! 2. Menu: new keys (new mnemonic), keys from my mnemonic, recover, check a key USB, resume a cut run.
 //! 3. Details: network, first validator index, count, passes, keystore password; a time estimate.
-//! 4. Mnemonic: a new one is shown once and retyped in full; an existing one in any BIP-39 word list.
+//! 4. Mnemonic: typed word by word. A new one is shown and retyped in full; an existing one is in any BIP-39 list.
 //! 5. USB disks: the KEYSTORE USB (erased, GPT, LUKS2 in its one partition) holds keystores, checkpoints and the run
 //!    record; the PUBLIC USB (MBR, one FAT32 partition) gets the public bundle.
 //! 6. Progress, then the public bundle's sha256 to write down, eject, power off.
@@ -176,6 +176,10 @@ impl<'a> Station<'a> {
 
     fn hidden(&self, prompt: &str) -> Result<Zeroizing<String>, String> {
         self.term.hidden(prompt).map_err(|e| format!("terminal: {e}"))
+    }
+
+    fn shown(&self, prompt: &str) -> Result<Zeroizing<String>, String> {
+        self.term.shown(prompt).map_err(|e| format!("terminal: {e}"))
     }
 
     fn screen(&self, title: &str) {
@@ -490,14 +494,16 @@ impl<'a> Station<'a> {
                     }
                 }
             }
-            self.say("\nThe keystore password encrypts each validator's ERC-8519 keystore.");
+            self.say(
+                "\nThe keystore password opens the key files. Your signer asks for it. It does not change the keys.",
+            );
             let a = self.hidden("Keystore password: ")?;
             if a.chars().filter(|c| !c.is_control()).count() < MIN_PASSWORD {
                 self.say(&format!("Too short: at least {MIN_PASSWORD} characters."));
                 continue;
             }
             if luks.is_some_and(|l| encode_password(l) == encode_password(&a)) {
-                self.say("This is the LUKS passphrase. Choose another one.");
+                self.say("This is the USB stick password. Choose another one.");
                 continue;
             }
             let b = self.hidden("Again: ")?;
@@ -509,58 +515,127 @@ impl<'a> Station<'a> {
         }
     }
 
-    /// Screen 4, new mnemonic: 24 English words shown, then the whole mnemonic typed back.
+    /// Screen 4, new mnemonic: 24 English words shown, then all of them typed back, word by word.
     fn mnemonic_new(&self) -> Result<Secret, String> {
         let mut entropy = Zeroizing::new((self.entropy)()?);
         let phrase = derive::english_mnemonic(&entropy);
         *entropy = [0; 32];
-        'show: loop {
+        loop {
             self.screen("new mnemonic");
             self.say("Your new mnemonic. Write the 24 words on paper, in order, and check each one.");
             self.say("Anyone who sees them can rebuild your keys. Nobody else may see this screen.\n");
             self.say(&grid(&phrase));
             self.ask("[Enter] when the words are written down: ")?;
             self.term.clear();
-            for _ in 0..3 {
-                self.say("Type the whole mnemonic from your paper, words separated by spaces. The input is hidden.");
-                let typed = self.hidden("Mnemonic: ")?;
-                let diff = words::differences(&phrase, &typed);
-                if diff.is_empty() {
-                    let m = Mnemonic::parse(&phrase, Some(MnemonicLanguage::English)).map_err(|e| e.to_string())?;
-                    self.say("The mnemonic matches.");
-                    return Ok(Secret {
-                        seed: m.to_seed(""),
-                        languages: vec![MnemonicLanguage::English],
-                        passphrase: false,
-                    });
+            self.say("Type the words from your paper, one at a time. The first four letters are enough.");
+            self.say("[<] back one word   [s] show the words again\n");
+            if self.enter_words(24, Some(&phrase))?.is_some() {
+                break;
+            }
+        }
+        self.say("The mnemonic matches. It has no mnemonic passphrase (BIP-39): leave that empty in other tools.");
+        let m = Mnemonic::parse(&phrase, Some(MnemonicLanguage::English)).map_err(|e| e.to_string())?;
+        Ok(Secret { seed: m.to_seed(""), languages: vec![MnemonicLanguage::English], passphrase: false })
+    }
+
+    /// Reads `n` words, one a line, and checks each at once; a line may also hold several words. The words show while
+    /// they are typed, and the screen is cleared after the last. With `want`, each must be the word of that mnemonic,
+    /// and `None` asks to show it again: the operator typed `s`, or three words did not match.
+    fn enter_words(&self, n: usize, want: Option<&str>) -> Result<Option<Vec<Zeroizing<String>>>, String> {
+        let want: Option<Vec<&str>> = want.map(|w| w.split(' ').collect());
+        let mut words: Vec<Zeroizing<String>> = Vec::new();
+        let mut misses = 0;
+        while words.len() < n {
+            let line = self.shown(&format!("Word {:>2} of {n}: ", words.len() + 1))?;
+            for typed in line.split_whitespace() {
+                let at = words.len();
+                if typed == "<" {
+                    words.pop();
+                    continue;
                 }
-                let list: Vec<String> = diff.iter().map(|d| d.to_string()).collect();
-                self.say(&format!(
-                    "Words {} do not match. Correct the paper if a word on it is wrong.",
-                    list.join(", ")
-                ));
-                if self.ask("[Enter] type again   [s] show the words again: ")? == "s" {
-                    continue 'show;
+                if typed == "s" && want.is_some() {
+                    self.term.clear();
+                    return Ok(None);
+                }
+                if at == n {
+                    self.say(&format!("More than {n} words. Start again."));
+                    words.clear();
+                    break;
+                }
+                let lists = words::lists_with(&words);
+                let Some(word) = words::resolve(typed, &lists) else {
+                    let names: Vec<&str> = lists.iter().map(|l| l.name()).collect();
+                    let which = if names.len() > 3 { String::new() } else { format!(" {}", names.join(" or ")) };
+                    self.say(&format!(
+                        "Word {} is not in the{which} word list, or it begins several words. Type it in full.",
+                        at + 1
+                    ));
+                    break;
+                };
+                if want.as_ref().is_some_and(|w| w[at] != word.as_str()) {
+                    misses += 1;
+                    if misses == 3 {
+                        self.say("Three words did not match: the words are shown again.");
+                        self.ask("[Enter]: ")?;
+                        self.term.clear();
+                        return Ok(None);
+                    }
+                    self.say(&format!("Word {} does not match. Look at your paper and type it again.", at + 1));
+                    break;
+                }
+                words.push(word);
+            }
+        }
+        self.term.clear();
+        Ok(Some(words))
+    }
+
+    /// The mnemonic of `words`. If the checksum is wrong, shows them and lets the operator correct single words. `None`:
+    /// start again.
+    fn checked_mnemonic(&self, words: &mut [Zeroizing<String>]) -> Result<Option<Mnemonic>, String> {
+        loop {
+            let phrase = Zeroizing::new(words.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "));
+            let e = match words::parse_typed(&phrase) {
+                Ok(m) => return Ok(Some(m)),
+                Err(e) => e,
+            };
+            self.say(&format!("Not a valid mnemonic: {e}"));
+            self.say("Every word is in a word list, but one is wrong or two are swapped. Compare with your paper:\n");
+            self.say(&grid(&phrase));
+            let a = self.ask("Number of the word to correct   [Enter] type all words again: ")?;
+            if a.is_empty() {
+                self.term.clear();
+                return Ok(None);
+            }
+            if let Some(i) = a.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).filter(|&i| i < words.len()) {
+                let typed = self.shown(&format!("Word {:>2}: ", i + 1))?;
+                let others: Vec<_> =
+                    words.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, w)| w.clone()).collect();
+                match words::resolve(typed.trim(), &words::lists_with(&others)) {
+                    Some(w) => words[i] = w,
+                    None => {
+                        self.ask("Not in the word list of the other words, or it begins several words. [Enter]: ")?;
+                    }
                 }
             }
-            self.say("Three wrong entries: the words are shown again.");
-            self.ask("[Enter]: ")?;
+            self.term.clear();
         }
     }
 
     /// Screen 4, existing mnemonic: any BIP-39 word list, language detected and confirmed; then the passphrase.
     fn mnemonic_existing(&self, ask_passphrase: bool) -> Result<Secret, String> {
         let m = loop {
-            self.say("\nType your mnemonic, words separated by spaces. Any of the 10 BIP-39 word lists; accents may");
-            self.say("be left out. The input is hidden.");
-            let typed = self.hidden("Mnemonic: ")?;
-            let m = match words::parse_typed(&typed) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.say(&format!("Not a valid mnemonic: {e}"));
-                    continue;
-                }
-            };
+            let n: usize = self.number("\nHow many words has your mnemonic (12, 15, 18, 21 or 24)", 24)?;
+            if ![12, 15, 18, 21, 24].contains(&n) {
+                continue;
+            }
+            self.say(
+                "Type the words, one at a time. Any of the 10 BIP-39 word lists; accents may be left out, and the",
+            );
+            self.say("first four letters are enough.");
+            self.say("[<] back one word\n");
+            let mut words = self.enter_words(n, None)?.ok_or("no words")?;
+            let Some(m) = self.checked_mnemonic(&mut words)? else { continue };
             let names: Vec<&str> = m.languages().iter().map(|l| l.name()).collect();
             let what = if names.len() == 1 {
                 format!("language {}", names[0])
@@ -574,8 +649,9 @@ impl<'a> Station<'a> {
         };
         let passphrase = if ask_passphrase {
             loop {
-                self.say("BIP-39 passphrase: most mnemonics have none. [Enter] for none.");
-                let a = self.hidden("Passphrase: ")?;
+                self.say("\nMnemonic passphrase (BIP-39, the \"25th word\"): only if this mnemonic was made with one. It changes");
+                self.say("the keys, and a wrong one gives no error. It is not the keystore or the USB stick password.");
+                let a = self.hidden("Mnemonic passphrase, [Enter] for none: ")?;
                 if a.is_empty() {
                     break a;
                 }
@@ -660,11 +736,9 @@ impl<'a> Station<'a> {
         let d = self.pick_disk("KEYSTORE", None, &before)?;
         self.confirm_erase(&d)?;
         let pass = loop {
-            self.say(
-                "\nThe LUKS passphrase opens the KEYSTORE USB. Keep it apart from the stick. It must differ from the",
-            );
-            self.say("keystore password.");
-            let a = self.hidden("LUKS passphrase: ")?;
+            self.say("\nThe USB stick password (LUKS) opens this stick. Keep it apart from the stick. It must differ from the");
+            self.say("keystore password. It does not change the keys.");
+            let a = self.hidden("USB stick password: ")?;
             if a.chars().filter(|c| !c.is_control()).count() < MIN_PASSWORD {
                 self.say(&format!("Too short: at least {MIN_PASSWORD} characters."));
                 continue;
@@ -694,13 +768,13 @@ impl<'a> Station<'a> {
             return Err(format!("{} has no LUKS header: not a KEYSTORE USB", d.name));
         }
         for _ in 0..3 {
-            let pass = self.hidden("LUKS passphrase: ")?;
+            let pass = self.hidden("USB stick password: ")?;
             match self.host.open_keystore(&d, &pass, read_only) {
                 Ok(root) => return Ok((d, root, pass)),
                 Err(e) => self.say(&format!("Cannot open it: {e}")),
             }
         }
-        Err("three wrong passphrases".into())
+        Err("three wrong passwords".into())
     }
 
     /// Screen 5, public USB: erased and FAT32, or an existing PQPUBLIC one when `keep_existing`.
@@ -845,7 +919,7 @@ impl<'a> Station<'a> {
             if state::fingerprint(&s.seed[..]) == state.fingerprint {
                 break s;
             }
-            self.say("This mnemonic (or passphrase) is not the one this run started with.");
+            self.say("This mnemonic, or its passphrase, is not the one this run started with.");
         };
         let existing = state.accounts.iter().find_map(|&a| {
             let p = Path::validator(state.chain_id, a).ok()?;
