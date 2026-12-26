@@ -1,6 +1,5 @@
-# Checks that need no secrets and no GPU. Each job runs on a fresh Ubuntu
-# runner. The container builds are in containers.yml: their base images
-# (dhi.io) need a Docker login.
+# Checks that need no GPU. Each job runs on a fresh Ubuntu runner. The
+# container builds are in containers.yml.
 name: ci
 
 on:
