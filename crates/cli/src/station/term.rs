@@ -12,6 +12,8 @@ pub trait Term: Sync {
     fn clear(&self);
     /// One echoed line, without the newline.
     fn line(&self, prompt: &str) -> io::Result<String>;
+    /// One echoed line that may be secret (a mnemonic word), without the newline.
+    fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>>;
     /// One line with echo off, without the newline.
     fn hidden(&self, prompt: &str) -> io::Result<Zeroizing<String>>;
 }
@@ -77,6 +79,11 @@ impl Term for Tty {
         Ok(into_string(read_line_fd0()?)?.to_string())
     }
 
+    fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        self.out(prompt);
+        into_string(read_line_fd0()?)
+    }
+
     fn hidden(&self, prompt: &str) -> io::Result<Zeroizing<String>> {
         self.out(prompt);
         let mut old: libc::termios = unsafe { std::mem::zeroed() };
@@ -138,6 +145,10 @@ impl Term for Script {
 
     fn line(&self, prompt: &str) -> io::Result<String> {
         self.next(prompt)
+    }
+
+    fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        self.next(prompt).map(Zeroizing::new)
     }
 
     fn hidden(&self, prompt: &str) -> io::Result<Zeroizing<String>> {

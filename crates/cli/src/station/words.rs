@@ -49,11 +49,36 @@ pub fn parse_typed(typed: &str) -> Result<Mnemonic, String> {
     }
 }
 
-/// The 1-based positions where `typed` differs from `want`, word by word (missing or extra words count).
-pub fn differences(want: &str, typed: &str) -> Vec<usize> {
-    let a: Vec<&str> = want.split(' ').collect();
-    let b: Vec<String> = typed.split_whitespace().map(str::to_lowercase).collect();
-    (0..a.len().max(b.len())).filter(|&i| a.get(i).copied() != b.get(i).map(String::as_str)).map(|i| i + 1).collect()
+/// The word lists that hold every one of `words` (accents may be left out).
+pub fn lists_with(words: &[Zeroizing<String>]) -> Vec<MnemonicLanguage> {
+    let folded: Vec<String> = words.iter().map(|w| fold(w)).collect();
+    MnemonicLanguage::ALL
+        .into_iter()
+        .filter(|l| {
+            let list: std::collections::HashSet<String> = l.word_list().iter().map(|w| fold(w)).collect();
+            folded.iter().all(|w| list.contains(w))
+        })
+        .collect()
+}
+
+/// `typed` as a word of one of `lists`: the word itself in lower case, or, for four letters or more that begin only
+/// one word, that word. `None` if there is no such word or more than one.
+pub fn resolve(typed: &str, lists: &[MnemonicLanguage]) -> Option<Zeroizing<String>> {
+    let f = fold(typed);
+    let mut hits = std::collections::BTreeSet::new();
+    for w in lists.iter().flat_map(|l| l.word_list().iter()) {
+        let g = fold(w);
+        if g == f {
+            return Some(Zeroizing::new(typed.to_lowercase()));
+        }
+        if f.chars().count() >= 4 && g.starts_with(&f) {
+            hits.insert(*w);
+        }
+    }
+    match hits.into_iter().collect::<Vec<_>>().as_slice() {
+        [one] => Some(Zeroizing::new(one.to_string())),
+        _ => None,
+    }
 }
 
 /// The words in numbered columns, read down then across: 24 words as 4 columns of 6.
@@ -96,11 +121,25 @@ mod tests {
     }
 
     #[test]
-    fn retype_differences() {
-        assert!(differences(EN, EN).is_empty());
-        assert_eq!(differences(EN, &EN.replacen("abandon", "ability", 1)), [1]);
-        assert_eq!(differences(EN, &EN.replace(" about", "")), [12]);
-        assert_eq!(differences(EN, &format!(" {}  ", EN.to_uppercase())), Vec::<usize>::new());
+    fn single_words() {
+        let all = MnemonicLanguage::ALL;
+        let en = [MnemonicLanguage::English];
+        let r = |t: &str, l: &[MnemonicLanguage]| resolve(t, l).map(|w| w.to_string());
+        assert_eq!(r("ABOUT", &en).as_deref(), Some("about"));
+        assert_eq!(r("abou", &en).as_deref(), Some("about"));
+        assert_eq!(r("abo", &en), None, "three letters are not enough");
+        assert_eq!(r("abandn", &en), None);
+        assert_eq!(r("act", &en).as_deref(), Some("act"), "a whole word that also begins others");
+        // Four letters name one word in each list that has no accents in the way.
+        for w in MnemonicLanguage::English.word_list().iter().filter(|w| w.len() > 4) {
+            assert_eq!(r(&w[..4], &en).as_deref(), Some(*w));
+        }
+        let words = |s: &str| s.split(' ').map(|w| Zeroizing::new(w.to_string())).collect::<Vec<_>>();
+        assert_eq!(lists_with(&words("abandon about")), en);
+        assert_eq!(lists_with(&words("abaco abierto")), [MnemonicLanguage::Spanish]);
+        assert_eq!(lists_with(&[]).len(), all.len());
+        assert_eq!(lists_with(&words("abandon")), [MnemonicLanguage::English, MnemonicLanguage::French]);
+        assert!(lists_with(&words("about abaisser")).is_empty());
     }
 
     #[test]
