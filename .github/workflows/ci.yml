@@ -1,5 +1,5 @@
 # Checks that need no secrets and no GPU. Each job runs on a fresh Ubuntu
-# runner. The container builds do not run here: their base images
+# runner. The container builds are in containers.yml: their base images
 # (dhi.io) need a Docker login.
 name: ci
 
@@ -55,29 +55,68 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-deny"
           "$RUNNER_TEMP/cargo-deny" --locked check
 
-  # The CPU backend, the core and the CLI. The checks that need the full
-  # 2^32 test key skip and say so.
-  test:
+  clippy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      # Every test runs in exactly one part of the matrix below.
+      - run: ci/test.sh check
 
-  # The same tests on ARM: leanVM's Keccak has a NEON path that x86 never runs.
-  test-arm:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+  # The CPU backend, the core and the CLI, in the four parts of ci/test.sh.
+  # The checks that need the full 2^32 test key skip and say so.
+  test-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cli, passes, backend, rest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: cargo test --locked --workspace
+      - run: ci/test.sh "$PART"
+        env:
+          PART: ${{ matrix.part }}
+
+  # The check the branch rules require. It always runs: GitHub counts a
+  # skipped required job as passed.
+  test:
+    if: always()
+    needs: [clippy, test-x86]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: every part passed
+        env:
+          CLIPPY: ${{ needs.clippy.result }}
+          TESTS: ${{ needs.test-x86.result }}
+        run: |
+          echo "clippy: $CLIPPY, tests: $TESTS"
+          [ "$CLIPPY" = success ] && [ "$TESTS" = success ]
+
+  # The same tests on ARM: leanVM's Keccak has a NEON path that x86 never runs.
+  test-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cli, passes, backend, rest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: ci/test.sh "$PART"
+        env:
+          PART: ${{ matrix.part }}
 
   # The Metal code from Linux: clippy for macOS, the kernels as C++.
   metal:
