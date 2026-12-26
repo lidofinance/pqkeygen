@@ -2,43 +2,47 @@
 # Builds pqkeygen in throwaway containers with BuildKit and writes the binaries to a local directory. No image is
 # left in the Docker image store: the only output is OUT/<variant>/.
 #
-# usage: container/build.sh [-o OUT] [--no-vulkan] [--tests] [--no-cache] VARIANT...
+# usage: container/build.sh [-o OUT] [--no-vulkan] [--tests] [--notices] [--no-cache] VARIANT...
 #   VARIANT  cpu | cuda | rocm | sycl | vulkan | all (all = the five, each separately) | rocm-bench (below)
 #   -o OUT       output directory (default ./out)
 #   --no-vulkan  leave the Vulkan backend out of cuda, rocm and sycl (in by default)
 #   --tests      also build the backend's conformance test binaries (OUT/<variant>/tests)
+#   --notices    also write THIRD-PARTY-NOTICES.txt and packages.tsv (container/notices.sh); fetches 144 MB more
 #   --no-cache   rebuild every stage
 # Environment: BUILDER (buildx builder, default pqkeygen; created with the docker-container driver if missing),
 #   CUDA_ARCH and HIP_ARCH (default: the lists in crates/backend/build.rs).
 #
 # Each OUT/<variant>/ gets bin/pqkeygen (and lib/ for sycl), SHA256SUMS over those files, toolchain.env from inside
-# the build, build-info.json (source commit, leanVM commit, images, toolchains, BuildKit metadata) and build.log.
+# the build, build-info.json (source commit, leanVM commit, images, toolchains: the same for every build of a commit),
+# buildkit.json (build time, BuildKit metadata) and build.log.
 #
 # rocm-bench builds the AMD rotate benchmark image (container/amd-bench/README.md) into OUT/rocm-bench/amd-bench.tar,
 # for docker load, tagged pqkeygen-amd-bench:<commit>; nothing goes to a registry. BENCH_HIP_ARCH overrides its gfx
 # targets. Its build-info.json has the image config digest (the image ID after docker load).
 set -euo pipefail
 
-out=out vulkan=1 tests=0 nocache=() variants=()
+out=out vulkan=1 tests=0 target="out" nocache=() variants=()
 while [ $# -gt 0 ]; do
     case $1 in
     -o) out=$2; shift ;;
     --no-vulkan) vulkan=0 ;;
     --tests) tests=1 ;;
+    --notices) target="out-notices" ;;
     --no-cache) nocache=(--no-cache) ;;
     all) variants+=(cpu cuda rocm sycl vulkan) ;;
     cpu | cuda | rocm | sycl | vulkan) variants+=("$1") ;;
     rocm-bench) variants+=("$1") ;;
-    *) sed -n '2,21p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,23p' "$0" >&2; exit 2 ;;
     esac
     shift
 done
-[ ${#variants[@]} -gt 0 ] || { sed -n '2,21p' "$0" >&2; exit 2; }
+[ ${#variants[@]} -gt 0 ] || { sed -n '2,23p' "$0" >&2; exit 2; }
 
 repo=$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)
 builder=${BUILDER:-pqkeygen}
+buildkit=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 if ! docker buildx inspect "$builder" >/dev/null 2>&1; then
-    docker buildx create --name "$builder" --driver docker-container >/dev/null
+    docker buildx create --name "$builder" --driver docker-container --driver-opt "image=$buildkit" >/dev/null
 fi
 
 commit=$(git -C "$repo" rev-parse HEAD)
@@ -107,7 +111,7 @@ for v in "${variants[@]}"; do
     fi
     start=$(date +%s)
     docker buildx build --builder "$builder" "${nocache[@]}" --progress=plain \
-        -f "$ctx/container/Dockerfile" \
+        -f "$ctx/container/Dockerfile" --target "$target" \
         --build-arg GPU="$v" --build-arg VULKAN="$vulkan" --build-arg TESTS="$tests" \
         --build-arg SOURCE_DATE_EPOCH="$epoch" \
         --build-arg CUDA_ARCH="${CUDA_ARCH:-}" --build-arg HIP_ARCH="${HIP_ARCH:-}" \
@@ -138,15 +142,14 @@ for v in "${variants[@]}"; do
             printf '    %s: %s,\n' "$(json_str "$k")" "$(json_str "$val")"
         done | sed '$ s/,$//'
         echo "  },"
-        echo "  \"build_seconds\": $seconds,"
         echo "  \"sha256\": {"
         while read -r sum file; do
             printf '    %s: %s,\n' "$(json_str "$file")" "$(json_str "$sum")"
         done <"$dest/SHA256SUMS" | sed '$ s/,$//'
-        echo "  },"
-        echo "  \"buildkit_metadata\": $(cat "$ctx/metadata-$v.json")"
+        echo "  }"
         echo "}"
     } >"$dest/build-info.json"
+    printf '{\n  "build_seconds": %s,\n  "buildkit_metadata": %s\n}\n' "$seconds" "$(cat "$ctx/metadata-$v.json")" >"$dest/buildkit.json"
     echo "== $v: ${seconds}s"
     cat "$dest/SHA256SUMS"
 done

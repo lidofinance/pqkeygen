@@ -108,6 +108,9 @@ ADD --checksum=sha256:c1d97a5e32e2bc68e833b8abeae026b6306198e87ee4396a7ffecd4779
 # ROCm's lld links libxml2.
 ADD --checksum=sha256:b4743a0fd8e86379ec2bdfb6b97b99fb1c92a925e538920052316814470e99f8 https://snapshot.debian.org/archive/debian-security/20251208T000000Z/pool/updates/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u1_amd64.deb /debs/
 RUN for d in /debs/*.deb; do dpkg-deb -x "$d" /sdk; done \
+ && mkdir /licenses \
+ && cp /sdk/opt/rocm-7.1.1/share/doc/hip/LICENSE.md /licenses/HIP-LICENSE.md \
+ && cp /sdk/opt/rocm-7.1.1/share/doc/ROCm-Device-Libs/LICENSE.TXT /licenses/ROCm-Device-Libs-LICENSE.TXT \
  && rm -rf /sdk/usr/share /sdk/opt/rocm-7.1.1/share/doc
 
 FROM base AS tc-rocm
@@ -200,6 +203,49 @@ RUN set -e; \
 
 FROM amd-bench-base AS amd-bench
 COPY --from=amd-bench-check /check.txt /bench/check.txt
+
+# The third-party notices of one variant (container/build.sh --notices). The licence texts of the parts that are not
+# crates come from the same packages as the parts, or from the source of the same version.
+FROM base AS licenses-cpu
+RUN mkdir /licenses
+
+FROM licenses-cpu AS licenses-vulkan
+
+FROM licenses-cpu AS licenses-cuda
+COPY --from=cuda-image /usr/share/doc/cuda-cudart-dev-13-2/copyright /licenses/NVIDIA-CUDA-EULA.txt
+
+FROM licenses-cpu AS licenses-rocm
+COPY --from=rocm-sdk /licenses/ /licenses/
+
+# The DPC++ release has no licence files. UMF v1.2.0 is the version that unified-runtime/source/common/CMakeLists.txt
+# names at intel/llvm v7.2.1.
+FROM licenses-cpu AS licenses-sycl
+ARG L=raw.githubusercontent.com/intel/llvm/v7.2.1
+ARG U=raw.githubusercontent.com/oneapi-src/unified-memory-framework/v1.2.0
+ADD --checksum=sha256:410f3a23b4bbacbd246310d8c014a20af18cfc8c0d740ddf0f673ea20894da9c https://$L/sycl/LICENSE.TXT /licenses/libsycl-LICENSE.TXT
+ADD --checksum=sha256:2241695d3d8deda2fb15d6ed6f7fede38c027f9e1bde1e9490c229be4f13bc51 https://$L/unified-runtime/LICENSE.TXT /licenses/unified-runtime-LICENSE.TXT
+ADD --checksum=sha256:8e10a337d86f516fb49730c26995cf0215ebb39340b82c65e0246441a82da64b https://$U/LICENSE.TXT /licenses/umf-LICENSE.TXT
+ADD --checksum=sha256:06666bca406e03627c81c1287678880801f717aa867ecb71cc39afd787a06e64 https://$U/licensing/third-party-programs.txt /licenses/umf-third-party-programs.txt
+
+# The Rust project's notices for the standard library, from the rustc package of the version the base image has (the
+# image leaves them out). Its path names the version, so notices.sh fails if the two differ.
+FROM base AS rust-doc
+ADD --unpack=true --checksum=sha256:11c38d8d8e935a7ad871227d51053eb7f8d0a9e3c998b6f500d7ad35eb4120d9 https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.gz /dist/
+RUN for d in /dist/*; do v=${d#/dist/rustc-}; mkdir -p "/licenses/rust-${v%-x86_64*}" \
+ && cp "$d/rustc/share/doc/rust/COPYRIGHT-library.html" "/licenses/rust-${v%-x86_64*}/"; done
+
+FROM licenses-${GPU} AS notices-build
+ARG GPU
+ARG VULKAN
+COPY --from=vendor /vendor /vendor
+COPY --from=vendor /vendor.toml /cargo/config.toml
+COPY --from=rust-doc /licenses/ /licenses/
+COPY . /src
+RUN --network=none container/notices.sh "$GPU" "$VULKAN" /vendor /licenses /out
+
+FROM scratch AS out-notices
+COPY --from=build /out/ /
+COPY --from=notices-build /out/ /
 
 # The binaries of one variant (container/build.sh); the default target, so it stays last.
 FROM scratch AS out

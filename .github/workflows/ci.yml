@@ -34,6 +34,8 @@ jobs:
       # No --all: it would follow the path dependencies into third_party/leanvm.
       - run: cargo fmt --check
       - run: ci/check-leanvm-vendor.sh
+      # The release scripts, with a stub for GitHub.
+      - run: release/test.sh
       - name: secret scan (gitleaks)
         env:
           VERSION: "8.30.1"

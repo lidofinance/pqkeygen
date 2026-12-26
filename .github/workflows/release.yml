@@ -1,0 +1,188 @@
+# Builds a release from a signed tag vX.Y.Z and makes a draft that a human
+# publishes (docs/release.md). Every file is built twice, in jobs that share
+# nothing, and there is no draft unless all hashes match. A run by hand is a
+# rehearsal: it builds, compares and tests, and makes no attestation and no
+# draft.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      isos: ${{ steps.isos.outputs.isos }}
+    steps:
+      # The history, to check that the tag is on main.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: release/check-tag.sh "$GITHUB_REF_NAME"
+      # The build jobs fail without the login; this fails before they start.
+      - env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+        run: ci/dhi-login.sh
+      - id: isos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/iso-variants.sh >>"$GITHUB_OUTPUT"
+
+  binary:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        lane: [a, b]
+        variant: [cpu, cuda, rocm, sycl, vulkan]
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ci/dhi-login.sh
+        env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+      - run: container/build.sh --notices "$VARIANT"
+      - run: release/package.sh binary "$VARIANT" "out/$VARIANT" out/dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.lane }}-${{ matrix.variant }}
+          path: out/dist/
+          if-no-files-found: error
+          retention-days: 5
+      # The ISO of this lane takes the build as it is.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.variant == 'cpu' || matrix.variant == 'cuda'
+        with:
+          name: build-${{ matrix.lane }}-${{ matrix.variant }}
+          path: out/${{ matrix.variant }}/
+          if-no-files-found: error
+          retention-days: 5
+
+  iso:
+    needs: [plan, binary]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        lane: [a, b]
+        variant: ${{ fromJSON(needs.plan.outputs.isos) }}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      BINARY: ${{ matrix.variant == 'nvidia' && 'cuda' || 'cpu' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-${{ matrix.lane }}-${{ env.BINARY }}
+          path: out/${{ env.BINARY }}
+      - run: iso/build.sh -v "$VARIANT"
+      - run: release/package.sh iso "$VARIANT" out/iso out/dist
+      # One lane is enough: there is no release unless both are identical.
+      - if: matrix.lane == 'a'
+        run: iso/test.sh "out/iso/pqkeygen-$VARIANT.iso" out/iso-test
+      # Fails, so nothing is uploaded, unless GitHub says "private".
+      - if: matrix.variant == 'nvidia'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: release/require-private.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.lane }}-iso-${{ matrix.variant }}
+          path: out/dist/
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  compare:
+    needs: [binary, iso]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-a-*
+          path: a
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-b-*
+          path: b
+          merge-multiple: true
+      - run: release/compare.sh a b SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sums
+          path: SHA256SUMS
+          retention-days: 5
+
+  # GitHub's build provenance for every file in SHA256SUMS. A private
+  # repository has it on GitHub Enterprise Cloud only; the repository
+  # variable ATTESTATIONS=off leaves it out, and the release notes say so.
+  attest:
+    needs: compare
+    if: github.event_name == 'push' && vars.ATTESTATIONS != 'off'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sums
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: SHA256SUMS
+
+  draft:
+    needs: [compare, attest]
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.compare.result == 'success' &&
+      (needs.attest.result == 'success' || (needs.attest.result == 'skipped' && vars.ATTESTATIONS == 'off'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-a-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sums
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTED: ${{ needs.attest.result == 'success' && 'yes' || 'no' }}
+        run: release/draft.sh "$GITHUB_REF_NAME" dist SHA256SUMS "$ATTESTED"

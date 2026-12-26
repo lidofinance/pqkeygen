@@ -31,6 +31,7 @@ Every commit is signed (GPG or SSH, with a key on your GitHub account).
   ci/check-metal.sh
   cargo deny check
   ci/lint.sh
+  release/test.sh
   ```
 
   Do not pass `--all` to `cargo fmt`: it follows the path dependencies into `third_party/leanvm` and fails.
