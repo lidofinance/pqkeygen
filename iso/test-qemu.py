@@ -14,6 +14,11 @@ Scenarios:
            the whole disk), made on the host from WORKDIR's ks.img.
   resume   own mnemonic (the public 24-word test mnemonic), 3 hoodi trial keys of height 20, QEMU killed during
            key 2, booted again with the disks in: resume finishes the run from the KEYSTORE USB.
+  register the PUBLIC stick is a used FAT32 one with other files, validators.json and network.json: 2 keys with the
+           indices of the file, then their registration in the same visit. The other files stay as they were.
+  later    the same with a used exFAT stick and 6 keys, without registration. Booted again: "register keys" from the
+           menu, QEMU killed after the first proof. Booted again: the rest signs, and "check a key USB" passes.
+  full     the PUBLIC stick has no room: the station says so, and formats it only when told to.
   nvshell  direct kernel boot of the ISO's kernel and initrd with rdinit=/bin/bash and the ISO's command line:
            loads the nvidia modules under module.sig_enforce=1 and prints their signer (nvidia variant).
 
@@ -35,6 +40,8 @@ import sys
 import tempfile
 import time
 import uuid
+
+from exfat import ExFat
 
 MNEMONIC24 = " ".join(["abandon"] * 23 + ["art"])
 KS_PASS = "test luks passphrase"
@@ -195,6 +202,66 @@ def disk(name, size):
         f.truncate(size)
 
 
+FS_START = 2048  # the first sector of a used stick's partition
+CHAIN = 31337
+NETWORK = {"network_name": "Test Net", "genesis_fork_version": "20000910", "exit_fork_version": "40000910",
+           "chain_id": CHAIN, "genesis_validator_root": "21" * 32}
+
+
+def used_stick(name, size, kind, files):
+    """A stick that an online computer has used: MBR, one partition of `kind` with `files`."""
+    disk(name, size)
+    path, sectors = f"{work}/{name}.img", size // 512 - FS_START
+    mbr = bytearray(512)
+    mbr[446:462] = struct.pack("<B3sB3sII", 0, b"\0" * 3, 0x0C if kind == "FAT32" else 0x07, b"\0" * 3, FS_START, sectors)
+    mbr[510:] = b"\x55\xaa"
+    if kind == "FAT32":
+        subprocess.run(["mformat", "-i", f"{path}@@{FS_START * 512}", "-F", "-T", str(sectors), "-v", "HOLIDAY", "::"],
+                       check=True)
+        for f, data in files.items():
+            if "/" in f:
+                subprocess.run(["mmd", "-D", "s", "-i", f"{path}@@{FS_START * 512}", "::/" + f.split("/")[0]])
+            subprocess.run(["mcopy", "-i", f"{path}@@{FS_START * 512}", "-", "::/" + f], input=data, check=True)
+    else:
+        fs = f"{work}/{name}.fs"
+        with open(fs, "wb") as f:
+            f.truncate(sectors * 512)
+        subprocess.run(["mkfs.exfat", "-q", fs], check=True)
+        with open(fs, "rb") as src, open(path, "r+b") as dst:
+            dst.seek(FS_START * 512)
+            shutil.copyfileobj(src, dst)
+        os.remove(fs)
+        ExFat(path, FS_START * 512).add(files)
+    with open(path, "r+b") as f:
+        f.write(mbr)
+    check(f"{kind} stick made with its files", stick_files(name) == files)
+
+
+def stick_files(name):
+    """Every file on a stick's first partition: {path: bytes}."""
+    path = f"{work}/{name}.img"
+    typ, start, _ = mbr_first(path)
+    if typ == 0x07:
+        return ExFat(path, start * 512).files()
+    img = f"{path}@@{start * 512}"
+    names = subprocess.run(["mdir", "-/", "-b", "-i", img, "::"], capture_output=True, text=True).stdout.splitlines()
+    names = [n[3:] for n in names if n.startswith("::/") and not n.endswith("/")]
+    return {n: subprocess.run(["mtype", "-i", img, "::/" + n], capture_output=True).stdout for n in names}
+
+
+def bls(n):
+    return "0x8a" + f"{n:02x}" * 47
+
+
+def online_files(indices):
+    """What an operator puts on the PUBLIC stick, beside files of their own."""
+    data = [{"pubkey": bls(i + 1), "index": i} for i in indices]
+    data[-1]["sweep_threshold"] = 64
+    return {"photos/cat.jpg": os.urandom(300000), "a file with a long name.txt": b"mine\n",
+            "validators.json": json.dumps({"role": "validator", "chain_id": CHAIN, "data": data}).encode(),
+            "network.json": json.dumps(NETWORK).encode()}
+
+
 def self_check(q):
     out = q.expect(r"\[Enter\] continue.*?: ", 300)
     boot = time.time() - q.t0
@@ -210,9 +277,117 @@ def self_check(q):
     print(f"boot to self-check {boot:.0f}s")
 
 
+def bring(q, stick=True):
+    """The first question of a run: read the only stick that is in, or none."""
+    if not stick:
+        q.ask(r"\[y\] the stick is in, read it   \[Enter\] go on without: ", "")
+        return
+    q.ask(r"\[y\] the stick is in, read it   \[Enter\] go on without: ", "y")
+    out = q.expect(r"Disk number.*?: ")
+    q.send(re.search(r"^  (\d)  \S+ .*(FAT32|exFAT)", out, re.M).group(1))
+    out = q.ask(r"\[Enter\] use this   \[n\] no, read a stick again: ", "")
+    print("   | " + "\n   | ".join(out.split("your online computer")[-1].strip().splitlines()))
+
+
+def brought_details(q, count, b):
+    """Enter on every value that the stick brought, an own mnemonic, and both passwords' first one."""
+    q.ask(r"made post-quantum keys before\? \[y/n\]: ", "n")
+    q.ask(r"Network \[4\]: ", "")
+    q.ask(r"First validator index \[\d+\]: ", "")
+    q.ask(rf"Number of validators \[{count}\]: ", "")
+    q.ask(r"Passes, 1 to 5.*?\[2\]: ", "")
+    q.ask(r"Key height \[32\]: ", str(b))
+    q.ask(r"\[Enter\] go on   \[e\] edit   \[m\] menu: ", "", 300)
+    q.ask(r"Keystore password: ", PW)
+    q.ask(r"Again: ", PW)
+    q.ask(r"How many words.*?: ", "24")
+    q.ask(r"Word +1 of 24: ", MNEMONIC24)
+    q.ask(r"\[Y/n\]: ", "")
+    q.ask(r"Mnemonic passphrase.*?: ", "")
+
+
+def keystore_usb(q):
+    q.expect(r"Insert the KEYSTORE USB stick.*?\[Enter\] when it is in: ", 60)
+    q.plug("ks")
+    q.send("")
+    out = q.expect(r"Disk number.*?: ")
+    q.send("")
+    q.ask(r"Type ERASE to go on: ", "ERASE")
+    q.ask(r"USB stick password: ", KS_PASS)
+    q.ask(r"Again: ", KS_PASS)
+    q.expect(r"KEYSTORE USB ready", 180)
+    return out
+
+
+def used_public(q):
+    """The PUBLIC stick is in already and is used as it is."""
+    q.ask(r"\[Enter\] when it is in: ", "", 60)
+    out = q.expect(r"Disk number.*?: ")
+    q.send(re.search(r"^  (\d)  \S+ .*(FAT32|exFAT)", out, re.M).group(1))
+    out = q.ask(r"\[Enter\] use it   \[f\] erase.*?: ", "", 60)
+    print("   | " + "\n   | ".join(out.strip().splitlines()[-4:]))
+
+
+def list_and_yes(q):
+    out = q.ask(r"\[Enter\] show the validators, page 1 of 1   \[m\] menu: ", "", 120)
+    out += q.ask(r"Type yes to .*?: ", "yes")
+    print("   | " + "\n   | ".join(out.split("==== register keys")[-1].strip().splitlines()))
+
+
+def registered(q, tag, want):
+    out = q.expect(r"\[Enter\] eject the USB disks: ", 600)
+    out = out.split("==== registered")[-1]
+    print("   | " + "\n   | ".join(out.strip().splitlines()))
+    check(f"{tag}: {want}", want in out)
+    h = hexlines(out)
+    q.send("")
+    q.ask(r"\[Enter\] power off   \[m\] menu: ", "")
+    check(f"{tag}: powered off by itself", q.wait_exit())
+    return h
+
+
+def register_menu(q):
+    """Menu 6 with both sticks in, up to the signature."""
+    q.expect(r"\[Enter\] continue.*?: ", 300)
+    q.send("")
+    q.ask(r"Choice: ", "6")
+    bring(q)
+    q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
+    q.ask(r"\[Enter\] when it is in: ", "")
+    out = q.expect(r"Disk number.*?: ")
+    q.send(re.search(r"^  (\d)  \S+ .*LUKS PQKEYSTORE", out, re.M).group(1))
+    q.ask(r"USB stick password: ", KS_PASS)
+    q.ask(r"Number.*?\(\[m\] menu\): ", "1", 60)
+    q.ask(r"Keystore password of this run: ", PW)
+    used_public(q)
+    list_and_yes(q)
+
+
+def public_side(before, tag, indices, reg_hash):
+    """The used PUBLIC stick on the host: the old files, the station's one folder, the registrations."""
+    now = stick_files("pub")
+    check(f"{tag}: the other files are unchanged", all(now.get(f) == d for f, d in before.items()))
+    new = [f for f in now if f not in before]
+    folders = {f.split("/")[0] for f in new}
+    check(f"{tag}: new files only in one folder", len(folders) == 1 and
+          re.fullmatch(r"pqkeygen-test-net-\d+", min(folders)) is not None, str(folders))
+    print("   new files:\n     " + "\n     ".join(sorted(new)))
+    regs = sorted(f for f in new if "/pq_registrations/" in f)
+    check(f"{tag}: the registration file has the sha256 on the screen",
+          len(regs) > 0 and hashlib.sha256(now[regs[-1]]).hexdigest() == reg_hash)
+    entries = json.loads(now[regs[-1]])
+    got = [(int(e["path"].split("/")[-1]), e["bls_pubkey"], e["sweep_threshold"]) for e in entries]
+    want = [(i, bls(i + 1), 64 if i == indices[-1] else 0) for i in indices]
+    check(f"{tag}: one registration for each validator of the list", got == want, str([g[0] for g in got]))
+    with open(f"{work}/registration-{tag}.json", "wb") as f:
+        f.write(now[regs[-1]])
+    with open(f"{work}/network.json", "w") as f:
+        json.dump(NETWORK, f)
+
+
 def details(q, count, b):
     q.ask(r"Network \[2\]: ", "2")
-    q.ask(r"First validator index \[0\]: ", "0")
+    q.ask(r"First validator index( \[0\])?: ", "0")
     q.ask(r"Number of validators \[1\]: ", str(count))
     q.ask(r"Passes, 1 to 5.*?\[2\]: ", "")
     q.ask(r"Key height \[32\]: ", str(b))
@@ -224,16 +399,8 @@ def details(q, count, b):
 
 
 def usb(q):
-    q.expect(r"Insert the KEYSTORE USB stick.*?\[Enter\] when it is in: ", 60)
-    q.plug("ks")
-    q.send("")
-    out = q.expect(r"Disk number.*?: ")
+    out = keystore_usb(q)
     print("   | " + "\n   | ".join(out.strip().splitlines()[-3:]))
-    q.send("")
-    q.ask(r"Type ERASE to go on: ", "ERASE")
-    q.ask(r"USB stick password: ", KS_PASS)
-    q.ask(r"Again: ", KS_PASS)
-    q.expect(r"KEYSTORE USB ready", 180)
     q.expect(r"\[Enter\] when it is in: ", 60)
     q.plug("pub")
     q.send("")
@@ -241,13 +408,21 @@ def usb(q):
     print("   | " + "\n   | ".join(out.strip().splitlines()[-3:]))
     check("PUBLIC disk offered as NEW, the KEYSTORE disk not offered", "NEW" in out and "LUKS" not in out)
     q.send("")
+    out = q.ask(r"\[o\] another stick   \[f\] erase and format this one   \[m\] menu: ", "f")
+    check("a stick without a file system is not used as it is", "it has no FAT32 or exFAT file system" in out)
     q.ask(r"Type ERASE to go on: ", "ERASE")
     q.expect(r"PUBLIC USB ready", 60)
+    start(q)
+
+
+def start(q):
+    out = q.ask(r"\[Enter\] start   \[m\] menu.*?: ", "", 300)
+    print("   | " + "\n   | ".join(out.split("ready to build")[-1].strip().splitlines()))
 
 
 def finish(q, tag):
     out = q.expect(r"\[Enter\] eject the USB disks: ", 3600)
-    h = hexlines(out.split("Public bundle sha256")[-1])
+    h = hexlines(out.split("Public bundle: ")[-1])
     print("   | " + "\n   | ".join(out.split("==== building")[-1].strip().splitlines()[-40:]))
     q.send("")
     q.ask(r"\[Enter\] power off   \[m\] menu: ", "")
@@ -315,15 +490,19 @@ def host_side(bundle_hash, keys):
     ls = subprocess.run(["mdir", "-/", "-b", "-i", img, "::"], capture_output=True, text=True).stdout.split()
     files = sorted(f[3:] if f.startswith("::/") else f for f in ls)
     print("   PUBLIC files:\n     " + "\n     ".join(files))
-    sums = subprocess.run(["mtype", "-i", img, "::/SHA256SUMS"], capture_output=True).stdout
+    folder = files[0].split("/")[0]
+    check("PUBLIC: one folder pqkeygen-hoodi-<time>", re.fullmatch(r"pqkeygen-hoodi-\d+", folder) is not None
+          and all(f.split("/")[0] == folder for f in files), folder)
+    files = [f[len(folder) + 1:] for f in files if f.rstrip("/") != folder]
+    sums = subprocess.run(["mtype", "-i", img, f"::/{folder}/SHA256SUMS"], capture_output=True).stdout
     check("PUBLIC: sha256(SHA256SUMS) = the hash on the screen", hashlib.sha256(sums).hexdigest() == bundle_hash)
     ok = len(sums) > 0
     for line in sums.decode().splitlines():
         h, name = line.split("  ", 1)
-        data = subprocess.run(["mtype", "-i", img, "::/" + name], capture_output=True).stdout
+        data = subprocess.run(["mtype", "-i", img, f"::/{folder}/{name}"], capture_output=True).stdout
         ok &= hashlib.sha256(data).hexdigest() == h
     check("PUBLIC: every file matches SHA256SUMS", ok)
-    manifest = json.loads(subprocess.run(["mtype", "-i", img, "::/manifest.json"], capture_output=True).stdout)
+    manifest = json.loads(subprocess.run(["mtype", "-i", img, f"::/{folder}/manifest.json"], capture_output=True).stdout)
     want = ["SHA256SUMS", "manifest.json", "station-summary.txt"]
     for k in manifest["keys"]:
         stem = f"{k['path'].replace('/', '_')}-{k['time']}"
@@ -331,7 +510,7 @@ def host_side(bundle_hash, keys):
     check(f"PUBLIC: one manifest with {keys} keys of one run, their caches, no keystore, no signing_protection file",
           len(manifest["keys"]) == keys and len({k["time"] for k in manifest["keys"]}) == 1
           and [f.rstrip("/") for f in files if f.rstrip("/") != "validator_keys"] == sorted(want))
-    summary = subprocess.run(["mtype", "-i", img, "::/station-summary.txt"], capture_output=True, text=True).stdout
+    summary = subprocess.run(["mtype", "-i", img, f"::/{folder}/station-summary.txt"], capture_output=True, text=True).stdout
     print("   " + summary.replace("\n", "\n   "))
 
 
@@ -353,6 +532,7 @@ def scenario_new():
         self_check(q)
         q.send("")
         q.ask(r"Choice: ", "1")
+        bring(q, stick=False)
         details(q, 2, 16)
         out = q.expect(r"\[Enter\] when the words are written down: ", 60)
         words = dict(re.findall(r"(\d+)\. ([a-z]+)", out.split("Nobody else may see this screen.")[-1]))
@@ -429,6 +609,8 @@ def scenario_resume():
         self_check(q)
         q.send("")
         q.ask(r"Choice: ", "2")
+        bring(q, stick=False)
+        q.ask(r"made post-quantum keys before\? \[y/n\]: ", "n")
         details(q, 3, 20)
         q.ask(r"How many words.*?: ", "24")
         q.ask(r"Word +1 of 24: ", MNEMONIC24)
@@ -460,8 +642,8 @@ def scenario_resume():
         check("resume: another mnemonic is refused", "not the one this run started with" in out)
         q.ask(r"\[Y/n\]: ", "")
         q.ask(r"Keystore password of this run: ", PW)
-        q.ask(r"\[Enter\] when it is in: ", "")
-        q.ask(r"Disk number.*?: ", "")
+        used_public(q)
+        start(q)
         out, h = finish(q, "resume")
         check("resume: key 1 skipped", "done in an earlier run, skipped" in out)
         check("resume: key 2 reused checkpoint units", re.search(r"xmss: [1-9]\d* of \d+ units reused", out) is not None)
@@ -470,6 +652,117 @@ def scenario_resume():
     finally:
         q.kill()
     host_side(h, 3)
+
+
+def scenario_register():
+    disk("ks", 2 << 30)
+    before = online_files([3, 9])
+    used_stick("pub", 1 << 30, "FAT32", before)
+    q = Qemu("register", disks=("pub",))
+    try:
+        self_check(q)
+        q.send("")
+        q.ask(r"Choice: ", "2")
+        bring(q)
+        brought_details(q, 2, 16)
+        out = keystore_usb(q)
+        check("register: the stick with the list is not offered for the keystores", "Not offered: " in out
+              and "FAT32" not in out)
+        used_public(q)
+        start(q)
+        out = q.ask(r"\[r\] register these keys now   \[Enter\] eject the USB disks: ", "r", 600)
+        check("register: 2 keys built", "DONE: 2 validator keys on Test Net (2 built in this run" in out)
+        open(f"{work}/bundle.sha256", "w").write(hexlines(out.split("Public bundle: ")[-1]) + "\n")
+        q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
+        out = q.ask(r"Number \(\[m\] menu\): ", "1")
+        print("   | " + "\n   | ".join(out.split("==== register keys")[-1].strip().splitlines()))
+        list_and_yes(q)
+        h = registered(q, "register", "REGISTERED: 2 validators on Test Net (2 signed now, 0 signed before)")
+    finally:
+        q.kill()
+    public_side(before, "register", [3, 9], h)
+    scenario_check()
+
+
+def scenario_later():
+    disk("ks", 2 << 30)
+    indices = [0, 1, 2, 3, 4, 5]
+    before = online_files(indices)
+    used_stick("pub", 1 << 30, "exFAT", before)
+    q = Qemu("later-1", disks=("pub",))
+    try:
+        self_check(q)
+        q.send("")
+        q.ask(r"Choice: ", "2")
+        bring(q)
+        brought_details(q, 6, 12)
+        keystore_usb(q)
+        used_public(q)
+        start(q)
+        out, h = finish(q, "later")
+        open(f"{work}/bundle.sha256", "w").write(h + "\n")
+    finally:
+        q.kill()
+    q = Qemu("later-2", disks=("ks", "pub"))
+    try:
+        register_menu(q)
+        q.expect(r"proof of possession at leaf", 300)
+    finally:
+        q.kill()
+    print("QEMU killed after the first proof (power cut)")
+    check("later: nothing on the PUBLIC stick yet", not any("pq_registrations/pq" in f for f in stick_files("pub")))
+    q = Qemu("later-3", disks=("ks", "pub"))
+    try:
+        register_menu(q)
+        out = q.expect(r"\[Enter\] eject the USB disks: ", 600)
+        out = out.split("==== registered")[-1]
+        print("   | " + "\n   | ".join(out.strip().splitlines()))
+        m = re.search(r"REGISTERED: 6 validators on Test Net \((\d) signed now, (\d) signed before\)", out)
+        check("later: every validator is registered after the cut", m is not None, m.group(0) if m else "")
+        h = hexlines(out)
+        q.send("")
+        q.ask(r"\[Enter\] power off   \[m\] menu: ", "")
+        check("later: powered off by itself", q.wait_exit())
+    finally:
+        q.kill()
+    public_side(before, "later", indices, h)
+    scenario_check()
+
+
+def scenario_full():
+    disk("ks", 2 << 30)
+    size = 48 << 20
+    # Leaves less than 1 MiB.
+    big = {"film.bin": os.urandom(1 << 20) * 46}
+    used_stick("pub", size, "FAT32", big)
+    q = Qemu("full", disks=("pub",))
+    try:
+        self_check(q)
+        q.send("")
+        q.ask(r"Choice: ", "1")
+        bring(q, stick=False)
+        details(q, 2, 16)
+        out = q.expect(r"\[Enter\] when the words are written down: ", 60)
+        words = dict(re.findall(r"(\d+)\. ([a-z]+)", out.split("Nobody else may see this screen.")[-1]))
+        q.send("")
+        q.ask(r"Word +1 of 24: ", " ".join(words[str(i)] for i in range(1, 25)))
+        keystore_usb(q)
+        q.ask(r"\[Enter\] when it is in: ", "", 60)
+        q.ask(r"Disk number.*?: ", "")
+        out = q.expect(r"\[o\] another stick   \[f\] erase and format this one   \[m\] menu: ")
+        why = re.search(r"cannot be used as it is: .*", out)
+        check("full: the station says why the stick cannot be used", why is not None and "are needed" in why.group(0),
+              why.group(0) if why else "")
+        check("full: nothing written so far", stick_files("pub") == big)
+        q.send("f")
+        q.ask(r"Type ERASE to go on: ", "ERASE")
+        q.expect(r"PUBLIC USB ready", 60)
+        start(q)
+        out, h = finish(q, "full")
+        check("full: 2 keys built", "DONE: 2 validator keys on hoodi (2 built in this run" in out)
+    finally:
+        q.kill()
+    host_side(h, 2)
 
 
 def scenario_nvshell():
@@ -501,7 +794,7 @@ def scenario_nvshell():
 
 
 {"boot": scenario_boot, "new": scenario_new, "check": scenario_check, "oldcheck": scenario_oldcheck,
- "resume": scenario_resume,
+ "resume": scenario_resume, "register": scenario_register, "later": scenario_later, "full": scenario_full,
  "nvshell": scenario_nvshell}[scenario]()
 print("RESULT:", "FAIL " + ", ".join(failed) if failed else "PASS")
 sys.exit(1 if failed else 0)

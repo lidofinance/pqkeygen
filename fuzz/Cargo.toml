@@ -110,3 +110,31 @@ test = false
 doc = false
 bench = false
 
+
+[[bin]]
+name = "validators_file"
+path = "fuzz_targets/validators_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "network_file"
+path = "fuzz_targets/network_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registration_file"
+path = "fuzz_targets/registration_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boot_sector"
+path = "fuzz_targets/boot_sector.rs"
+test = false
+doc = false
+bench = false

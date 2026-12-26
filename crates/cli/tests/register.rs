@@ -13,7 +13,9 @@ use pqkeygen_core::register::{self, Eip8483};
 use serde_json::Value;
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-const CHAIN: u32 = 560048;
+/// A network from a file, with a made-up genesis validators root: no built-in network has a known contract.
+const CHAIN: u32 = 31337;
+const ROOT: [u8; 32] = [0x21; 32];
 const PASSWORD: &str = "test password, not a real one";
 /// Two BLS public keys in compressed form. Not real keys.
 const BLS: [&str; 2] = [
@@ -49,11 +51,32 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-/// `generate` of a pruned b = 12 bundle for accounts 0 and 1 of `chain` in `dir/out`, with no keystore.
-fn generate_on(dir: &Path, chain: u32, extra: &[&str]) -> Output {
+/// The network file of [`CHAIN`], in EthStaker's format.
+fn network_file(dir: &Path) -> PathBuf {
+    let f = dir.join("network.json");
+    let setting = serde_json::json!({
+        "network_name": "pqkeygen-test", "genesis_fork_version": "20000910", "exit_fork_version": "40000910",
+        "chain_id": CHAIN, "genesis_validator_root": hex::encode(&ROOT),
+    });
+    std::fs::write(&f, setting.to_string()).unwrap();
+    f
+}
+
+/// A list of validators in EthStaker's --from_json format.
+fn list_file(dir: &Path, data: Value) -> PathBuf {
+    let f = dir.join("validators.json");
+    std::fs::write(&f, serde_json::json!({ "role": "validator", "chain_id": CHAIN, "data": data }).to_string())
+        .unwrap();
+    f
+}
+
+/// `generate` of a pruned b = 12 bundle for accounts 0 and 1 in `dir/out`, with no keystore.
+fn generate_with(dir: &Path, extra: &[&str]) -> Output {
     let m = private(&dir.join("mnemonic.txt"), &format!("{MNEMONIC}\n"));
     let mut c = Command::new(bin());
-    c.args(["generate", "--chain-id", &chain.to_string(), "--validators", "0..2", "--b", "12", "--pruned"])
+    c.args(["generate", "--network-file"])
+        .arg(network_file(dir))
+        .args(["--validators", "0..2", "--b", "12", "--pruned"])
         .args(["--no-keystore", "--allow-network", "--no-passphrase", "--i-accept-single-pass", "--mnemonic-file"])
         .arg(m)
         .arg("--out")
@@ -76,7 +99,7 @@ fn sp(out: &Path, account: u32) -> PathBuf {
     out.join(KEYS_DIR).join(entry(out, account).names().signing_protection())
 }
 
-/// Takes the EIP-8559 files away and out of the manifest, as if generate had not known the chain's root.
+/// Takes the EIP-8559 files away and out of the manifest, as an older pqkeygen left a chain it did not know.
 fn forget_histories(out: &Path) {
     let mut m = output::read_manifest(out).unwrap();
     for e in &mut m.keys {
@@ -85,28 +108,33 @@ fn forget_histories(out: &Path) {
     std::fs::write(out.join("manifest.json"), m.to_json()).unwrap();
 }
 
-/// The bundle of [`generate_on`] on hoodi, without the EIP-8559 files generate writes, so the tests start from keys
+/// The bundle of [`generate_with`], without the EIP-8559 files generate writes, so the tests start from keys
 /// with no file.
 fn generate(dir: &Path) {
-    generate_on(dir, CHAIN, &[]);
+    generate_with(dir, &[]);
     forget_histories(&dir.join("out"));
-}
-
-fn bls_file(dir: &Path, keys: &[&str]) -> PathBuf {
-    let text = format!("# validator BLS keys, account order\n\n{}\n", keys.join("\n"));
-    private(&dir.join("bls.txt"), &text)
 }
 
 /// `register` for accounts 0..2 into `out`, with `extra` options.
 fn register_cmd(dir: &Path, out: &Path, extra: &[&str]) -> Command {
-    register_with(dir, out, "hegota-devnet-1", CHAIN, &BLS, extra)
+    let data = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }, { "pubkey": BLS[1], "index": 1 }]);
+    register_list(dir, out, data, extra)
 }
 
-fn register_with(dir: &Path, out: &Path, eip8483: &str, chain: u32, bls: &[&str], extra: &[&str]) -> Command {
+/// `register` for a list of validators.
+fn register_list(dir: &Path, out: &Path, data: Value, extra: &[&str]) -> Command {
+    let mut c = register_bare(dir, out, data, extra);
+    c.args(["--yes", "--not-in-signer"]);
+    c
+}
+
+/// [`register_list`] with no question answered.
+fn register_bare(dir: &Path, out: &Path, data: Value, extra: &[&str]) -> Command {
     let mut c = Command::new(bin());
-    c.args(["register", "--eip8483", eip8483, "--chain-id", &chain.to_string(), "--validators", "0..2"])
-        .arg("--bls-pubkeys-file")
-        .arg(bls_file(dir, bls))
+    c.args(["register", "--registration-contract", "hegota-devnet-1", "--network-file"])
+        .arg(network_file(dir))
+        .arg("--from-json")
+        .arg(list_file(dir, data))
         .arg("--out")
         .arg(out)
         .arg("--allow-network")
@@ -145,7 +173,7 @@ fn path(account: u32) -> KeyPath {
 }
 
 fn gvr() -> [u8; 32] {
-    protection::known_genesis_validators_root(CHAIN).unwrap()
+    ROOT
 }
 
 /// Checks one entry as the contract would, and against the key's EIP-8559 file in `out`.
@@ -159,7 +187,7 @@ fn check_entry(e: &Value, out: &Path, account: u32, bls: &str) -> (u32, Vec<u8>)
     assert_eq!(e["vrf_root"], format!("0x{}", m.vrf_root));
     assert_eq!(e["bls_pubkey"], bls);
     assert_eq!(e["chain_id"], CHAIN);
-    assert_eq!(e["network_name"], "hoodi");
+    assert_eq!(e["network_name"], "pqkeygen-test");
     assert_eq!(calldata.len(), 2394);
     assert_eq!(&calldata[..48], &hex::decode(bls).unwrap()[..]);
     assert_eq!(&calldata[48..88], &pk);
@@ -248,7 +276,7 @@ fn mnemonic_and_keystore_give_the_same_registration() {
         assert_eq!(hex::decode(second[a]["calldata"].as_str().unwrap()).unwrap(), calls[a].1, "account {a}");
     }
 
-    // Again with the updated EIP-8559 files: the leaf is used, so the next one up is taken (ERC-8570).
+    // With the updated EIP-8559 files and the registration lost, the leaf is used, so the next one up is taken (ERC-8570).
     std::fs::remove_dir_all(out2.join("pq_registrations")).unwrap();
     let o = run(register_cmd(&dir, &out2, &ks_args[1..]));
     assert!(o.status.success(), "{}", stderr(&o));
@@ -282,12 +310,11 @@ fn one_shared_signing_protection_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `generate` writes each new key's EIP-8559 file with the key and no used leaves, keeps a file that is there, and
-/// writes none on a chain without a known genesis validators root unless given one.
+/// `generate` writes each new key's EIP-8559 file with the key and no used leaves, and keeps a file that is there.
 #[test]
 fn generate_writes_the_empty_signing_protection_file() {
     let dir = tmp("gen-sp");
-    generate_on(&dir, CHAIN, &[]);
+    generate_with(&dir, &[]);
     let out = dir.join("out");
     for a in 0..2 {
         let pk = hex::decode_array::<40>(&entry(&out, a).pubkey).unwrap();
@@ -302,21 +329,8 @@ fn generate_writes_the_empty_signing_protection_file() {
     let mut used = Interchange::new(gvr());
     used.record(&pk0, 7);
     protection::write(&f0, &used).unwrap();
-    generate_on(&dir, CHAIN, &["--force"]);
+    generate_with(&dir, &["--force"]);
     assert_eq!(protection::read(&f0, &gvr()).unwrap().unwrap().history(&pk0), vec![(7, 7)]);
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let other = 32382;
-    let dir = tmp("gen-sp-other");
-    let o = generate_on(&dir, other, &[]);
-    assert!(stderr(&o).contains("no EIP-8559 file is written"), "{}", stderr(&o));
-    let p0 = KeyPath::validator(other, 0).unwrap();
-    let e = output::done(&dir.join("out"), &p0).unwrap().unwrap();
-    let file = dir.join("out").join(KEYS_DIR).join(Names::new(&p0, e.time).signing_protection());
-    assert!(e.signing_protection.is_none() && !file.exists());
-    let root = [0x42; 32];
-    generate_on(&dir, other, &["--force", "--genesis-validators-root", &hex::encode(&root)]);
-    assert!(protection::read(&file, &root).unwrap().is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -337,23 +351,8 @@ fn refusals() {
     fails(register_cmd(&dir, &out, &[]).args(&mn), "--no-history");
     assert!(no_file(0) && no_file(1) && !out.join("pq_registrations").exists());
 
-    // Mainnet, until EIP-8483 is final.
     let mut mn_hist = vec!["--no-history"];
     mn_hist.extend(mn.iter().map(String::as_str));
-    fails(&mut register_with(&dir, &out, "hegota-devnet-1", 1, &BLS, &mn_hist), "chain id 1 (mainnet): refused");
-
-    // Wrong number of BLS keys, a bad key, a bad sweep threshold, an unknown version.
-    fails(&mut register_with(&dir, &out, "hegota-devnet-1", CHAIN, &BLS[..1], &mn_hist), "1 BLS public keys for 2");
-    let mut infinity = BLS[0].to_string();
-    infinity.replace_range(2..4, "c0");
-    fails(
-        &mut register_with(&dir, &out, "hegota-devnet-1", CHAIN, &[&infinity, BLS[1]], &mn_hist),
-        "point at infinity",
-    );
-    fails(&mut register_cmd(&dir, &out, &["--sweep-threshold", "20"]), "sweep threshold 20");
-    fails(&mut register_with(&dir, &out, "mainnet", CHAIN, &BLS, &mn_hist), "unknown EIP-8483 version");
-    assert!(no_file(0) && no_file(1) && !out.join("pq_registrations").exists());
-
     // An EIP-8559 file of another chain.
     let other = Interchange::new([0x99; 32]);
     let f0 = sp(&out, 0);
@@ -370,6 +369,321 @@ fn refusals() {
     let before = std::fs::read(&f0).unwrap();
     fails(&mut register_cmd(&dir, &out, &mn_hist), "used up");
     assert_eq!(std::fs::read(&f0).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keys 0 and 1 with keystores, and the file with their password.
+fn with_keystores(dir: &Path) -> (PathBuf, String) {
+    generate_with(dir, &[]);
+    let out = dir.join("out");
+    for a in 0..2 {
+        add_keystore(&out, &path(a), Kdf::Pbkdf2 { c: 16 });
+    }
+    let pw = private(&dir.join("pw.txt"), &format!("{PASSWORD}\n"));
+    (out, pw.to_str().unwrap().to_string())
+}
+
+/// Every registration file of `out`, oldest first.
+fn files(out: &Path) -> Vec<PathBuf> {
+    let Ok(d) = std::fs::read_dir(out.join("pq_registrations")) else { return vec![] };
+    let mut v: Vec<PathBuf> = d.map(|e| e.unwrap().path()).collect();
+    v.sort();
+    v
+}
+
+fn newest(out: &Path) -> Vec<register::Entry> {
+    register::read_entries(&std::fs::read(files(out).last().unwrap()).unwrap()).unwrap()
+}
+
+/// The command fails, says `why` and signs nothing: no file of `out` changes.
+fn refused(c: &mut Command, out: &Path, why: &str) {
+    let used = [0, 1].map(|a| std::fs::read(sp(out, a)).ok());
+    let before = files(out);
+    let o = run(c);
+    let log = stderr(&o);
+    assert!(!o.status.success() && log.contains(why), "want {why:?} in {log}");
+    assert_eq!([0, 1].map(|a| std::fs::read(sp(out, a)).ok()), used, "{why}");
+    assert_eq!(files(out), before, "{why}");
+}
+
+/// A key signs once for a validator and a contract. A changed sweep threshold gives a new call with the old proof.
+#[test]
+fn a_registered_key_does_not_sign_again() {
+    let dir = tmp("once");
+    let (out, pw) = with_keystores(&dir);
+    let extra = ["--keystore-password-file", &pw];
+    let one = |sweep: Option<u16>| {
+        let mut e = serde_json::json!({ "pubkey": BLS[0], "index": 0 });
+        if let Some(s) = sweep {
+            e["sweep_threshold"] = s.into();
+        }
+        serde_json::json!([e])
+    };
+    let used = |a| history(&sp(&out, a), &entry(&out, a).pubkey);
+    assert!(run(register_list(&dir, &out, one(None), &extra)).status.success());
+    let first = newest(&out)[0].clone();
+    let leaf = used(0);
+
+    // Again: no password is needed, and no new file is written.
+    let o = run(register_list(&dir, &out, one(None), &[]));
+    assert!(o.status.success() && stderr(&o).contains("0 signed, 1 signed before"), "{}", stderr(&o));
+    assert_eq!((files(&out).len(), used(0)), (1, leaf.clone()));
+
+    // Another sweep threshold needs --accept-changes, and then the old signature is in a new call.
+    refused(&mut register_list(&dir, &out, one(Some(64)), &extra), &out, "Pass --accept-changes");
+    let o = run(register_list(&dir, &out, one(Some(64)), &["--accept-changes"]));
+    assert!(stderr(&o).contains("CHANGED: the sweep threshold was 0 ETH, now 64 ETH"), "{}", stderr(&o));
+    assert!(o.status.success());
+    let second = newest(&out)[0].clone();
+    assert_eq!(files(&out).len(), 2, "the old file stays");
+    assert_eq!(second.registration.request.sweep_threshold, 64);
+    assert_eq!(second.registration.signature, first.registration.signature);
+    let (a, b) = (&first.registration.calldata, &second.registration.calldata);
+    assert_eq!((&a[..128], &a[130..], &b[128..130]), (&b[..128], &b[130..], &[64, 0][..]));
+    assert_eq!(used(0), leaf);
+
+    // The other validator joins: the new file has both.
+    let o = run(register_list(&dir, &out, serde_json::json!([{ "pubkey": BLS[1], "index": 1 }]), &extra));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let both = newest(&out);
+    assert_eq!(both.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(both[0].registration.request.sweep_threshold, 64);
+    assert_eq!((used(0), used(1).len()), (leaf, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key index stays with its validator. A validator may get another key, which the operator has to accept.
+#[test]
+fn links_between_keys_and_validators() {
+    let dir = tmp("links");
+    let (out, pw) = with_keystores(&dir);
+    let extra = ["--keystore-password-file", &pw, "--accept-changes"];
+    let list = |bls: &str, index: u32| serde_json::json!([{ "pubkey": bls, "index": index }]);
+    assert!(run(register_list(&dir, &out, list(BLS[0], 0), &extra)).status.success());
+    refused(&mut register_list(&dir, &out, list(BLS[1], 0), &extra), &out, "this key has signed for the validator");
+    // Also for another contract version.
+    let mut other = register_list(&dir, &out, list(BLS[1], 0), &extra);
+    let args: Vec<_> = other
+        .get_args()
+        .map(|a| if a == "hegota-devnet-1" { "hegota-devnet-2".into() } else { a.to_owned() })
+        .collect();
+    other = Command::new(bin());
+    refused(other.args(args), &out, "this key has signed for the validator");
+
+    refused(&mut register_list(&dir, &out, list(BLS[0], 1), &extra[..2]), &out, "Pass --accept-changes");
+    let o = run(register_list(&dir, &out, list(BLS[0], 1), &extra));
+    assert!(stderr(&o).contains("CHANGED: the key of this validator was index 0, now 1"), "{}", stderr(&o));
+    assert_eq!(newest(&out).iter().map(|e| e.index).collect::<Vec<_>>(), [1], "one key for one validator");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nothing_is_signed_without_an_answer() {
+    let dir = tmp("answers");
+    let (out, pw) = with_keystores(&dir);
+    let data = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    let extra = ["--keystore-password-file", &pw];
+    let bare = |more: &[&str]| register_bare(&dir, &out, data.clone(), &[&extra[..], more].concat());
+    refused(&mut bare(&[]), &out, "Pass --yes");
+    refused(&mut bare(&["--yes"]), &out, "Pass --not-in-signer");
+    // The key is in a signer: its export has the leaves, and both files get all of them.
+    let k = entry(&out, 0);
+    let pk = hex::decode_array::<40>(&k.pubkey).unwrap();
+    let export = dir.join("export.json");
+    protection::write(&export, &Interchange::new(gvr())).unwrap();
+    let given = ["--yes", "--signing-protection", export.to_str().unwrap()];
+    refused(&mut bare(&given), &out, "Pass --no-history");
+    let mut h = Interchange::new(gvr());
+    h.record(&pk, 1 << 21);
+    protection::write(&export, &h).unwrap();
+    let o = run(bare(&given));
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(history(&sp(&out, 0), &k.pubkey).contains(&(1 << 21, 1 << 21)));
+    assert_eq!(history(&export, &k.pubkey).len(), 2);
+    let log = stderr(&o);
+    for want in ["pqkeygen-test (chain id 31337)", "0x8874C93c00294137fc7f76089058d1cdf40A8483", "0.0005 ETH"] {
+        assert!(log.contains(want), "{log}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lists_that_are_refused() {
+    let dir = tmp("lists");
+    let (out, pw) = with_keystores(&dir);
+    let extra = ["--keystore-password-file", pw.as_str()];
+    let two = |b: Value| serde_json::json!([{ "pubkey": BLS[0], "index": 0 }, b]);
+    for (second, why) in [
+        (serde_json::json!({ "pubkey": BLS[1] }), "data[1]: no index"),
+        (serde_json::json!({ "pubkey": BLS[1], "index": 0 }), "data[1]: the same index 0 as data[0]"),
+        (serde_json::json!({ "pubkey": BLS[0], "index": 1 }), "data[1]: the same pubkey as data[0]"),
+        (serde_json::json!({ "pubkey": BLS[1], "consolidation_target": BLS[0] }), "data[1]: consolidation_target"),
+        (serde_json::json!({ "pubkey": BLS[1], "index": 7 }), "has no key for index 7"),
+    ] {
+        refused(&mut register_list(&dir, &out, two(second), &extra), &out, why);
+    }
+    let good = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    refused(
+        &mut register_list(&dir, &out, good.clone(), &[&extra[..], &["--start-index", "0"]].concat()),
+        &out,
+        "--start-index does not go with this file",
+    );
+    // Another chain, and a builder.
+    for (doc, why) in [
+        (serde_json::json!({ "role": "validator", "chain_id": 560048, "data": good }), "for chain id 560048"),
+        (serde_json::json!({ "role": "builder", "chain_id": CHAIN, "data": good }), "no builder keys"),
+    ] {
+        let mut c = register_list(&dir, &out, good.clone(), &extra);
+        std::fs::write(dir.join("validators.json"), doc.to_string()).unwrap();
+        refused(&mut c, &out, why);
+    }
+    // A registration file that pqkeygen did not write could hold leaves of these keys.
+    std::fs::create_dir_all(out.join("pq_registrations")).unwrap();
+    std::fs::write(out.join("pq_registrations/pq_registration_data-5.json"), "[{\"role\":\"validator\"}]").unwrap();
+    refused(&mut register_list(&dir, &out, good, &extra), &out, "pqkeygen did not make it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn deposit_file(dir: &Path, keys: &[&str]) -> PathBuf {
+    let one = |k: &&str| {
+        serde_json::json!({
+            "pubkey": k[2..], "withdrawal_credentials": format!("02{}", "11".repeat(31)), "amount": 32000000000u64,
+            "signature": "00", "fork_version": "20000910", "network_name": "pqkeygen-test",
+        })
+    };
+    let f = dir.join("deposit_data-1.json");
+    std::fs::write(&f, serde_json::to_string(&keys.iter().map(one).collect::<Vec<_>>()).unwrap()).unwrap();
+    f
+}
+
+/// A deposit file as it is: the order gives the index, from --start-index. The same list from `validators-file` gives the
+/// same registrations, and `check-registration` accepts them.
+#[test]
+fn deposit_file_validators_file_and_check() {
+    let dir = tmp("deposit");
+    let (out, pw) = with_keystores(&dir);
+    let deposits = deposit_file(&dir, &[BLS[1], BLS[0]]);
+    let mut c = register_list(&dir, &out, serde_json::json!([]), &["--keystore-password-file", &pw]);
+    std::fs::copy(&deposits, dir.join("validators.json")).unwrap();
+    let o = run(&mut c);
+    assert!(o.status.success() && stderr(&o).contains("WARNING: this is a deposit file"), "{}", stderr(&o));
+    let regs = newest(&out);
+    let bls: Vec<String> =
+        regs.iter().map(|e| format!("0x{}", hex::encode(&e.registration.request.bls_pubkey))).collect();
+    assert_eq!(bls, [BLS[1], BLS[0]]);
+
+    let net = network_file(&dir);
+    let list = dir.join("made.json");
+    let make = |from: &[&str]| {
+        let _ = std::fs::remove_file(&list);
+        let o = run(Command::new(bin())
+            .args(["validators-file", "--network-file"])
+            .arg(&net)
+            .args(from)
+            .arg("--out")
+            .arg(&list));
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &stderr(&o))
+    };
+    let (ok, text) = make(&["--deposit-data", deposits.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let code = text.lines().find(|l| l.starts_with("List code")).unwrap().to_string();
+    assert!(
+        run(register_list(&dir, &out, serde_json::json!([]), &[]).arg("--start-index").arg("0")).status.code()
+            == Some(1)
+    );
+    std::fs::copy(&list, dir.join("validators.json")).unwrap();
+    let mut c = Command::new(bin());
+    c.args(["register", "--yes", "--allow-network", "--registration-contract", "hegota-devnet-1", "--network-file"]);
+    let o = run(c.arg(&net).arg("--from-json").arg(&list).arg("--out").arg(&out));
+    assert!(o.status.success() && stderr(&o).contains("0 signed, 2 signed before"), "{}", stderr(&o));
+    assert!(stderr(&o).contains(&code), "the same code on both screens");
+
+    // The same list from public keys, as a text and as a JSON list.
+    std::fs::write(dir.join("keys.txt"), format!("# signer\n{}\n{}\n", BLS[1], BLS[0])).unwrap();
+    std::fs::write(dir.join("keys.json"), serde_json::json!([BLS[1], BLS[0]]).to_string()).unwrap();
+    for f in ["keys.txt", "keys.json"] {
+        let (ok, text) = make(&["--pubkeys", dir.join(f).to_str().unwrap()]);
+        assert!(ok && text.contains(&code), "{text}");
+    }
+    // Refused: a key twice, no overwrite, the wrong network.
+    let twice = deposit_file(&dir, &[BLS[0], BLS[0]]);
+    let (ok, text) = make(&["--deposit-data", twice.to_str().unwrap()]);
+    assert!(!ok && text.contains("[1]: the same pubkey as [0]"), "{text}");
+    std::fs::write(&list, "mine").unwrap();
+    let o = run(Command::new(bin())
+        .args(["validators-file", "--network-file"])
+        .arg(&net)
+        .arg("--pubkeys")
+        .arg(dir.join("keys.txt"))
+        .arg("--out")
+        .arg(&list));
+    assert!(!o.status.success() && std::fs::read(&list).unwrap() == b"mine");
+    let o = run(Command::new(bin()).args(["validators-file", "--network", "hoodi", "--deposit-data"]).arg(&twice));
+    assert!(!o.status.success());
+
+    // check-registration: good, another hash, another contract, a changed byte or address.
+    let file = files(&out).pop().unwrap();
+    let hash = output::sha256_hex(&std::fs::read(&file).unwrap());
+    let check = |file: &Path, like: &str, extra: &[&str]| {
+        let mut c = Command::new(bin());
+        c.args(["check-registration", "--registration-contract", like, "--network-file"]).arg(&net);
+        let o = run(c.arg("--file").arg(file).args(extra));
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &stderr(&o))
+    };
+    let (ok, text) = check(&file, "hegota-devnet-1", &["--sha256", &hash.to_uppercase()]);
+    assert!(ok && text.contains("GOOD") && text.contains(&code) && text.contains(&hash), "{text}");
+    let (ok, text) = check(&file, "hegota-devnet-1", &["--sha256", &"00".repeat(32)]);
+    assert!(!ok && text.contains("this is not the file"), "{text}");
+    let (ok, text) = check(&file, "hegota-devnet-2", &[]);
+    assert!(!ok && text.contains("is for the contract 0x8874C93c00294137fc7f76089058d1cdf40A8483"), "{text}");
+    let good: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let bad = dir.join("bad.json");
+    for (key, value, why) in [
+        ("contract", Value::from("0x0000000000000000000000000000000000000001"), "[1]: contract is not what"),
+        ("value_wei", "5000000000000000000".into(), "[1]: value_wei is not what"),
+        ("bls_pubkey", BLS[1].into(), "[1]: bls_pubkey is not what"),
+        ("chain_id", 1.into(), "[1]: VERIFICATION FAILED"),
+        ("calldata", good[0]["calldata"].clone(), "[1]: "),
+        ("note", "x".into(), "[1]: unknown key"),
+    ] {
+        let mut d = good.clone();
+        d[1][key] = value;
+        std::fs::write(&bad, d.to_string()).unwrap();
+        let (ok, text) = check(&bad, "hegota-devnet-1", &[]);
+        assert!(!ok && text.contains(why), "want {why:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a known contract nothing is signed, and the keys are fine. No version is ever picked for the operator.
+#[test]
+fn networks_without_a_known_contract() {
+    let dir = tmp("no-contract");
+    let (out, _) = with_keystores(&dir);
+    let list = list_file(&dir, serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]));
+    let net = network_file(&dir);
+    let net = net.to_str().unwrap();
+    for (args, why) in [
+        (&["--network", "hoodi"][..], "Your keys are fine. Register later. Nothing was signed"),
+        (&["--network", "sepolia"], "Your keys are fine. Register later."),
+        (&["--network", "mainnet"], "chain id 1 (mainnet): refused"),
+        (&["--network", "hegota-devnet-1"], "use --network-file"),
+        (&["--network", "latest"], "unknown network \"latest\""),
+        (&["--network", "hoodi", "--registration-contract", "hegota-devnet-1"], "hoodi is built in"),
+        (&["--network-file", net], "name its contract with --registration-contract"),
+        (&["--network-file", net, "--registration-contract", "latest"], "hegota-devnet-1 or hegota-devnet-2"),
+        (&["--network-file", net, "--network", "hoodi"], "not both"),
+        (&[], "--network NAME or --network-file FILE is required"),
+        (&["--chain-id", "31337", "--eip8483", "hegota-devnet-1"], "--network NAME or --network-file FILE is required"),
+    ] {
+        let mut c = Command::new(bin());
+        c.arg("register").args(args).arg("--from-json").arg(&list).arg("--out").arg(&out);
+        refused(c.args(["--allow-network", "--yes", "--not-in-signer"]), &out, why);
+    }
+    // generate takes the same names, and hegota-devnet-1 only from a file.
+    let o =
+        run(Command::new(bin()).args(["generate", "--network", "hegota-devnet-1", "--validators", "0", "--out", "x"]));
+    assert!(!o.status.success() && stderr(&o).contains("use --network-file"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -408,28 +722,29 @@ fn full_test_key_from_its_treecache() {
     let [e] = &output::read_manifest(&bundle).unwrap().keys[..] else { panic!("one key") };
     assert!(e.treecache.is_some() && !bundle.join(KEYS_DIR).join(e.names().xmsscache()).exists());
     let seed = hex::encode(b"full32-TEST-seed-NOT-A-REAL-KEY!");
+    let list = list_file(&dir, serde_json::json!([{ "pubkey": BLS[0], "sweep_threshold": 2048 }]));
     let file = dir.join("sp.json");
     let mut c = Command::new(bin());
     c.env("PQKEYGEN_ALLOW_TEST_SEEDS", "1")
-        .args(["register", "--eip8483", "eip8483-pr12998", "--chain-id", "560048", "--validators", "0"])
+        .args(["register", "--registration-contract", "hegota-devnet-2", "--network-file"])
+        .arg(network_file(&dir))
         .args(["--xmss-seed-hex", &seed, "--vrf-seed-hex", &seed, "--bundle"])
         .arg(&bundle)
-        .arg("--bls-pubkeys-file")
-        .arg(bls_file(&dir, &BLS[..1]))
+        .arg("--from-json")
+        .arg(list)
         .arg("--signing-protection")
         .arg(&file)
         .arg("--out")
         .arg(&dir)
-        .args(["--allow-network", "--no-history", "--sweep-threshold", "2048"]);
+        .args(["--allow-network", "--no-history", "--yes"]);
     let o = run(c);
     assert!(o.status.success(), "{}", stderr(&o));
     let regs = registrations(&dir);
     let calldata = hex::decode(regs[0]["calldata"].as_str().unwrap()).unwrap();
-    let leaf = register::check_validator_calldata(Eip8483::Pr12998, 560048, &calldata).unwrap();
+    let leaf = register::check_validator_calldata(Eip8483::Pr12998, CHAIN.into(), &calldata).unwrap();
     assert!(leaf < 1 << 20);
     assert_eq!(calldata[128..130], [0x08, 0x00], "big-endian sweep threshold");
-    let hoodi = protection::known_genesis_validators_root(560048).unwrap();
-    let f = protection::read(&file, &hoodi).unwrap().unwrap();
+    let f = protection::read(&file, &gvr()).unwrap().unwrap();
     assert_eq!(f.history(&calldata[48..88].try_into().unwrap()), vec![(leaf, leaf)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -446,21 +761,16 @@ fn ethstaker_uses_the_same_folder() {
     };
     let dir = tmp("ethstaker");
     let out = dir.join("out");
-    let (chain, root) = (31337, "21".repeat(32));
-    let paths = [0, 1].map(|a| KeyPath::validator(chain, a).unwrap());
-    let o = generate_on(&dir, chain, &["--genesis-validators-root", &root]);
-    assert!(o.status.success());
+    let paths = [0, 1].map(path);
+    generate_with(&dir, &[]);
     for p in &paths {
         add_keystore(&out, p, Kdf::SCRYPT);
     }
     let pw = private(&dir.join("pw.txt"), &format!("{PASSWORD}\n"));
-    let setting = serde_json::json!({
-        "network_name": "pqkeygen-test", "genesis_fork_version": "20000910", "exit_fork_version": "40000910",
-        "chain_id": chain, "genesis_validator_root": root,
-    });
+    let setting = std::fs::read_to_string(network_file(&dir)).unwrap();
     let mut c = Command::new(python);
     c.arg("-I").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ci/ethstaker-layout.py")).arg(checkout);
-    c.arg(&out).arg(dir.join("mnemonic.txt")).arg(&pw).arg(setting.to_string()).arg(BLS.join(","));
+    c.arg(&out).arg(dir.join("mnemonic.txt")).arg(&pw).arg(setting).arg(BLS.join(","));
     let o = run(c);
     eprintln!("{}", String::from_utf8_lossy(&o.stdout));
     assert!(o.status.success());
@@ -468,16 +778,55 @@ fn ethstaker_uses_the_same_folder() {
     let used = |p: &KeyPath| {
         let e = output::done(&out, p).unwrap().unwrap();
         let file = out.join(KEYS_DIR).join(e.signing_protection.unwrap());
-        let gvr = hex::decode_array(&root).unwrap();
-        protection::read(&file, &gvr).unwrap().unwrap().history(&hex::decode_array(&e.pubkey).unwrap())
+        protection::read(&file, &gvr()).unwrap().unwrap().history(&hex::decode_array(&e.pubkey).unwrap())
     };
     let theirs: Vec<_> = paths.iter().map(used).collect();
-    let extra = ["--genesis-validators-root", &root, "--keystore-password-file", pw.to_str().unwrap()];
-    let o = run(register_with(&dir, &out, "hegota-devnet-1", chain, &BLS, &extra));
+    let o = run(register_cmd(&dir, &out, &["--keystore-password-file", pw.to_str().unwrap()]));
     assert!(o.status.success(), "{}", stderr(&o));
     for (p, theirs) in paths.iter().zip(theirs) {
         let next = (theirs[0].0 + 1) % (1 << 12);
         assert_eq!(used(p), [theirs[0], (next, next)], "the same message, so the next leaf up");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same validators.json and network.json through EthStaker's CLI and through ours: the same key index for every BLS
+/// public key and the same calldata. Needs what [`ethstaker_uses_the_same_folder`] needs.
+#[test]
+fn ethstaker_reads_the_same_list() {
+    let (Ok(checkout), Ok(python)) = (std::env::var("PQKEYGEN_ETHSTAKER"), std::env::var("PQKEYGEN_ETHSTAKER_PYTHON"))
+    else {
+        eprintln!("skipped: PQKEYGEN_ETHSTAKER and PQKEYGEN_ETHSTAKER_PYTHON are not set");
+        return;
+    };
+    for (name, data, start) in [
+        (
+            "with-index",
+            serde_json::json!([{ "pubkey": BLS[1], "index": 7, "sweep_threshold": 64 }, { "pubkey": BLS[0], "index": 2 }]),
+            None,
+        ),
+        (
+            "no-index",
+            serde_json::json!([{ "pubkey": BLS[1] }, { "pubkey": BLS[0], "sweep_threshold": 2048 }]),
+            Some("5"),
+        ),
+    ] {
+        let dir = tmp(&format!("ethstaker-{name}"));
+        let out = dir.join("out");
+        let mut c = register_list(&dir, &out, data, &["--no-history"]);
+        c.args(from_mnemonic(&dir));
+        if let Some(s) = start {
+            c.args(["--start-index", s]);
+        }
+        let o = run(&mut c);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let mut c = Command::new(&python);
+        c.arg("-I").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ci/ethstaker-from-json.py")).arg(&checkout);
+        c.arg(dir.join("validators.json")).arg(network_file(&dir)).arg(dir.join("mnemonic.txt"));
+        c.arg("4096").arg(start.unwrap_or("-")).arg(files(&out).pop().unwrap());
+        let o = run(c);
+        eprintln!("{}", String::from_utf8_lossy(&o.stdout));
+        assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stdout));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

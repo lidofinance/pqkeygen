@@ -45,6 +45,9 @@ pub struct Path {
 }
 
 impl Path {
+    /// The highest account index: ERC-8517 indices are hardened.
+    pub const MAX_INDEX: u32 = HARDENED_OFFSET - 1;
+
     /// Refuses `chain_id` outside `[1, 2^31)` and `account` outside `[0, 2^31)`; never reduces them.
     pub fn new(chain_id: u32, role: Role, account: u32) -> Result<Self, Error> {
         if chain_id == 0 {

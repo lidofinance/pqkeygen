@@ -3,19 +3,44 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use pqkeygen_core::derive::Path as KeyPath;
 use pqkeygen_core::hex;
 use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, Names};
 use pqkeygen_core::protection::{self, Interchange};
+use pqkeygen_core::register;
+use serde_json::Value;
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const OTHER: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
-const CHAIN: u32 = 560048;
-/// A BLS public key in compressed form. Not a real key.
-const BLS: &str = "0x8a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+/// A network from a file, with a made-up genesis validators root: no built-in network has a known contract.
+const CHAIN: u32 = 31337;
+const ROOT: [u8; 32] = [0x21; 32];
+/// A BLS public key in compressed form, one for each index. Not a real key.
+fn bls(account: u32) -> String {
+    format!("0x8a{}{account:08x}", "5a".repeat(43))
+}
+
+/// The network file of [`CHAIN`], in EthStaker's format.
+fn network_file(dir: &Path) -> PathBuf {
+    let f = dir.join("network.json");
+    let setting = serde_json::json!({
+        "network_name": "pqkeygen-test", "genesis_fork_version": "20000910", "exit_fork_version": "40000910",
+        "chain_id": CHAIN, "genesis_validator_root": hex::encode(&ROOT),
+    });
+    std::fs::write(&f, setting.to_string()).unwrap();
+    f
+}
+
+/// A list of validators in EthStaker's --from_json format.
+fn list_file(dir: &Path, data: Value) -> PathBuf {
+    let f = dir.join("validators.json");
+    std::fs::write(&f, serde_json::json!({ "role": "validator", "chain_id": CHAIN, "data": data }).to_string())
+        .unwrap();
+    f
+}
 
 struct Dir(PathBuf);
 
@@ -44,12 +69,14 @@ impl Dir {
     }
 
     /// The options `generate` and `register --from-mnemonic` share. Each command has its own checkpoints.
-    fn command(&self, cmd: &str, accounts: &str, mnemonic: &str) -> Command {
+    fn command(&self, cmd: &str, mnemonic: &str) -> Command {
         static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut c =
             Command::new(std::env::var("PQKEYGEN_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pqkeygen").into()));
-        c.args([cmd, "--chain-id", &CHAIN.to_string(), "--validators", accounts, "--b", "10", "--pruned"])
+        c.args([cmd, "--network-file"])
+            .arg(network_file(&self.0))
+            .args(["--b", "10", "--pruned"])
             .args(["--no-passphrase", "--allow-network", "--i-accept-single-pass", "--mnemonic-file"])
             .arg(self.secret(&format!("mnemonic-{run}.txt"), mnemonic))
             .arg("--out")
@@ -62,15 +89,33 @@ impl Dir {
     }
 
     fn generate(&self, accounts: &str) -> Command {
-        self.command("generate", accounts, MNEMONIC)
+        self.generate_from(accounts, MNEMONIC)
+    }
+
+    fn generate_from(&self, accounts: &str, mnemonic: &str) -> Command {
+        let mut c = self.command("generate", mnemonic);
+        c.args(["--validators", accounts]);
+        c
     }
 
     /// `register --from-mnemonic` for one account.
     fn register(&self, account: u32) -> Command {
-        let bls = self.secret("bls.txt", BLS);
-        let mut c = self.command("register", &account.to_string(), MNEMONIC);
-        c.args(["--from-mnemonic", "--eip8483", "hegota-devnet-1", "--bls-pubkeys-file"]).arg(bls);
+        self.register_from(account, MNEMONIC)
+    }
+
+    fn register_from(&self, account: u32, mnemonic: &str) -> Command {
+        let list = list_file(&self.0, serde_json::json!([{ "pubkey": bls(account), "index": account }]));
+        let mut c = self.command("register", mnemonic);
+        c.args(["--from-mnemonic", "--registration-contract", "hegota-devnet-1", "--yes", "--not-in-signer"]);
+        c.arg("--from-json").arg(list);
         c
+    }
+
+    fn registrations(&self) -> Vec<register::Entry> {
+        let mut files: Vec<PathBuf> =
+            std::fs::read_dir(self.out().join("pq_registrations")).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        register::read_entries(&std::fs::read(files.last().unwrap()).unwrap()).unwrap()
     }
 
     fn entry(&self, account: u32) -> Option<KeyEntry> {
@@ -140,7 +185,7 @@ fn path(account: u32) -> KeyPath {
 }
 
 fn gvr() -> [u8; 32] {
-    protection::known_genesis_validators_root(CHAIN).unwrap()
+    ROOT
 }
 
 fn pubkey(e: &KeyEntry) -> [u8; 40] {
@@ -247,10 +292,116 @@ fn a_kill_while_force_rewrites_a_key() {
     }
 }
 
+/// A kill during `register`, for the first and for the second key of a list. The leaf of the cut signature is in the
+/// history before the key signs, so the next run takes another leaf, unless the registration was written: then its proof
+/// is used again.
+#[test]
+fn a_kill_at_any_step_of_register() {
+    for step in ["leaf recorded", "signed", "registration written"] {
+        for second in [false, true] {
+            let what = format!("killed at {step:?}, second {second}");
+            let d = Dir::new(&format!("reg-kill-{}-{second}", step.replace(' ', "-")));
+            ok(&mut d.generate("0..2"));
+            if second {
+                ok(&mut d.register(0));
+                next_second();
+            }
+            let cut = u32::from(second);
+            let both = || {
+                let mut c = d.register(0);
+                let data = serde_json::json!([{ "pubkey": bls(0), "index": 0 }, { "pubkey": bls(1), "index": 1 }]);
+                list_file(&d.0, data);
+                c.env("PQKEYGEN_ALLOW_TEST_SEEDS", "1");
+                c
+            };
+            let first = second.then(|| d.registrations()[0].to_json());
+            let o = run(both().env("PQKEYGEN_KILL_AT", step));
+            assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{what}");
+            let used = d.history(cut);
+            assert_eq!(used.len(), 1, "{what}: the leaf is on the disk");
+            assert_eq!(d.history(1 - cut).len(), usize::from(second), "{what}");
+
+            next_second();
+            ok(&mut both());
+            let entries = d.registrations();
+            assert_eq!(entries.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1], "{what}: the file is complete");
+            let leaf = entries[cut as usize].registration.leaf;
+            if step == "registration written" {
+                assert_eq!((used[0].0, d.history(cut)), (leaf, used), "{what}: not signed again");
+            } else {
+                assert_ne!(used[0].0, leaf, "{what}: another leaf");
+                assert_eq!(d.history(cut), [used[0], (leaf, leaf)], "{what}");
+            }
+            if let Some(first) = first {
+                assert_eq!(entries[0].to_json(), first, "{what}: the finished registration stays");
+            }
+            // Nothing is left to do.
+            let before = d.snapshot();
+            assert!(ok(&mut both()).contains("0 signed, 2 signed before"), "{what}");
+            assert!(d.snapshot() == before && d.registrations().len() == 2, "{what}");
+        }
+    }
+}
+
+/// An older copy of the used-leaf file lacks the leaf of a registration. The registration file still has it.
+#[test]
+fn the_leaves_of_old_registrations_come_back() {
+    let d = Dir::new("old-leaves");
+    ok(&mut d.generate("0"));
+    let old_copy = std::fs::read(d.history_file(0)).unwrap();
+    ok(&mut d.register(0));
+    let used = d.history(0);
+    std::fs::write(d.history_file(0), &old_copy).unwrap();
+    ok(&mut d.register(0));
+    assert_eq!(d.history(0), used, "after a run that signed nothing");
+    // The other contract version is another message, so the key signs: not at the leaf that the old copy lacks.
+    std::fs::write(d.history_file(0), &old_copy).unwrap();
+    let c = d.register(0);
+    let args = c.get_args().map(|a| if a == "hegota-devnet-1" { "hegota-devnet-2".into() } else { a.to_owned() });
+    ok(Command::new(c.get_program()).args(args).stdin(Stdio::null()));
+    let now = d.history(0);
+    assert!(now.len() == 2 && now[0] == used[0] && now[1] != used[0], "{now:?}");
+}
+
+/// Two `register` runs at once: the second waits and uses the proofs of the first.
+#[test]
+fn two_registers_at_once_sign_once() {
+    let d = Dir::new("two-registers");
+    ok(&mut d.generate("0"));
+    let children = [d.register(0), d.register(0)].map(|mut c| c.stderr(Stdio::piped()).spawn().unwrap());
+    for c in children {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(d.history(0).len(), 1);
+}
+
+/// A folder on a full disk: nothing is signed, and the leaf is not lost. /dev/full cannot stand in for a directory, so the
+/// folder of the used-leaf file is made read-only.
+#[test]
+fn nothing_is_signed_when_the_leaf_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root writes anyway
+    }
+    let d = Dir::new("no-write");
+    ok(&mut d.generate("0"));
+    let lock = d.history_file(0).with_extension("json.lock");
+    std::fs::write(lock, "").unwrap();
+    let mode = |m| std::fs::set_permissions(d.keys(), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let o = run(&mut d.register(0));
+    mode(0o700);
+    let log = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && log.contains("so nothing was signed"), "{log}");
+    assert_eq!(std::fs::read_dir(d.out().join("pq_registrations")).unwrap().count(), 0);
+    assert!(d.history(0).is_empty());
+}
+
 #[test]
 fn a_cut_run_of_another_mnemonic_does_not_stay() {
     let d = Dir::new("cut-other");
-    let mut c = d.command("generate", "0", OTHER);
+    let mut c = d.generate_from("0", OTHER);
     run(c.env("PQKEYGEN_ALLOW_TEST_SEEDS", "1").env("PQKEYGEN_KILL_AT", "read back"));
     ok(&mut d.generate("0"));
     d.check(&[0]);
@@ -417,10 +568,11 @@ fn force_after_a_registration_keeps_the_leaf() {
     assert_eq!(d.entry(0).unwrap().names(), names, "--force keeps the names");
     d.check(&[0]);
     assert_eq!(std::fs::read(d.history_file(0)).unwrap(), file, "the used-leaf file is not touched");
-    // The next registration goes to the next leaf.
-    ok(&mut d.register(0));
-    let next = (used[0].0 + 1) % (1 << 10);
-    assert_eq!(d.history(0), [used[0], (next, next)]);
+    // The key does not sign again: the old proof is used again.
+    let before = d.registrations();
+    assert!(ok(&mut d.register(0)).contains("the proof is used again"));
+    assert_eq!(d.history(0), used);
+    assert_eq!(d.registrations()[0].to_json(), before[0].to_json());
     // Another height gives another key: refused before it is built.
     let c = d.generate("0");
     let args: Vec<_> = c.get_args().map(|a| if a == "10" { "11".into() } else { a.to_owned() }).collect();
@@ -459,7 +611,10 @@ fn a_folder_belongs_to_one_mnemonic() {
     let ckpt_key = d.0.join("ckpt.key");
     let passphrase = d.secret("passphrase.txt", "TREZOR");
     let refuse = |cmd: &str, accounts: &str, mnemonic: &str, with_passphrase: bool, extra: &[&str]| {
-        let mut c = d.command(cmd, accounts, mnemonic);
+        let mut c = match cmd {
+            "register" => d.register_from(accounts.parse().unwrap(), mnemonic),
+            _ => d.generate_from(accounts, mnemonic),
+        };
         if with_passphrase {
             let args: Vec<_> = c.get_args().filter(|a| *a != "--no-passphrase").map(|a| a.to_owned()).collect();
             let mut new = Command::new(c.get_program());
@@ -485,11 +640,8 @@ fn a_folder_belongs_to_one_mnemonic() {
         refuse("generate", "5", MNEMONIC, true, extra);
     }
     // register --from-mnemonic would leave a used-leaf file of another mnemonic's key.
-    let bls = d.secret("bls.txt", BLS);
-    let register = ["--from-mnemonic", "--no-history", "--eip8483", "hegota-devnet-1", "--bls-pubkeys-file"];
-    let register = [&register[..], &[bls.to_str().unwrap()]].concat();
-    refuse("register", "5", OTHER, false, &register);
-    refuse("register", "0", MNEMONIC, true, &register);
+    refuse("register", "5", OTHER, false, &["--no-history"]);
+    refuse("register", "0", MNEMONIC, true, &["--no-history"]);
     assert!(!d.out().join("pq_registrations").exists());
 
     // The right mnemonic adds indices.
@@ -505,7 +657,7 @@ fn a_folder_belongs_to_one_mnemonic() {
 #[test]
 fn two_mnemonics_at_once_do_not_mix() {
     let d = Dir::new("two-mnemonics");
-    let mut commands = [d.generate("0..6"), d.command("generate", "6..12", OTHER)];
+    let mut commands = [d.generate("0..6"), d.generate_from("6..12", OTHER)];
     let children = commands.each_mut().map(|c| c.stderr(Stdio::piped()).spawn().unwrap());
     let done: Vec<bool> = children
         .into_iter()
@@ -529,8 +681,7 @@ fn a_key_takes_over_the_history_that_waits_for_it() {
     let [file] = &files[..] else { panic!("{files:?}") };
     let bytes = std::fs::read(d.out().join(file)).unwrap();
     next_second();
-    let log =
-        refused(&d, &mut d.command("generate", "0", OTHER), "is not the used-leaf file of the key this run builds");
+    let log = refused(&d, &mut d.generate_from("0", OTHER), "is not the used-leaf file of the key this run builds");
     assert!(!log.contains("building b="), "{log}");
     ok(&mut d.generate("0"));
     d.check(&[0]);
@@ -543,7 +694,7 @@ fn a_key_takes_over_the_history_that_waits_for_it() {
 fn the_old_structure_is_refused() {
     for keys in ["", "keys"] {
         let d = Dir::new(&format!("old{keys}"));
-        let old = d.out().join(keys).join("m_5326_3600_560048_0_0");
+        let old = d.out().join(keys).join("m_5326_3600_31337_0_0");
         std::fs::create_dir_all(&old).unwrap();
         for f in ["keystore.json", "signing_protection.json", "manifest.json", "xmss.cache"] {
             std::fs::write(old.join(f), "old").unwrap();

@@ -1,6 +1,6 @@
 """Checks pqkeygen's EIP-8483 registrations against the EthStaker deposit CLI's own code. TEST MNEMONIC ONLY.
 
-For each entry of a pqkeygen registration file made with --eip8483 hegota-devnet-1 from a pruned key, this derives
+For each entry of a pqkeygen registration file for the contract of hegota-devnet-1 from a pruned key, this derives
 the same key with EthStaker's ERC-8517 functions and py-lean-pq, picks the leaf with EthStaker's use_pop_leaf on an
 empty EIP-8559 file, signs with py-lean-pq and builds the calldata with EthStaker's build_pq_registration_calldata.
 The calldata must be byte for byte pqkeygen's. EthStaker uses the hegota-devnet-1 domain and a little-endian sweep

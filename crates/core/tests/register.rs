@@ -3,7 +3,7 @@
 use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature, Message};
 use pqkeygen_core::hex;
 use pqkeygen_core::protection::{Interchange, OCCASIONAL_COUNT, occasional_leaf};
-use pqkeygen_core::register::{self, Eip8483, Error, Request, VALIDATOR_CALLDATA_LEN};
+use pqkeygen_core::register::{self, Eip8483, Entry, Error, Request, VALIDATOR_CALLDATA_LEN};
 
 /// A BLS public key in compressed form (top bit set, not infinity). Not a real key: nothing here checks the curve.
 const BLS: [u8; 48] = {
@@ -227,7 +227,7 @@ fn registration_json_has_the_ethstaker_keys() {
     let reg =
         register::register(&sk, &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut Interchange::new(GVR), |_| Ok(()))
             .unwrap();
-    let v = reg.to_json("m/5326/3600/560048/0/0");
+    let v = Entry { index: 0, network_name: "hoodi".into(), registration: reg.clone() }.to_json();
     for k in [
         "role",
         "bls_pubkey",

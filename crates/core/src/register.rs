@@ -14,8 +14,9 @@
 use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature, Message, SIG_SIZE};
 use serde_json::{Value, json};
 
-use crate::hex;
+use crate::derive::Path;
 use crate::protection::{self, Interchange, OCCASIONAL_COUNT};
+use crate::{hex, json as strict_json};
 
 pub const BLS_PUBKEY_LEN: usize = 48;
 pub const XMSS_PUBKEY_LEN: usize = 40;
@@ -82,6 +83,14 @@ impl Eip8483 {
         }
     }
 
+    /// The reverse of [`Eip8483::sweep_threshold_bytes`].
+    pub fn sweep_threshold_of(self, bytes: [u8; 2]) -> u16 {
+        match self {
+            Eip8483::HegotaDevnet1 => u16::from_le_bytes(bytes),
+            Eip8483::Pr12998 => u16::from_be_bytes(bytes),
+        }
+    }
+
     pub fn validator_contract(self) -> &'static str {
         match self {
             Eip8483::HegotaDevnet1 => "0x8874C93c00294137fc7f76089058d1cdf40A8483",
@@ -94,6 +103,14 @@ impl Eip8483 {
         match self {
             Eip8483::HegotaDevnet1 => 500_000_000_000_000,
             Eip8483::Pr12998 => 0,
+        }
+    }
+
+    /// The value for a person.
+    pub fn value_text(self) -> &'static str {
+        match self {
+            Eip8483::HegotaDevnet1 => "0.0005 ETH for each validator (500000000000000 wei)",
+            Eip8483::Pr12998 => "no fee, value 0",
         }
     }
 }
@@ -257,35 +274,39 @@ pub fn register(
     Ok(Registration { request: *request, xmss_pubkey, vrf_root: *vrf_root, leaf, signature, calldata })
 }
 
-/// The network names of the chains with a known genesis validators root, as the EthStaker deposit CLI names them.
-pub fn network_name(chain_id: u32) -> String {
-    match chain_id {
-        1 => "mainnet".into(),
-        11155111 => "sepolia".into(),
-        560048 => "hoodi".into(),
-        id => format!("chain-{id}"),
-    }
+/// A registration as the registration file has it: with its key's index and the name of the network.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub index: u32,
+    pub network_name: String,
+    pub registration: Registration,
 }
 
-impl Registration {
+/// The keys of an entry that say who made it and not what it registers. They may differ from what this version writes.
+const NOTES: [&str; 4] = ["network_name", "eip8483_source", "tool", "tool_version"];
+/// The most bytes of a registration file. An entry has about 15 KB.
+pub const MAX_FILE: u64 = 64 << 20;
+
+impl Entry {
     /// One entry of the registration file. It has every key of an EthStaker deposit CLI `pq_registration_data`
     /// validator entry, with the same meaning, except `deposit_cli_version`; the other keys are pqkeygen's.
-    pub fn to_json(&self, path: &str) -> Value {
-        let r = &self.request;
+    pub fn to_json(&self) -> Value {
+        let reg = &self.registration;
+        let r = &reg.request;
         let h = |b: &[u8]| format!("0x{}", hex::encode(b));
         json!({
             "role": "validator",
             "bls_pubkey": h(&r.bls_pubkey),
-            "xmss_pubkey": h(&self.xmss_pubkey),
-            "vrf_root": h(&self.vrf_root),
+            "xmss_pubkey": h(&reg.xmss_pubkey),
+            "vrf_root": h(&reg.vrf_root),
             "sweep_threshold": r.sweep_threshold,
-            "pq_data": h(&self.calldata[48..128]),
-            "signature": h(&self.signature),
-            "calldata": h(&self.calldata),
+            "pq_data": h(&reg.calldata[48..128]),
+            "signature": h(&reg.signature),
+            "calldata": h(&reg.calldata),
             "chain_id": r.chain_id,
-            "network_name": network_name(r.chain_id),
-            "leaf_index": self.leaf,
-            "path": path,
+            "network_name": self.network_name,
+            "leaf_index": reg.leaf,
+            "path": Path::validator(r.chain_id, self.index).expect("checked").to_string(),
             "eip8483": r.eip8483.name(),
             "eip8483_source": r.eip8483.source(),
             "contract": r.eip8483.validator_contract(),
@@ -294,4 +315,86 @@ impl Registration {
             "tool_version": env!("CARGO_PKG_VERSION"),
         })
     }
+
+    /// Reads one entry and checks it as the contract checks the call. Every other field must say what the calldata and the
+    /// contract version say.
+    fn from_json(v: &Value) -> Result<Self, String> {
+        let o = v.as_object().ok_or("not an object")?;
+        let text = |k: &str| o.get(k).and_then(Value::as_str).ok_or_else(|| format!("no text {k}"));
+        let eip8483: Eip8483 = text("eip8483")
+            .map_err(|_| "no eip8483, so pqkeygen did not make it".to_string())
+            .and_then(|s| strict_json::printable(s, 40).parse())?;
+        let chain_id = o.get("chain_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        let chain_id = chain_id.ok_or("chain_id is not a chain id")?;
+        let index = text("path")?.rsplit('/').next().and_then(|i| i.parse().ok()).ok_or("path has no index")?;
+        Path::validator(chain_id, index).map_err(|e| e.to_string())?;
+        let calldata = hex::decode(text("calldata")?).ok_or("calldata is not hex")?;
+        let leaf = check_validator_calldata(eip8483, chain_id.into(), &calldata).map_err(|e| e.to_string())?;
+        let two: [u8; 2] = calldata[128..130].try_into().expect("checked length");
+        let sweep_threshold = eip8483.sweep_threshold_of(two);
+        check_sweep_threshold(sweep_threshold).map_err(|e| e.to_string())?;
+        let bls_pubkey: [u8; 48] = calldata[..48].try_into().expect("checked length");
+        check_bls_pubkey(&bls_pubkey).map_err(|e| e.to_string())?;
+        let entry = Self {
+            index,
+            network_name: strict_json::printable(text("network_name")?, 40),
+            registration: Registration {
+                request: Request { eip8483, chain_id, bls_pubkey, sweep_threshold },
+                xmss_pubkey: calldata[48..88].try_into().expect("checked length"),
+                vrf_root: calldata[88..128].try_into().expect("checked length"),
+                leaf,
+                signature: calldata[130..].try_into().expect("checked length"),
+                calldata,
+            },
+        };
+        let want = entry.to_json();
+        for (k, w) in want.as_object().expect("an object") {
+            if !NOTES.contains(&k.as_str()) && o.get(k) != Some(w) {
+                return Err(format!("{k} is not what the calldata and {} say", eip8483.name()));
+            }
+        }
+        if let Some(k) = o.keys().find(|k| want.get(k.as_str()).is_none()) {
+            return Err(format!("unknown key {:?}", strict_json::printable(k, 40)));
+        }
+        Ok(entry)
+    }
+
+    /// The same proof with another sweep threshold, which the proof does not sign.
+    pub fn with_sweep_threshold(&self, eth: u16) -> Result<Self, Error> {
+        check_sweep_threshold(eth)?;
+        let mut e = self.clone();
+        let reg = &mut e.registration;
+        reg.request.sweep_threshold = eth;
+        let pq_data = reg.calldata[48..128].try_into().expect("80 bytes");
+        reg.calldata = validator_calldata(reg.request.eip8483, &reg.request.bls_pubkey, &pq_data, eth, &reg.signature);
+        check_validator_calldata(reg.request.eip8483, reg.request.chain_id.into(), &reg.calldata)?;
+        Ok(e)
+    }
+}
+
+/// Reads a registration file and checks every entry. A key index, a key or a BLS public key that is there twice is an
+/// error.
+pub fn read_entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
+    let doc = strict_json::strict(bytes)?;
+    let list = doc.as_array().filter(|l| !l.is_empty()).ok_or("not a list with registrations")?;
+    let mut entries: Vec<Entry> = Vec::with_capacity(list.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (n, v) in list.iter().enumerate() {
+        let e = Entry::from_json(v).map_err(|e| format!("[{n}]: {e}"))?;
+        let r = &e.registration;
+        let new = seen.insert(e.index.to_be_bytes().to_vec())
+            & seen.insert(r.request.bls_pubkey.to_vec())
+            & seen.insert(r.xmss_pubkey.to_vec());
+        if !new {
+            return Err(format!("[{n}]: its index, key or BLS public key is in the file twice"));
+        }
+        entries.push(e);
+    }
+    Ok(entries)
+}
+
+/// The registration file with `entries`.
+pub fn write_entries(entries: &[Entry]) -> String {
+    let list: Vec<Value> = entries.iter().map(Entry::to_json).collect();
+    serde_json::to_string_pretty(&list).expect("JSON values serialize")
 }
