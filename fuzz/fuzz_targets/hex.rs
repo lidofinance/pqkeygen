@@ -7,7 +7,7 @@ use pqkeygen_core::hex;
 
 fuzz_target!(|s: &str| {
     let digits = s.strip_prefix("0x").unwrap_or(s);
-    let want = digits.len() % 2 == 0 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    let want = digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit());
     let got = hex::decode(s);
     assert_eq!(got.is_some(), want, "{s:?}");
     if let Some(bytes) = got {

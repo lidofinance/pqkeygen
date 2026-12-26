@@ -24,7 +24,7 @@ use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
 use pqkeygen_core::keystore::{self, Kdf, Keystore};
-use pqkeygen_core::protection::{self, Interchange};
+use pqkeygen_core::protection;
 use pqkeygen_core::{ecc, hex, output};
 use zeroize::Zeroizing;
 
@@ -39,7 +39,8 @@ usage:
 generate options:
   --chain-id ID              ERC-8517 chain id (1 mainnet, 560048 hoodi). Required.
   --validators A..B          accounts A to B-1; also A..=B or a single A. Required.
-  --out DIR                  output directory (0700). Required.
+  --out DIR                  output directory (0700): manifest.json and validator_keys/. A rerun skips the keys the
+                             manifest has and adds the others. Required.
   --backend SPEC             cpu (default), cuda[:N], vulkan[:N], hip[:N], sycl[:N] or metal[:N] (see list-backends)
   --threads N                CPU threads for the cpu backend, checks and the CPU VRF (default: all)
   --vrf cpu|gpu|auto         where the VRF tree is built: the CPU, the backend's GPU, or auto (default): the GPU
@@ -58,7 +59,8 @@ generate options:
   --keystore-password-file F ERC-8519 keystore password from a file
   --no-keystore              write no keystore (public bundle only, e.g. on a keygen station)
   --kdf scrypt|pbkdf2        keystore KDF (default scrypt, n = 2^18)
-  --no-treecache             skip the ERC-8519 tree cache (written by default for full keys; 80 MiB each)
+  --no-treecache             store a full key's tree nodes as .xmsscache (leanVM's format) instead of the ERC-8519
+                             .treecache, which is written by default and which other tools read
   --samples N                level-10 nodes the CPU recomputes per key (default 256, plus first and last)
   --auth-paths N             auth paths checked per key (default 16, plus first and last)
   --passes N                 build every cached node N times (1 to 5) and accept it when all builds agree; a
@@ -67,7 +69,8 @@ generate options:
   --i-accept-single-pass     with --passes 1: accept the risk without the yes/no question (needed when stdin is
                              not a terminal); the warning is still printed and recorded
   --allow-network            run even while a network interface other than loopback is up (default: refuse)
-  --force                    rebuild validators whose manifest exists
+  --force                    build finished validators again, over their files. It must give the same key. The
+                             signing_protection file stays as it is
   --genesis-validators-root H  the chain's, for each key's empty EIP-8559 file (built in for mainnet, sepolia and
                              hoodi; on other chains without it no file is written)
 ";
@@ -97,6 +100,12 @@ impl Args {
             Some(_) => Err(format!("{name} takes a value")),
             None => Ok(None),
         }
+    }
+
+    /// The value of an option that [`Args::value`] takes later.
+    fn peek(&self, name: &str) -> Option<&str> {
+        let i = self.rest.iter().position(|a| a == name)?;
+        self.rest.get(i + 1).map(String::as_str)
     }
 
     fn num<T: std::str::FromStr>(&mut self, name: &str) -> Result<Option<T>, String> {
@@ -203,7 +212,9 @@ struct Common {
     opts: Options,
     out: PathBuf,
     ckpt_dir: PathBuf,
+    /// Random until [`Common::open_ckpt_key`].
     ckpt_key: CkptKey,
+    ckpt_key_file: Option<PathBuf>,
     run: output::RunNotes,
     /// The single-pass or no-ECC warning, shown again at the end of the run.
     warning: Option<String>,
@@ -257,7 +268,7 @@ fn common(args: &mut Args) -> Result<Setup, String> {
 impl Setup {
     /// Settles the pass count: reports it and the machine's ECC. With one pass it shows the risk (the missing ECC
     /// first) and needs a "yes" on the terminal or `--i-accept-single-pass`. With two or more passes and no ECC
-    /// shown it warns without asking. Only then opens or creates the checkpoint key.
+    /// shown it warns without asking.
     fn confirm(self) -> Result<Common, String> {
         let info = self.backend.info();
         let n = self.opts.passes.unwrap_or_else(|| keygen::passes_default(&info));
@@ -299,21 +310,19 @@ impl Setup {
             };
             (Some(warning), Some(how.to_string()))
         };
-        let ckpt_key = match &self.ckpt_key_file {
-            Some(f) if f.exists() => CkptKey::from_file(f).map_err(|e| e.to_string())?,
-            Some(f) => {
-                eprintln!("creating checkpoint key file {}", f.display());
-                CkptKey::create_file(f).map_err(|e| e.to_string())?
-            }
-            None => CkptKey::random().map_err(|e| e.to_string())?,
-        };
         Ok(Common {
             backend: self.backend,
             opts: self.opts,
             out: self.out,
             ckpt_dir: self.ckpt_dir,
-            ckpt_key,
-            run: output::RunNotes { ecc, single_pass_accepted_by, mnemonic_languages: vec![] },
+            ckpt_key: CkptKey::random().map_err(|e| e.to_string())?,
+            ckpt_key_file: self.ckpt_key_file,
+            run: output::RunNotes {
+                time: output::unix_now(),
+                ecc,
+                single_pass_accepted_by,
+                mnemonic_languages: vec![],
+            },
             warning,
         })
     }
@@ -323,6 +332,20 @@ const BANNER: &str =
     "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!";
 
 impl Common {
+    /// Opens or creates the checkpoint key file, if the run has one. The first thing a run writes, so it comes after
+    /// every check of the output directory.
+    fn open_ckpt_key(&mut self) -> Result<(), String> {
+        let Some(f) = &self.ckpt_key_file else { return Ok(()) };
+        self.ckpt_key = if f.exists() {
+            CkptKey::from_file(f)
+        } else {
+            eprintln!("creating checkpoint key file {}", f.display());
+            CkptKey::create_file(f)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// The single-pass or no-ECC warning again at the end of the run.
     fn warn_again(&self) {
         if let Some(w) = &self.warning {
@@ -381,6 +404,10 @@ fn generate(mut args: Args) -> Result<(), String> {
     if mnemonic_file.is_none() && !sys::stdin_is_tty() {
         return Err("stdin is not a terminal: pass --mnemonic-file (and the other secret files) instead".into());
     }
+    let out = PathBuf::from(args.peek("--out").ok_or("--out is required")?);
+    for path in &paths {
+        output::before_build(&out, path, force, gvr.as_ref(), None).map_err(|e| e.to_string())?;
+    }
     let setup = common(&mut args)?;
     args.done()?;
     let mut c = setup.confirm()?;
@@ -397,6 +424,16 @@ fn generate(mut args: Args) -> Result<(), String> {
     };
     let seed = mnemonic.to_seed(&passphrase);
     drop((mnemonic, passphrase));
+    // The folder's other keys, and a used-leaf file that waits for its key, must be of this mnemonic.
+    output::check_mnemonic(&c.out, &seed[..]).map_err(|e| e.to_string())?;
+    let before = |path: &Path| {
+        let p = output::public_param(&seed[..], path, b)?;
+        output::before_build(&out, path, force, gvr.as_ref(), Some(&p))
+    };
+    for path in &paths {
+        before(path).map_err(|e| e.to_string())?;
+    }
+    c.open_ckpt_key()?;
     let password = if no_keystore {
         None
     } else {
@@ -415,8 +452,9 @@ fn generate(mut args: Args) -> Result<(), String> {
     }
     let mut built = 0;
     for path in &paths {
-        if !force && let Some(m) = output::done(&c.out, path) {
-            eprintln!("{} {path}: done already (pubkey {}), skipped", elapsed(t0), m.pubkey);
+        // Again: another process may have finished the key by now.
+        if let Some(e) = before(path).map_err(|e| e.to_string())? {
+            eprintln!("{} {path}: done already (pubkey {}), skipped", elapsed(t0), e.pubkey);
             continue;
         }
         let account_seed = derive::account_seed(&seed[..], path).map_err(|e| e.to_string())?;
@@ -426,8 +464,10 @@ fn generate(mut args: Args) -> Result<(), String> {
             password.as_ref().map(|pw| make_keystore(&account_seed, pw, pubkey, path, kdf)).transpose()
         };
         let say = |line: &str| eprintln!("{} {path}: {line}", elapsed(t0));
-        build_one(&mut c, &seeds, &spec, &ks, treecache, gvr.as_ref(), &say)?;
-        built += 1;
+        let store = Store { keystore: &ks, treecache, gvr: gvr.as_ref(), force, seed: Some(&seed[..]) };
+        if build_one(&mut c, &seeds, &spec, &store, &say)? {
+            built += 1;
+        }
     }
     c.backend.wipe().map_err(|e| e.to_string())?;
     eprintln!("{} done: {built} built, {} skipped", elapsed(t0), paths.len() - built);
@@ -486,62 +526,94 @@ fn make_keystore(
 
 type KeystoreFn<'a> = dyn Fn(&[u8; 40]) -> Result<Option<Keystore>, String> + 'a;
 
-/// Builds one key, writes and re-checks its bundle, then removes its checkpoints. `say` gets every log line,
-/// without the path.
+/// How a key is stored.
+struct Store<'a> {
+    keystore: &'a KeystoreFn<'a>,
+    treecache: bool,
+    gvr: Option<&'a [u8; 32]>,
+    force: bool,
+    seed: Option<&'a [u8]>,
+}
+
+/// Builds one key, stores it with [`output::write_key`], then removes its checkpoints. `say` gets every log line,
+/// without the path. `false` if another process finished the key in the meantime.
 fn build_one(
     c: &mut Common,
     seeds: &KeySeeds,
     spec: &KeySpec,
-    keystore: &KeystoreFn,
-    treecache: bool,
-    gvr: Option<&[u8; 32]>,
+    store: &Store,
     say: &(dyn Fn(&str) + Sync),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = spec.path;
+    let elsewhere = |e: &output::KeyEntry| {
+        say(&format!("another pqkeygen finished this key first (pubkey {}); its files stay", e.pubkey));
+        Ok(false)
+    };
     say(&format!("building b={} on {}", spec.b, c.backend.info().kind));
     let r = keygen::build_key(seeds, spec, c.backend.as_mut(), &c.ckpt_dir, &c.ckpt_key, &c.opts, say);
     // Wipe the device after every key, also after a failure.
     let wiped = c.backend.wipe();
-    let key = r.map_err(|e| format!("{path}: {e}"))?;
+    let key = match r {
+        Ok(key) => key,
+        Err(e) => {
+            // The other process has removed the checkpoints this build was using.
+            if !store.force
+                && !matches!(e, keygen::Error::Verify(_))
+                && let Ok(Some(e)) = output::done(&c.out, &path)
+            {
+                wiped.map_err(|e| e.to_string())?;
+                return elsewhere(&e);
+            }
+            return Err(format!("{path}: {e}"));
+        }
+    };
     wiped.map_err(|e| e.to_string())?;
-    let ks = keystore(&key.pubkey)?;
-    let dir = output::write_bundle(&c.out, spec, &key, ks.as_ref(), treecache, &c.backend.info(), &c.run)
-        .map_err(|e| e.to_string())?;
-    let m = output::done(&c.out, &path).ok_or("manifest unreadable after writing")?;
-    output::check_bundle(&dir, &m).map_err(|e| e.to_string())?;
-    if let Some(gvr) = gvr {
-        write_empty_protection(&dir, gvr, &key.pubkey).map_err(|e| format!("{path}: {e}"))?;
-    }
+    let ks = (store.keystore)(&key.pubkey)?;
+    let new = output::NewKey {
+        spec,
+        key: &key,
+        keystore: ks.as_ref(),
+        treecache: store.treecache,
+        gvr: store.gvr,
+        backend: &c.backend.info(),
+        run: &c.run,
+        force: store.force,
+        seed: store.seed,
+    };
+    let entry = match output::write_key(&c.out, &new, &kill_point).map_err(|e| e.to_string())? {
+        output::Written::New(e) => e,
+        output::Written::Already(e) if e.pubkey == hex::encode(&key.pubkey) => return elsewhere(&e),
+        output::Written::Already(e) => {
+            return Err(format!(
+                "{path}: another process stored another key (pubkey {}) while this one was built. Nothing was changed",
+                e.pubkey
+            ));
+        }
+    };
     keygen::remove_checkpoints(&c.ckpt_dir, &path).map_err(|e| e.to_string())?;
     let r = &key.report;
     say(&format!(
         "pubkey {} vrf_root {} | xmss {:.1} s, vrf {:.1} s ({}), verify {:.1} s, total {:.1} s | {}",
-        hex::encode(&key.pubkey),
-        hex::encode(&key.vrf_root),
+        entry.pubkey,
+        entry.vrf_root,
         r.xmss_build_s,
         r.vrf_build_s,
         r.vrf_backend,
         r.verify_s,
         r.total_s,
-        dir.display()
+        c.out.join(output::KEYS_DIR).join(&entry.nodes().file).display()
     ));
     if r.passes >= 2 {
         say(&format!("{} passes, {} mismatched nodes, {} extra builds", r.passes, r.mismatches.len(), r.extra_builds));
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Writes the key's EIP-8559 file in `dir`: the chain's genesis validators root and one item for the key with no
-/// used leaves. A file already there is kept as it is, because it may record leaves (a rebuild with --force).
-fn write_empty_protection(dir: &std::path::Path, gvr: &[u8; 32], pubkey: &[u8; 40]) -> Result<(), String> {
-    let file = dir.join(register::SIGNING_PROTECTION);
-    let _lock = protection::Lock::acquire(&file).map_err(|e| e.to_string())?;
-    if file.exists() {
-        return Ok(());
+/// In test mode, PQKEYGEN_KILL_AT names the step of [`output::write_key`] at which the process kills itself.
+fn kill_point(step: &str) {
+    if test_mode() && std::env::var("PQKEYGEN_KILL_AT").as_deref() == Ok(step) {
+        unsafe { libc::raise(libc::SIGKILL) };
     }
-    let mut history = Interchange::new(*gvr);
-    history.add_key(pubkey);
-    protection::write(&file, &history).map_err(|e| e.to_string())
 }
 
 /// Test mode, as `build-test-seed` needs it: PQKEYGEN_ALLOW_TEST_SEEDS=1.
@@ -583,7 +655,13 @@ fn build_test_seed(mut args: Args) -> Result<(), String> {
     // Chain id 1, an unused account: only names the output directory and the checkpoint binding.
     let spec = KeySpec { path: Path::validator(1, account).map_err(|e| e.to_string())?, b };
     let say = |line: &str| eprintln!("{} {}: {line}", elapsed(t0), spec.path);
-    build_one(&mut c, &seeds, &spec, &|_| Ok(None), treecache, None, &say)?;
+    if let Some(e) = output::before_build(&c.out, &spec.path, false, None, None).map_err(|e| e.to_string())? {
+        say(&format!("done already (pubkey {}), skipped", e.pubkey));
+        return Ok(());
+    }
+    c.open_ckpt_key()?;
+    let store = Store { keystore: &|_| Ok(None), treecache, gvr: None, force: false, seed: None };
+    build_one(&mut c, &seeds, &spec, &store, &say)?;
     c.backend.wipe().map_err(|e| e.to_string())?;
     c.warn_again();
     Ok(())

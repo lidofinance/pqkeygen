@@ -219,6 +219,29 @@ impl Interchange {
             .collect()
     }
 
+    /// The keys the file has an item for.
+    pub fn pubkeys(&self) -> Vec<[u8; 40]> {
+        self.items.iter().map(|item| pubkey_of(item).expect("checked when read")).collect()
+    }
+
+    /// No item records a leaf, a block or an attestation.
+    pub fn is_unused(&self) -> bool {
+        self.items.iter().all(|item| {
+            ["used_leaf_ranges", "signed_blocks", "signed_attestations"]
+                .iter()
+                .all(|k| item[*k].as_array().is_some_and(Vec::is_empty))
+        })
+    }
+
+    /// Adds the ranges the key's history here lacks. For a key whose leaves are recorded in two files.
+    pub fn add_ranges(&mut self, pubkey: &[u8; 40], ranges: &[(u32, u32)]) {
+        for r in ranges {
+            if !self.history(pubkey).contains(r) {
+                self.record_range(pubkey, r.0, r.1);
+            }
+        }
+    }
+
     /// Adds an item for `pubkey` with no used leaves, unless the file has one. `generate` writes each new key's file
     /// this way, so the key's history starts with the key.
     pub fn add_key(&mut self, pubkey: &[u8; 40]) {
@@ -236,7 +259,11 @@ impl Interchange {
 
     /// Adds the range `leaf..=leaf` to the first item of `pubkey`, or to a new item.
     pub fn record(&mut self, pubkey: &[u8; 40], leaf: u32) {
-        let range = json!({ "first": leaf.to_string(), "last": leaf.to_string() });
+        self.record_range(pubkey, leaf, leaf);
+    }
+
+    fn record_range(&mut self, pubkey: &[u8; 40], first: u32, last: u32) {
+        let range = json!({ "first": first.to_string(), "last": last.to_string() });
         let existing = self.items.iter_mut().find(|item| pubkey_of(item).ok().as_ref() == Some(pubkey));
         match existing {
             Some(item) => item["used_leaf_ranges"].as_array_mut().expect("checked when read").push(range),

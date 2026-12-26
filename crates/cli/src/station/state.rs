@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 pub const STATE_FILE: &str = "station-state.json";
-pub const KEYS_DIR: &str = "keys";
 pub const CKPT_DIR: &str = "checkpoints";
 pub const CKPT_KEY: &str = "checkpoint.key";
 pub const SUMS_FILE: &str = "SHA256SUMS";
@@ -41,6 +40,7 @@ pub struct State {
     #[serde(default)]
     pub expected: Vec<(u32, String)>,
     pub iso_sha256: Option<String>,
+    /// Also the `<time>` in the names of the run's key files, before and after a power cut.
     pub started_unix: u64,
     pub finished: bool,
 }

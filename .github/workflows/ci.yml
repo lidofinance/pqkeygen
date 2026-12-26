@@ -66,6 +66,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # The fuzz targets are a workspace of their own and only run at night.
+      - run: cargo clippy --locked --manifest-path fuzz/Cargo.toml -- -D warnings
       # Every test runs in exactly one part of the matrix below.
       - run: ci/test.sh check
 

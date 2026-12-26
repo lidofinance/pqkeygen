@@ -185,7 +185,8 @@ fn both_passwords_have_a_minimum_and_differ() {
     let mut state = State::load(&host.ks()).unwrap().unwrap();
     state.finished = false;
     state.save(&host.ks()).unwrap();
-    std::fs::remove_dir_all(host.ks().join("keys")).unwrap();
+    std::fs::remove_dir_all(host.ks().join(KEYS_DIR)).unwrap();
+    std::fs::remove_file(host.ks().join(MANIFEST)).unwrap();
     let term = Script::new(&["", "5", "", "1", LUKS, "12", MNEMONIC, "", LUKS, PW, PW, "", "", "", ""]);
     run(&term, &host).unwrap();
     let text = term.text();
@@ -203,33 +204,45 @@ fn create_check_and_resume() {
     assert!(text.contains("DONE: 2 validator keys on hoodi (2 built in this run"), "{text}");
     assert!(*host.powered_off.lock().unwrap());
 
-    let v0 = "m_5326_3600_560048_0_0";
     let ks = host.ks();
-    assert_eq!(files(&ks), ["checkpoint.key", "checkpoints", "keys", "station-state.json"]);
-    // The empty EIP-8559 file (hoodi's root is built in) stays with the keystore; its lock file is left as register
-    // leaves it.
     assert_eq!(
-        files(&ks.join("keys").join(v0)),
+        files(&ks),
         [
-            "keystore.json",
+            "checkpoint.key",
+            "checkpoints",
             "manifest.json",
-            "signing_protection.json",
-            "signing_protection.json.lock",
-            "vrf.cache",
-            "xmss.cache"
+            "manifest.json.lock",
+            "station-state.json",
+            "validator_keys"
         ]
     );
+    // The empty EIP-8559 file (hoodi's root is built in) stays with the keystore. All names have the run's time.
+    let time = State::load(&ks).unwrap().unwrap().started_unix;
+    let names = [0, 1].map(|a| output::Names::new(&Path::validator(560048, a).unwrap(), time));
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let all = names.iter().flat_map(|n| [n.keystore(), n.vrfcache(), n.xmsscache(), n.signing_protection()]);
+    assert_eq!(files(&ks.join(KEYS_DIR)), sorted(all.collect()));
     let pubd = host.public_dir();
-    assert_eq!(files(&pubd), ["SHA256SUMS", "keys", "station-summary.txt"]);
-    assert_eq!(files(&pubd.join("keys").join(v0)), ["manifest.json", "vrf.cache", "xmss.cache"]);
+    assert_eq!(files(&pubd), ["SHA256SUMS", "manifest.json", "station-summary.txt", "validator_keys"]);
+    let caches = names.iter().flat_map(|n| [n.vrfcache(), n.xmsscache()]);
+    assert_eq!(files(&pubd.join(KEYS_DIR)), sorted(caches.collect()), "no keystore and no signing_protection file");
+    assert_eq!(std::fs::read(pubd.join(MANIFEST)).unwrap(), std::fs::read(ks.join(MANIFEST)).unwrap());
+    let sums = std::fs::read_to_string(pubd.join("SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), 6, "{sums}");
+    assert!(
+        sums.contains("  manifest.json\n") && sums.contains(&format!("  validator_keys/{}\n", names[0].vrfcache()))
+    );
     let state = State::load(&ks).unwrap().unwrap();
     assert!(state.finished && state.accounts == [0, 1] && state.b == 10 && state.passes == 2);
     let hash = output::sha256_hex(&std::fs::read(pubd.join("SHA256SUMS")).unwrap());
     assert!(text.contains(&grouped(&hash)), "the done screen shows the bundle hash");
     // Same key as generate would give: the keystore opens under the password and names the manifest's key.
-    let m = output::done(&ks.join("keys"), &Path::validator(560048, 0).unwrap()).unwrap();
+    let m = output::done(&ks, &Path::validator(560048, 0).unwrap()).unwrap().unwrap();
     let ksj =
-        Keystore::from_json(&std::fs::read_to_string(ks.join("keys").join(v0).join("keystore.json")).unwrap()).unwrap();
+        Keystore::from_json(&std::fs::read_to_string(ks.join(KEYS_DIR).join(names[0].keystore())).unwrap()).unwrap();
     assert_eq!(ksj.pubkey, m.pubkey);
     assert!(ksj.decrypt(PW).is_ok());
     for secret in [MNEMONIC, PW, LUKS] {
@@ -245,11 +258,20 @@ fn create_check_and_resume() {
     assert!(text.contains("KEYSTORE USB: 2 keys, 0 with problems") && text.contains("Check PASSED"), "{text}");
     assert!(text.contains(&grouped(&hash)));
 
-    // A power cut during key 2: its output gone, the run not finished. Resume, first with a wrong mnemonic.
+    // A power cut while key 2 was written: some of its files are there, the manifest does not have it, the PUBLIC USB
+    // has no manifest yet. Resume, first with a wrong mnemonic.
     let mut state = state;
     state.finished = false;
     state.save(&ks).unwrap();
-    std::fs::remove_dir_all(ks.join("keys").join("m_5326_3600_560048_0_1")).unwrap();
+    let mut m = read_manifest(&ks).unwrap();
+    m.keys.truncate(1);
+    std::fs::write(ks.join(MANIFEST), m.to_json()).unwrap();
+    let note = serde_json::json!({ "path": "m/5326/3600/560048/0/1", "time": time }).to_string();
+    std::fs::write(ks.join("manifest.json.writing"), note).unwrap();
+    std::fs::remove_file(ks.join(KEYS_DIR).join(names[1].xmsscache())).unwrap();
+    for f in ["SHA256SUMS", MANIFEST, "station-summary.txt"] {
+        std::fs::remove_file(pubd.join(f)).unwrap();
+    }
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
     let term = Script::new(&["", "5", "", "1", LUKS, "12", wrong, "", "12", MNEMONIC, "", PW, "", "", "", ""]);
     run(&term, &host).unwrap();
@@ -257,11 +279,111 @@ fn create_check_and_resume() {
     assert!(text.contains("1 of 2 validators done"), "{text}");
     assert!(text.contains("not the one this run started with"), "{text}");
     assert!(text.contains("done in an earlier run, skipped"), "{text}");
-    assert!(text.contains("is a PUBLIC USB of the station; it is kept"), "{text}");
+    assert!(text.contains("is the PUBLIC USB of this run; it is kept"), "{text}");
     assert!(text.contains("DONE: 2 validator keys on hoodi (1 built in this run"), "{text}");
     let hash2 = output::sha256_hex(&std::fs::read(pubd.join("SHA256SUMS")).unwrap());
     assert!(text.contains(&grouped(&hash2)));
     assert!(State::load(&ks).unwrap().unwrap().finished);
+    let keys = read_manifest(&ks).unwrap().keys;
+    assert_eq!(keys.iter().map(|k| k.names()).collect::<Vec<_>>(), names, "the same names after the cut");
+    assert_eq!(files(&ks.join(KEYS_DIR)).len(), 8);
+    assert!(!ks.join("manifest.json.writing").exists());
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+/// Menu 4 without the PUBLIC USB.
+fn check_screen(host: &Fake) -> String {
+    let term = Script::new(&["", "4", "", "1", LUKS, PW, "s", "", "p"]);
+    run(&term, host).unwrap();
+    term.text()
+}
+
+#[test]
+fn check_finds_what_is_wrong() {
+    let host = Fake::new("check");
+    create_from_mnemonic(&host);
+    let keys = host.ks().join(KEYS_DIR);
+    let e = read_manifest(&host.ks()).unwrap().keys[0].clone();
+    let n = e.names();
+    assert!(check_screen(&host).contains("Check PASSED"));
+    let sp = keys.join(n.signing_protection());
+    let wrong = |file: &std::path::Path, bytes: Option<&[u8]>, why: &str| {
+        let before = std::fs::read(file).ok();
+        match bytes {
+            Some(b) => std::fs::write(file, b).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+        let text = check_screen(&host);
+        assert!(text.contains(why) && text.contains("Check FAILED"), "{why}: {text}");
+        match before {
+            Some(b) => std::fs::write(file, b).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+    };
+    let empty = std::fs::read(&sp).unwrap();
+    wrong(&sp, None, "It lists the leaves this key has used");
+    wrong(&sp, Some(b"{}"), "not a valid EIP-8559 file");
+    let other = std::fs::read(keys.join(read_manifest(&host.ks()).unwrap().keys[1].names().signing_protection()));
+    wrong(&sp, Some(&other.unwrap()), "is of another key");
+    let second = keys.join(sp.file_name().unwrap().to_str().unwrap().replace(".json", "9.json"));
+    wrong(&second, Some(&empty), "exactly one signing_protection file");
+    wrong(&keys.join(n.xmsscache()), Some(b"x"), "does not match the manifest");
+    wrong(&keys.join(n.vrfcache()), None, "No such file");
+    wrong(&keys.join(n.keystore()), None, "No such file");
+    let stray = keys.join("keystore-m_5326_3600_560048_0_9-5.json");
+    wrong(&stray, Some(b"{}"), "keystore-m_5326_3600_560048_0_9-5.json: not in the manifest");
+    assert!(check_screen(&host).contains("Check PASSED"));
+
+    // A damaged manifest stops check and resume, and nothing is written.
+    std::fs::write(host.ks().join(MANIFEST), "{").unwrap();
+    for (menu, more) in [("4", "p"), ("5", "p")] {
+        let term = Script::new(&["", menu, "", "1", LUKS, "", more]);
+        run(&term, &host).unwrap();
+        assert!(term.text().contains("STOPPED") && term.text().contains("manifest.json is damaged"), "{}", term.text());
+    }
+    assert_eq!(std::fs::read(host.ks().join(MANIFEST)).unwrap(), b"{");
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+/// A PUBLIC USB of another run is not completed: resume says so and asks for ERASE.
+#[test]
+fn resume_does_not_mix_two_runs_on_a_public_usb() {
+    let host = Fake::new("mix");
+    create_from_mnemonic(&host);
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    let foreign = "keystore-m_5326_3600_560048_0_0-5.vrfcache";
+    std::fs::write(host.public_dir().join(KEYS_DIR).join(foreign), "x").unwrap();
+    let term = Script::new(&["", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, "", "", "ERASE", "", ""]);
+    run(&term, &host).unwrap();
+    let text = term.text();
+    assert!(text.contains(&format!("is a PUBLIC USB, but not of this run: it has {foreign}")), "{text}");
+    assert!(text.contains("DONE: 2 validator keys on hoodi (0 built in this run"), "{text}");
+    assert_eq!(files(&host.public_dir().join(KEYS_DIR)).len(), 4);
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+/// USB sticks with the structure from before validator_keys: check, resume and recover say so and write nothing.
+#[test]
+fn old_sticks_are_refused() {
+    let host = Fake::new("old");
+    create_from_mnemonic(&host);
+    for root in [host.ks(), host.public_dir()] {
+        std::fs::remove_file(root.join(MANIFEST)).unwrap();
+        std::fs::remove_dir_all(root.join(KEYS_DIR)).unwrap();
+        std::fs::create_dir_all(root.join("keys").join("m_5326_3600_560048_0_0")).unwrap();
+    }
+    let before = (files(&host.ks()), files(&host.public_dir()));
+    for input in
+        [vec!["", "4", "", "1", LUKS, "", "p"], vec!["", "5", "", "1", LUKS, "", "p"], vec!["", "3", "", "2", "", "p"]]
+    {
+        let term = Script::new(&input);
+        run(&term, &host).unwrap();
+        assert!(term.text().contains("is a key folder of an older pqkeygen"), "{}", term.text());
+    }
+    assert_eq!((files(&host.ks()), files(&host.public_dir())), before);
+    let _ = std::fs::remove_dir_all(&host.root);
 }
 
 /// `needle` in any file under `dir`.
@@ -318,7 +440,7 @@ fn a_mnemonic_passphrase_changes_the_key() {
         run(&term, &host).unwrap();
         let state = State::load(&host.ks()).unwrap().unwrap();
         let p = Path::validator(560048, 0).unwrap();
-        let m = output::done(&host.ks().join("keys"), &p).unwrap();
+        let m = output::done(&host.ks(), &p).unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&host.root);
         (state.passphrase, state.fingerprint, m.pubkey)
     };

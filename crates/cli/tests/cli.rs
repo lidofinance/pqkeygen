@@ -11,7 +11,7 @@ use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
 use pqkeygen_core::derive::{self, KeySeeds, Path as KeyPath};
 use pqkeygen_core::hex;
-use pqkeygen_core::output::{self, Manifest};
+use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry};
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 /// The binary under test: this build's, or PQKEYGEN_BIN (e.g. one built by container/build.sh).
@@ -84,15 +84,20 @@ fn expected_from(seed: &[u8], b: u32, account: u32) -> (String, String, Vec<u8>,
     (hex::encode(&sk.public_key().to_bytes()), hex::encode(&vrf.root()), sk.cache_to_bytes(), vrf.cache_to_bytes())
 }
 
-fn check_account(out: &Path, b: u32, account: u32) -> Manifest {
+/// The key's entry in the manifest of `out`, if it is finished.
+fn done(out: &Path, path: &KeyPath) -> Option<KeyEntry> {
+    output::done(out, path).unwrap()
+}
+
+fn check_account(out: &Path, b: u32, account: u32) -> KeyEntry {
     let path = KeyPath::validator(560048, account).unwrap();
-    let m = output::done(out, &path).expect("manifest");
+    let m = done(out, &path).expect("in the manifest");
     let (pk, vrf_root, xcache, vcache) = expected(b, account);
     assert_eq!(m.pubkey, pk, "account {account} pubkey");
     assert_eq!(m.vrf_root, vrf_root, "account {account} vrf root");
-    let dir = output::validator_dir(out, &path);
-    assert_eq!(std::fs::read(dir.join("xmss.cache")).unwrap(), xcache);
-    assert_eq!(std::fs::read(dir.join("vrf.cache")).unwrap(), vcache);
+    assert!(m.treecache.is_none(), "a pruned key gets no .treecache");
+    assert_eq!(std::fs::read(out.join(KEYS_DIR).join(m.names().xmsscache())).unwrap(), xcache);
+    assert_eq!(std::fs::read(out.join(KEYS_DIR).join(m.names().vrfcache())).unwrap(), vcache);
     m
 }
 
@@ -176,7 +181,7 @@ fn resume_after_sigkill_and_refuse_tampered_unit() {
     child.wait().unwrap();
     let written = units(&dir);
     assert!(!written.is_empty() && written.len() < 4, "{} units", written.len());
-    assert!(output::done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).is_none());
+    assert!(done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).is_none());
 
     // Tamper with one written unit: the resumed run must refuse it and rebuild it.
     let mut bytes = std::fs::read(&written[0]).unwrap();
@@ -275,7 +280,7 @@ fn refuses_to_run_online_by_default() {
     if net_up() {
         assert!(!out.status.success(), "ran while online");
         assert!(log.contains("network interfaces up") && log.contains("--allow-network"), "{log}");
-        assert!(output::done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).is_none());
+        assert!(done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).is_none());
     } else {
         eprintln!("this host is offline: the run must go through");
         assert!(out.status.success(), "{log}");
@@ -327,7 +332,7 @@ fn vrf_flag_picks_where_the_vrf_runs() {
     assert!(!out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("--vrf gpu") && log.contains("not a GPU"), "{log}");
-    assert!(output::done(&dir.join("out"), &KeyPath::validator(560048, 2).unwrap()).is_none());
+    assert!(done(&dir.join("out"), &KeyPath::validator(560048, 2).unwrap()).is_none());
     // An unknown value.
     let out = run(generate(&dir, "cpu", 12, "2", &["--vrf", "fast"]));
     assert!(!out.status.success());
@@ -589,7 +594,7 @@ fn mnemonic_languages() {
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("mnemonic language: japanese (detected)"), "{log}");
-    let m = output::done(&dir.join("out"), &path).unwrap();
+    let m = done(&dir.join("out"), &path).unwrap();
     assert_eq!(m.mnemonic_language, "japanese");
     let seed = derive::mnemonic_to_seed(JAPANESE, "TREZOR").unwrap();
     assert_eq!(m.pubkey, expected_from(&seed[..], 12, 0).0);
@@ -600,7 +605,7 @@ fn mnemonic_languages() {
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("mnemonic language: english or french (valid in both; the key is the same)"), "{log}");
-    let m = output::done(&dir.join("out"), &path).unwrap();
+    let m = done(&dir.join("out"), &path).unwrap();
     assert_eq!(m.mnemonic_language, "english|french");
     let en = derive::Mnemonic::parse(EN_FR, Some(derive::MnemonicLanguage::English)).unwrap().to_seed("TREZOR");
     let fr = derive::Mnemonic::parse(EN_FR, Some(derive::MnemonicLanguage::French)).unwrap().to_seed("TREZOR");
@@ -613,7 +618,7 @@ fn mnemonic_languages() {
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("mnemonic language: french (--mnemonic-language)"), "{log}");
-    let m = output::done(&dir.join("out"), &path).unwrap();
+    let m = done(&dir.join("out"), &path).unwrap();
     assert_eq!((m.mnemonic_language.as_str(), m.pubkey), ("french", pubkey));
 
     // The wrong list named, and a name that is no list.
@@ -641,10 +646,7 @@ fn a_detected_language_is_confirmed_on_a_terminal() {
     // Enter is yes.
     let yes = on_terminal(&cmd(&[]), "\n").unwrap();
     assert!(yes.status.success(), "{}", String::from_utf8_lossy(&yes.stdout));
-    assert_eq!(
-        output::done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).unwrap().mnemonic_language,
-        "japanese"
-    );
+    assert_eq!(done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).unwrap().mnemonic_language, "japanese");
     // A list named with --mnemonic-language is not asked about.
     std::fs::remove_dir_all(dir.join("out")).unwrap();
     let named = on_terminal(&cmd(&["--mnemonic-language", "japanese"]), "").unwrap();
@@ -690,7 +692,7 @@ fn a_typed_mnemonic_never_shows_on_the_terminal() {
     let text = String::from_utf8_lossy(&seen);
     assert!(script.wait().unwrap().success(), "{text}");
     assert!(!text.contains("abandon"), "the mnemonic showed: {text}");
-    let m = output::done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).unwrap();
+    let m = done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).unwrap();
     assert_eq!(m.pubkey, expected_from(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], 12, 0).0);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -24,6 +24,7 @@ Exits non-zero if a check fails.
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -322,8 +323,14 @@ def host_side(bundle_hash, keys):
         data = subprocess.run(["mtype", "-i", img, "::/" + name], capture_output=True).stdout
         ok &= hashlib.sha256(data).hexdigest() == h
     check("PUBLIC: every file matches SHA256SUMS", ok)
-    check(f"PUBLIC: {keys} validators, no keystore.json",
-          sum(f.endswith("manifest.json") for f in files) == keys and not any("keystore.json" in f for f in files))
+    manifest = json.loads(subprocess.run(["mtype", "-i", img, "::/manifest.json"], capture_output=True).stdout)
+    want = ["SHA256SUMS", "manifest.json", "station-summary.txt"]
+    for k in manifest["keys"]:
+        stem = f"{k['path'].replace('/', '_')}-{k['time']}"
+        want += [f"validator_keys/keystore-{stem}.{x}" for x in ("vrfcache", "xmsscache")]
+    check(f"PUBLIC: one manifest with {keys} keys of one run, their caches, no keystore, no signing_protection file",
+          len(manifest["keys"]) == keys and len({k["time"] for k in manifest["keys"]}) == 1
+          and [f.rstrip("/") for f in files if f.rstrip("/") != "validator_keys"] == sorted(want))
     summary = subprocess.run(["mtype", "-i", img, "::/station-summary.txt"], capture_output=True, text=True).stdout
     print("   " + summary.replace("\n", "\n   "))
 

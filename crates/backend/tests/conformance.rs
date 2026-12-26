@@ -2,25 +2,10 @@
 //! own binary, vulkan_main.rs); PQKEYGEN_CUDA_DEVICE, PQKEYGEN_HIP_DEVICE, PQKEYGEN_SYCL_DEVICE and
 //! PQKEYGEN_METAL_DEVICE pick a device, and
 //! PQKEYGEN_FULL32_SCALE shrinks the full32 ranges for slow devices (a CPU through SYCL). The full32 checks need PQKEYGEN_FULL32_DIR,
-//! the directory of a full 2^32 test key (README, Tests), and are skipped, loudly, without it.
-
-use std::path::PathBuf;
+//! the directory with a full 2^32 test key (README, Tests), and are skipped, loudly, without it.
 
 use pqkeygen_backend::conformance::{self, Outcome};
 use pqkeygen_backend::{Kind, Spec, SubtreeBackend};
-
-fn full32_dir() -> Option<PathBuf> {
-    let Some(dir) = std::env::var_os("PQKEYGEN_FULL32_DIR").map(PathBuf::from) else {
-        eprintln!("SKIP full32 checks: PQKEYGEN_FULL32_DIR is not set");
-        return None;
-    };
-    if dir.join("xmss.cache").exists() {
-        Some(dir)
-    } else {
-        eprintln!("SKIP full32 checks: no {}", dir.join("xmss.cache").display());
-        None
-    }
-}
 
 #[allow(dead_code)]
 fn device(var: &str) -> Option<usize> {
@@ -56,15 +41,15 @@ fn suite(backend: &mut dyn SubtreeBackend, scale: u32, vrf_full: bool) {
     for (a, b) in conformance::VRF_RANGES {
         pass_vrf(vrf, &format!("vrf {a}..={b}"), conformance::vrf_range(backend, a..=b));
     }
-    let dir = full32_dir();
-    if let Some(dir) = &dir {
-        pass("xmss full32", conformance::xmss_full32(backend, &dir.join("xmss.cache"), scale));
-        pass_vrf(vrf, "vrf full32", conformance::vrf_full32(backend, &dir.join("vrf.cache")));
+    let full32 = conformance::full32();
+    if let Some(f) = &full32 {
+        pass("xmss full32", conformance::xmss_full32(backend, &f.nodes, scale));
+        pass_vrf(vrf, "vrf full32", conformance::vrf_full32(backend, &f.vrf));
     }
     let vrf_full = std::env::var("PQKEYGEN_VRF_FULL").map_or(vrf_full, |v| v == "1");
     if vrf_full {
-        let cache = dir.as_ref().map(|d| d.join("vrf.cache"));
-        pass_vrf(vrf, "vrf full32 root", conformance::vrf_full_root(backend, cache.as_deref()));
+        let cache = full32.as_ref().map(|f| f.vrf.as_path());
+        pass_vrf(vrf, "vrf full32 root", conformance::vrf_full_root(backend, cache));
     } else {
         eprintln!("SKIP vrf full32 root (PQKEYGEN_VRF_FULL=1 runs it)");
     }

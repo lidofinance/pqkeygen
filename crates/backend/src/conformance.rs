@@ -4,7 +4,7 @@
 //! [`Outcome::Unsupported`] for the VRF checks, never a pass. TEST SEEDS ONLY.
 
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
@@ -122,19 +122,55 @@ pub fn xmss_spread_b32(backend: &mut dyn SubtreeBackend) -> Check {
     compare("b=32 spread nodes", 0, &got, &want)
 }
 
-/// Ranges of the full32 test key against its cache file: the first 4096 nodes, the last 1024, and 4096 from the
+/// The files of the full 2^32 test key.
+pub struct Full32 {
+    /// The leanXMSS nodes: a `.treecache`, or leanVM's cache.
+    pub nodes: PathBuf,
+    pub vrf: PathBuf,
+}
+
+/// The full32 test key in PQKEYGEN_FULL32_DIR: the `--out` directory of `build-test-seed` (docs: "The full test key"),
+/// or a key folder from before `validator_keys`. `None`, with a line that says so, if the variable is not set or the
+/// files are not there.
+pub fn full32() -> Option<Full32> {
+    let Some(dir) = std::env::var_os("PQKEYGEN_FULL32_DIR").map(PathBuf::from) else {
+        eprintln!("SKIP full32 checks: PQKEYGEN_FULL32_DIR is not set");
+        return None;
+    };
+    let old = Full32 { nodes: dir.join("xmss.cache"), vrf: dir.join("vrf.cache") };
+    if old.nodes.exists() && old.vrf.exists() {
+        return Some(old);
+    }
+    let files: Vec<PathBuf> = std::fs::read_dir(dir.join("validator_keys"))
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let one = |ext: &str| match files.iter().filter(|f| f.extension().is_some_and(|x| x == ext)).collect::<Vec<_>>()[..]
+    {
+        [f] => Some(f.clone()),
+        _ => None,
+    };
+    let found = one("treecache").zip(one("vrfcache")).map(|(nodes, vrf)| Full32 { nodes, vrf });
+    if found.is_none() {
+        eprintln!("SKIP full32 checks: no full test key in {}", dir.display());
+    }
+    found
+}
+
+/// Ranges of the full32 test key against its nodes on disk: the first 4096 nodes, the last 1024, and 4096 from the
 /// middle at an unaligned start.
 pub fn xmss_full32(backend: &mut dyn SubtreeBackend, cache: &Path, scale: u32) -> Check {
     let bytes = std::fs::read(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    if bytes.len() != 8 + (1 << 22) * 20 {
+    // leanVM's cache starts with the leaf range (8 bytes), the ERC-8519 tree cache with version and level (2).
+    let header = bytes.len().checked_sub((1 << 22) * 20);
+    let Some(header) = header.filter(|&h| h == 8 || (h == 2 && bytes[..2] == [1, 10])) else {
         return Err(format!("{}: {} bytes, not a full cache", cache.display(), bytes.len()));
-    }
+    };
     let job = XmssJob::new(FULL32_SEED, 32).unwrap();
     let mut total = 0;
     for (first, count) in [(0u32, 4096 / scale), ((1 << 22) - 1024 / scale, 1024 / scale), (1_234_567, 4096 / scale)] {
         let got = xmss_nodes(backend, &job, first, count, 1000)?;
         let want: Vec<XmssDigest> =
-            (first..first + count).map(|j| bytes[8 + 20 * j as usize..][..20].try_into().unwrap()).collect();
+            (first..first + count).map(|j| bytes[header + 20 * j as usize..][..20].try_into().unwrap()).collect();
         match compare(&format!("full32 nodes {first}..{}", first + count), first.into(), &got, &want)? {
             Outcome::Pass(n) => total += n,
             Outcome::Unsupported => unreachable!(),

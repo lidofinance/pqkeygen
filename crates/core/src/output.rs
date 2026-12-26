@@ -1,32 +1,52 @@
-//! One validator's output directory: the public bundle, the optional ERC-8519 keystore, and `manifest.json`,
-//! written last, which marks the validator done.
+//! The output directory of `generate`, in the structure of the EthStaker deposit CLI:
 //!
-//! `<out>/m_5326_3600_<chain_id>_<role>_<account>/`:
-//! - `xmss.cache`: leanVM's leanXMSS cache (LE32 first leaf | LE32 last leaf | level-10 nodes), which
-//!   `LeanXmssExpandedSecretKey::from_cache_bytes` loads. Public.
-//! - `vrf.cache`: leanVM's leanVRF cache (LE32 first slot | LE32 last slot | cached nodes). Public.
-//! - `keystore.json`: ERC-8519, the account seed under the operator's password. Full keys only.
-//! - `keystore.treecache`: ERC-8519 tree cache (version 1, level 10). Full keys only; the CLI writes it unless --no-treecache.
-//! - `manifest.json`: path, public key, VRF root, cache hashes, leanVM version, backend, checks done.
+//! ```text
+//! manifest.json                          one entry per finished key
+//! validator_keys/
+//!   keystore-<key>-<time>.json           ERC-8519: the account seed under the operator's password
+//!   keystore-<key>-<time>.treecache      ERC-8519 tree cache (version 1, level 10), full keys
+//!   keystore-<key>-<time>.vrfcache       leanVM's leanVRF cache (LE32 first slot | LE32 last slot | cached nodes)
+//!   keystore-<key>-<time>.xmsscache      leanVM's leanXMSS cache (LE32 first leaf | LE32 last leaf | level-10
+//!                                        nodes), for keys without a .treecache
+//!   signing_protection-<key>-<time>.json EIP-8559: the leaves the key has used
+//! ```
+//!
+//! `<key>` is the derivation path with `_` for `/`. `<time>` is the unix time of the run, one for all its keys, as in
+//! EthStaker's names. A key keeps its time for good, also when `--force` builds it again.
+//!
+//! The manifest says which keys are finished. A key enters it after all its files are written, synced and read back:
+//! [`write_key`]. A process holds `manifest.json.lock` while it writes a key. `manifest.json.writing` names the key
+//! being written, so a later run can tell the files of a cut run from files whose manifest was lost. Files that
+//! neither the manifest nor that note explains stop the tool: it never overwrites them.
+//!
+//! A directory holds the keys of one mnemonic with one passphrase: [`check_mnemonic`].
 //!
 //! Directories are 0700 and files 0600, whatever the umask.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path as FsPath;
 
+use lean_vrf::VrfKey;
+use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
+use pqkeygen_backend::XmssJob;
 use sha2::{Digest, Sha256};
 
 use crate::ckpt::{create_private_dir, write_private};
-use crate::derive::{MnemonicLanguage, Path};
+use crate::derive::{self, KeySeeds, MnemonicLanguage, Path, Role};
 use crate::ecc::{Ecc, Status};
 use crate::hex;
-use crate::keygen::{KeyOutput, KeySpec, Mismatch, Outvoted, Report, Verification};
+use crate::keygen::{KeyOutput, KeySpec, Mismatch, Report, Verification};
 use crate::keystore::Keystore;
+use crate::protection::{self, Interchange};
 
-/// What the run knew beyond the key: the machine's ECC state, how the operator accepted a single pass (`prompt`
-/// or `flag`; `None` with two or more passes), and the mnemonic's word lists (one, several when it is valid in more
-/// than one, none for raw test seeds).
+/// What the run knew beyond the key: its unix time (the `<time>` of the file names), the machine's ECC state, how the
+/// operator accepted a single pass (`prompt` or `flag`; `None` with two or more passes), and the mnemonic's word lists
+/// (one, several when it is valid in more than one, none for raw test seeds).
 #[derive(Clone, Debug)]
 pub struct RunNotes {
+    pub time: u64,
     pub ecc: Ecc,
     pub single_pass_accepted_by: Option<String>,
     pub mnemonic_languages: Vec<MnemonicLanguage>,
@@ -40,8 +60,8 @@ pub fn single_pass_warning(ecc: &Ecc) -> String {
             "WARNING: NO ECC MEMORY AND A SINGLE PASS. This machine shows no ECC memory (EDAC: unknown). A memory
 error on it goes uncorrected and unreported, and with a single pass no second build is compared to catch it."
                 .to_string(),
-            "Fix: run with --passes 2 (or 3), on a machine with ECC memory if you can. Otherwise back up xmss.cache
-and keystore.treecache together with the mnemonic.",
+            "Fix: run with --passes 2 (or 3), on a machine with ECC memory if you can. Otherwise back up the
+.treecache file (.xmsscache for a pruned key) together with the mnemonic.",
         ),
         Status::Present => (
             format!(
@@ -49,7 +69,8 @@ and keystore.treecache together with the mnemonic.",
 remove it).",
                 ecc.status
             ),
-            "Fix: run with --passes 2, or back up xmss.cache and keystore.treecache together with the mnemonic.",
+            "Fix: run with --passes 2, or back up the .treecache file (.xmsscache for a pruned key) together with the
+mnemonic.",
         ),
     };
     format!(
@@ -76,7 +97,12 @@ that repeats in every pass would not be caught. For important keys, consider {co
 
 pub const LEANVM_DESCRIBE: &str = env!("PQKEYGEN_LEANVM_DESCRIBE");
 pub const LEANVM_COMMIT: &str = env!("PQKEYGEN_LEANVM_COMMIT");
-pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST: &str = "manifest.json";
+/// The folder of the key files, EthStaker's name.
+pub const KEYS_DIR: &str = "validator_keys";
+const LOCK: &str = "manifest.json.lock";
+const WRITING: &str = "manifest.json.writing";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -84,8 +110,13 @@ pub enum Error {
     Io(#[from] crate::ckpt::Error),
     #[error("{0}: {1}")]
     Read(String, std::io::Error),
-    #[error("bundle check: {0}")]
+    #[error("file check: {0}")]
     Check(String),
+    /// The directory is not in a state the tool may write to or sign from.
+    #[error("{0}")]
+    Folder(String),
+    #[error(transparent)]
+    Protection(#[from] protection::Error),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -96,62 +127,63 @@ pub struct FileInfo {
     pub sha256: String,
 }
 
+/// `manifest.json`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
     pub manifest_version: u32,
     pub tool: String,
-    pub tool_version: String,
+    /// The finished keys, by path.
+    pub keys: Vec<KeyEntry>,
+}
+
+/// One finished key. File names are relative to `validator_keys`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct KeyEntry {
     pub path: String,
     pub chain_id: u32,
     pub role: u32,
     pub account: u32,
-    /// The mnemonic's BIP-39 word list (`english`, `japanese`, ...), or `none` for a key from raw test seeds. A
-    /// mnemonic valid in more than one list, with none named, records each joined with `|`
-    /// (`chinese_simplified|chinese_traditional`). `english` in manifests written before other lists were accepted.
-    #[serde(default = "english")]
-    pub mnemonic_language: String,
+    /// The `<time>` in the names of the key's files.
+    pub time: u64,
+    /// leanXMSS public key, `P | root`, hex.
+    pub pubkey: String,
+    pub vrf_root: String,
     pub b: u32,
     /// `b < 32`: a key over leaf indices `0..2^b` only, not the ERC-8519 full key.
     pub pruned: bool,
     pub leaf_indices: [u32; 2],
     pub vrf_slots: [u32; 2],
-    /// leanXMSS public key, `P | root`, hex.
-    pub pubkey: String,
-    pub vrf_root: String,
-    pub xmss_cache: FileInfo,
-    pub vrf_cache: FileInfo,
+    /// `None` with `--no-keystore`.
     pub keystore: Option<String>,
+    /// The EIP-8559 file. `None` until there is one: `generate` writes it when it knows the chain's genesis validators
+    /// root, else `register` does. No hash, because the file changes with every signature.
+    pub signing_protection: Option<String>,
+    /// The leanXMSS nodes, in exactly one of two formats: `treecache` for full keys, else `xmss_cache`.
     pub treecache: Option<FileInfo>,
+    pub xmss_cache: Option<FileInfo>,
+    pub vrf_cache: FileInfo,
+    /// The mnemonic's BIP-39 word list (`english`, `japanese`, ...), or `none` for a key from raw test seeds. A
+    /// mnemonic valid in more than one list, with none named, records each joined with `|`
+    /// (`chinese_simplified|chinese_traditional`).
+    pub mnemonic_language: String,
+    pub tool_version: String,
     pub leanvm_describe: String,
     pub leanvm_commit: String,
     pub backend: String,
-    /// `--vrf` as given: `cpu`, `gpu` or `auto`. Absent from manifests written before the flag.
-    #[serde(default)]
+    /// `--vrf` as given: `cpu`, `gpu` or `auto`.
     pub vrf_choice: String,
     /// Where the leanVRF tree was built: `cpu` or the backend.
     pub vrf_backend: String,
-    /// The passes. [`Manifest::from_json`] fills it for manifests written before it, from `second_pass`.
-    #[serde(default)]
     pub passes: PassesRecord,
-    /// The second pass of manifests written before `passes`; read only, never written.
-    #[serde(default, skip_serializing)]
-    pub second_pass: Option<LegacySecondPass>,
-    /// ECC memory as EDAC showed it while the key was built: `present` or `unknown` (`absent` in manifests written
-    /// before the two were merged). Empty in older manifests.
-    #[serde(default)]
+    /// ECC memory as EDAC showed it while the key was built: `present` or `unknown`.
     pub ecc: String,
     /// EDAC's corrected and uncorrected error counts since boot, summed over the memory controllers.
-    #[serde(default)]
     pub ecc_corrected: Option<u64>,
-    #[serde(default)]
     pub ecc_uncorrected: Option<u64>,
     /// The machine showed no ECC memory and the operator was warned about it.
-    #[serde(default)]
     pub ecc_warning: bool,
     /// How far EDAC's counts rose while this key was built.
-    #[serde(default)]
     pub ecc_corrected_during: Option<u64>,
-    #[serde(default)]
     pub ecc_uncorrected_during: Option<u64>,
     pub verification: VerificationRecord,
     pub report: ReportRecord,
@@ -160,7 +192,6 @@ pub struct Manifest {
 
 /// The passes, as stored.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub struct PassesRecord {
     /// Builds of every cached node.
     pub passes: u32,
@@ -178,74 +209,133 @@ pub struct PassesRecord {
     pub single_pass_accepted_by: Option<String>,
 }
 
-/// The `second_pass` block of manifests written before `--passes`.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(default)]
-pub struct LegacySecondPass {
-    pub on: bool,
-    pub chosen_by: String,
-    pub xmss_nodes_compared: u64,
-    pub vrf_nodes_compared: u64,
-    pub mismatches: Vec<LegacyMismatch>,
-    pub warning: Option<String>,
-    pub off_accepted_by: Option<String>,
+/// The file names of one key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Names {
+    key: String,
+    time: u64,
 }
 
-/// A 2-of-3 mismatch of the old second pass: `wrong` is the outvoted build, `first`, `second` or `third`.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(default)]
-pub struct LegacyMismatch {
-    pub tree: String,
-    pub unit: u64,
-    pub node: u64,
-    pub wrong: String,
-    pub bits: u32,
+/// `m_5326_3600_<chain id>_<role>_<index>`.
+fn key_name(path: &Path) -> String {
+    path.to_string().replace('/', "_")
 }
 
-fn english() -> String {
-    MnemonicLanguage::English.name().into()
+impl Names {
+    pub fn new(path: &Path, time: u64) -> Self {
+        Self { key: key_name(path), time }
+    }
+    pub fn keystore(&self) -> String {
+        format!("keystore-{}-{}.json", self.key, self.time)
+    }
+    pub fn treecache(&self) -> String {
+        format!("keystore-{}-{}.treecache", self.key, self.time)
+    }
+    pub fn vrfcache(&self) -> String {
+        format!("keystore-{}-{}.vrfcache", self.key, self.time)
+    }
+    pub fn xmsscache(&self) -> String {
+        format!("keystore-{}-{}.xmsscache", self.key, self.time)
+    }
+    pub fn signing_protection(&self) -> String {
+        format!("signing_protection-{}-{}.json", self.key, self.time)
+    }
+    fn all(&self) -> [String; 5] {
+        [self.keystore(), self.treecache(), self.vrfcache(), self.xmsscache(), self.signing_protection()]
+    }
+}
+
+impl KeyEntry {
+    pub fn key_path(&self) -> Result<Path, Error> {
+        let role = match self.role {
+            0 => Role::Validator,
+            1 => Role::Builder,
+            r => return Err(Error::Folder(format!("role {r}"))),
+        };
+        Path::new(self.chain_id, role, self.account).map_err(|e| Error::Folder(e.to_string()))
+    }
+
+    /// The names of the key's files. The entry has passed [`Manifest::from_json`] or comes from [`write_key`].
+    pub fn names(&self) -> Names {
+        Names { key: self.path.replace('/', "_"), time: self.time }
+    }
+
+    /// The file with the leanXMSS nodes.
+    pub fn nodes(&self) -> &FileInfo {
+        self.treecache.as_ref().or(self.xmss_cache.as_ref()).expect("one of the two")
+    }
+
+    /// The public files: the nodes and the VRF cache.
+    pub fn caches(&self) -> [&FileInfo; 2] {
+        [self.nodes(), &self.vrf_cache]
+    }
+
+    /// Checks what the rest of the tool takes for granted, above all that every file name is the one the path and time
+    /// give: a manifest must not send a read or a write to another file.
+    fn check(&self) -> Result<(), String> {
+        let path = self.key_path().map_err(|e| e.to_string())?;
+        if path.to_string() != self.path {
+            return Err(format!("{}: chain_id, role and account give {path}", self.path));
+        }
+        let names = Names::new(&path, self.time);
+        let named = |f: &Option<FileInfo>, want: String| f.as_ref().is_none_or(|f| f.file == want);
+        let same = |f: &Option<String>, want: String| f.as_ref().is_none_or(|f| *f == want);
+        let good = same(&self.keystore, names.keystore())
+            && same(&self.signing_protection, names.signing_protection())
+            && named(&self.treecache, names.treecache())
+            && named(&self.xmss_cache, names.xmsscache())
+            && self.vrf_cache.file == names.vrfcache();
+        if !good {
+            return Err(format!("{}: a file name does not fit the path and time", self.path));
+        }
+        if self.treecache.is_some() == self.xmss_cache.is_some() {
+            return Err(format!("{}: want one of treecache and xmss_cache", self.path));
+        }
+        for (what, h) in [("pubkey", &self.pubkey), ("vrf_root", &self.vrf_root)] {
+            if hex::decode_array::<40>(h).is_none() {
+                return Err(format!("{}: {what} is not 40 bytes of hex", self.path));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self { manifest_version: MANIFEST_VERSION, tool: "pqkeygen".into(), keys: Vec::new() }
+    }
 }
 
 impl Manifest {
-    /// Parses a manifest. One written before `passes` gets it from its `second_pass` block: on is 2 passes, off is
-    /// 1; with no block at all (before the second pass existed) 1 pass, chosen by nothing.
-    pub fn from_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let mut m: Manifest = serde_json::from_slice(bytes)?;
-        if m.passes.passes == 0 {
-            m.passes = match m.second_pass.take() {
-                Some(sp) => PassesRecord {
-                    passes: if sp.on { 2 } else { 1 },
-                    chosen_by: sp.chosen_by,
-                    xmss_nodes_compared: sp.xmss_nodes_compared,
-                    vrf_nodes_compared: sp.vrf_nodes_compared,
-                    mismatches: sp
-                        .mismatches
-                        .into_iter()
-                        .map(|x| Mismatch {
-                            tree: x.tree,
-                            unit: x.unit,
-                            node: x.node,
-                            builds: 3,
-                            kept: String::new(),
-                            outvoted: vec![Outvoted {
-                                build: match x.wrong.as_str() {
-                                    "first" => 1,
-                                    "second" => 2,
-                                    _ => 3,
-                                },
-                                value: String::new(),
-                                bits: x.bits,
-                            }],
-                        })
-                        .collect(),
-                    extra_builds: 0,
-                    warning: sp.warning,
-                    single_pass_accepted_by: sp.off_accepted_by,
-                },
-                None => PassesRecord { passes: 1, ..PassesRecord::default() },
-            };
+    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        let m: Manifest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if m.manifest_version != MANIFEST_VERSION {
+            return Err(format!("manifest_version {}, want {MANIFEST_VERSION}", m.manifest_version));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for k in &m.keys {
+            k.check()?;
+            if !seen.insert(&k.path) {
+                return Err(format!("{} is listed twice", k.path));
+            }
         }
         Ok(m)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("a manifest serializes")
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&KeyEntry> {
+        let p = path.to_string();
+        self.keys.iter().find(|k| k.path == p)
+    }
+
+    /// Adds the entry, or replaces the one of the same path.
+    pub fn put(&mut self, entry: KeyEntry) {
+        self.keys.retain(|k| k.path != entry.path);
+        self.keys.push(entry);
+        self.keys.sort_by_key(|k| (k.chain_id, k.role, k.account));
     }
 }
 
@@ -305,80 +395,568 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(&Sha256::digest(bytes))
 }
 
-pub fn validator_dir(out: &FsPath, path: &Path) -> PathBuf {
-    out.join(path.to_string().replace('/', "_"))
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The ERC-8519 tree cache of a full key's leanVM cache: version 1, level 10, the `2^22` nodes. `None` for a
 /// pruned key, whose nodes are not the full tree's.
 pub fn erc8519_tree_cache(xmss_cache: &[u8]) -> Option<Vec<u8>> {
-    let full = xmss_cache.len() == 8 + (20 << 22) && xmss_cache[..8] == [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
-    full.then(|| [&[1u8, 10][..], &xmss_cache[8..]].concat())
+    let full = xmss_cache.len() == 8 + (20 << 22) && xmss_cache[..8] == FULL_RANGE;
+    full.then(|| [&TREE_CACHE_HEADER[..], &xmss_cache[8..]].concat())
 }
 
-/// The manifest, if the validator is done.
-pub fn done(out: &FsPath, path: &Path) -> Option<Manifest> {
-    let bytes = std::fs::read(validator_dir(out, path).join("manifest.json")).ok()?;
-    Manifest::from_json(&bytes).ok()
+/// The leanVM cache of a full key's ERC-8519 tree cache, the reverse of [`erc8519_tree_cache`]. `None` for any other
+/// version, level or length.
+pub fn leanvm_cache(tree_cache: &[u8]) -> Option<Vec<u8>> {
+    let good = tree_cache.len() == 2 + (20 << 22) && tree_cache[..2] == TREE_CACHE_HEADER;
+    good.then(|| [&FULL_RANGE[..], &tree_cache[2..]].concat())
 }
 
-/// Writes the bundle, then the manifest. Returns the validator's directory.
-pub fn write_bundle(
-    out: &FsPath,
-    spec: &KeySpec,
-    key: &KeyOutput,
-    keystore: Option<&Keystore>,
-    treecache: bool,
-    backend: &pqkeygen_backend::BackendInfo,
-    run: &RunNotes,
-) -> Result<PathBuf, Error> {
-    create_private_dir(out)?;
-    let dir = validator_dir(out, &spec.path);
-    create_private_dir(&dir)?;
-    let file = |name: &str, format: &str, bytes: &[u8]| -> Result<FileInfo, Error> {
-        write_private(&dir.join(name), bytes)?;
-        Ok(FileInfo { file: name.into(), format: format.into(), bytes: bytes.len() as u64, sha256: sha256_hex(bytes) })
+/// LE32 first leaf 0, LE32 last leaf 2^32 - 1.
+const FULL_RANGE: [u8; 8] = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+const TREE_CACHE_HEADER: [u8; 2] = [1, 10];
+
+fn io(path: &FsPath) -> impl FnOnce(std::io::Error) -> Error + '_ {
+    move |e| Error::Read(path.display().to_string(), e)
+}
+
+fn sync_dir(dir: &FsPath) -> Result<(), Error> {
+    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
+}
+
+fn exists(path: &FsPath) -> Result<bool, Error> {
+    fs::symlink_metadata(path).map(|_| true).or_else(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(io(path)(e)),
+    })
+}
+
+/// The names in `dir`, sorted; none if there is no such directory.
+fn names_in(dir: &FsPath) -> Result<Vec<String>, Error> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r.map_err(io(dir))?,
     };
-    let xmss_cache =
-        file("xmss.cache", "leanvm-0.25 leanXMSS cache: LE32 first | LE32 last | level-10 nodes", &key.xmss_cache)?;
-    let vrf_cache =
-        file("vrf.cache", "leanvm-0.25 leanVRF cache: LE32 first | LE32 last | cached nodes", &key.vrf_cache)?;
-    let keystore_name = match keystore {
-        Some(ks) => {
-            write_private(&dir.join("keystore.json"), ks.to_json().as_bytes())?;
-            Some("keystore.json".to_string())
+    let mut v = Vec::new();
+    for e in entries {
+        v.push(e.map_err(io(dir))?.file_name().to_string_lossy().into_owned());
+    }
+    v.sort();
+    Ok(v)
+}
+
+/// The key files in `validator_keys` that belong to `key`, or to any leanXMSS key. Lock files, temporary files and
+/// EthStaker's BLS keystores are not key files here.
+fn key_files(out: &FsPath, key: Option<&str>) -> Result<Vec<String>, Error> {
+    let start = key.map_or_else(|| "m_5326_3600_".to_string(), |k| format!("{k}-"));
+    let mut v = names_in(&out.join(KEYS_DIR))?;
+    v.retain(|n| {
+        let rest = n.strip_prefix("keystore-").or_else(|| n.strip_prefix("signing_protection-"));
+        rest.is_some_and(|r| r.starts_with(&start))
+            && [".json", ".treecache", ".vrfcache", ".xmsscache"].iter().any(|x| n.ends_with(x))
+    });
+    Ok(v)
+}
+
+/// Refuses a directory with the structure pqkeygen had before `validator_keys`.
+pub fn check_layout(out: &FsPath) -> Result<(), Error> {
+    // The station's sticks had the key folders under keys/.
+    for dir in [out.to_path_buf(), out.join("keys")] {
+        if let Some(n) = names_in(&dir)?.iter().find(|n| n.starts_with("m_5326_3600_")) {
+            return Err(Error::Folder(format!(
+                "{} is a key folder of an older pqkeygen, which this version does not read. Nothing was changed. Use \
+                 another directory or USB stick",
+                dir.join(n).display()
+            )));
         }
-        None => None,
+    }
+    Ok(())
+}
+
+/// The key a process was writing: [`write_key`] makes the note before the key's first file and removes it after the
+/// manifest has the key.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Writing {
+    path: String,
+    time: u64,
+}
+
+fn read_writing(out: &FsPath) -> Result<Option<Writing>, Error> {
+    let file = out.join(WRITING);
+    match fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(&file)(e)),
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| Error::Folder(format!("{} is damaged: {e}. Nothing was changed", file.display()))),
+    }
+}
+
+/// Reads the manifest. No manifest is an empty one in a directory without keys. If key files are there, it was lost,
+/// and that is an error, as is a manifest that does not parse. Used-leaf files alone are no error: `register
+/// --from-mnemonic` writes them without a key, and an operator can put one there before a rebuild.
+pub fn read_manifest(out: &FsPath) -> Result<Manifest, Error> {
+    check_layout(out)?;
+    let file = out.join(MANIFEST);
+    match fs::read(&file) {
+        Ok(b) => Manifest::from_json(&b).map_err(|e| {
+            Error::Folder(format!(
+                "{} is damaged: {e}. It says which keys are finished, so nothing was changed. Put back a good copy \
+                 (the station's PUBLIC USB has one), or use another directory",
+                file.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cut = read_writing(out)?.map(|w| Names { key: w.path.replace('/', "_"), time: w.time }.all());
+            let mut lost = key_files(out, None)?;
+            lost.retain(|n| n.starts_with("keystore-") && !cut.as_ref().is_some_and(|c| c.contains(n)));
+            match lost.first() {
+                None => Ok(Manifest::default()),
+                Some(n) => Err(Error::Folder(format!(
+                    "{} is missing, but {KEYS_DIR} has key files ({n}). Nothing was changed. Put the manifest back, \
+                     or use another directory",
+                    file.display()
+                ))),
+            }
+        }
+        Err(e) => Err(io(&file)(e)),
+    }
+}
+
+/// Writes the manifest: a new file, synced, renamed over the old one, then the directory synced.
+fn write_manifest(out: &FsPath, m: &Manifest, step: &dyn Fn(&str)) -> Result<(), Error> {
+    let file = out.join(MANIFEST);
+    let tmp = out.join(format!("{MANIFEST}.tmp"));
+    let mut f = private_file().write(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
+    f.write_all(m.to_json().as_bytes()).and_then(|_| f.sync_all()).map_err(io(&tmp))?;
+    step("manifest written");
+    fs::rename(&tmp, &file).map_err(io(&file))?;
+    step("manifest renamed");
+    sync_dir(out)
+}
+
+fn private_file() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
+    // A link planted at the path is not followed.
+    o.create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    o
+}
+
+/// Holds `manifest.json.lock` until dropped; waits for another process that holds it. The file is never removed.
+pub struct Lock {
+    _file: fs::File,
+}
+
+impl Lock {
+    pub fn acquire(out: &FsPath) -> Result<Self, Error> {
+        create_private_dir(out)?;
+        let file = out.join(LOCK);
+        let f = private_file().read(true).write(true).open(&file).map_err(io(&file))?;
+        f.lock().map_err(io(&file))?;
+        Ok(Self { _file: f })
+    }
+}
+
+/// What the directory has for one key.
+#[derive(Clone, Debug)]
+pub enum Found {
+    /// A finished key.
+    Done(Box<KeyEntry>),
+    /// Only a used-leaf file with this time in its name.
+    History(u64),
+    /// Files with this time that a cut run left.
+    Cut(u64),
+    Nothing,
+}
+
+/// Finds a key's files. Fails on files that neither the manifest nor the note of a cut run explains, so also on a second
+/// used-leaf file: which of two is right cannot be known here.
+pub fn find(out: &FsPath, manifest: &Manifest, path: &Path) -> Result<Found, Error> {
+    let files = key_files(out, Some(&key_name(path)))?;
+    let keys_dir = out.join(KEYS_DIR);
+    let extra = |time: u64| {
+        let known = Names::new(path, time).all();
+        let extra: Vec<&str> = files.iter().filter(|f| !known.contains(f)).map(String::as_str).collect();
+        if extra.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Folder(format!(
+            "{path}: the names of this key's files in {} end in -{time}, but there is also {}. Nothing was changed. A \
+             key has exactly one signing_protection file: find out which one lists all the leaves the key has used, \
+             keep it under the name {}, and move the other files away",
+            keys_dir.display(),
+            extra.join(", "),
+            Names::new(path, time).signing_protection()
+        )))
     };
-    let treecache = match treecache.then(|| erc8519_tree_cache(&key.xmss_cache)).flatten() {
-        Some(tc) => Some(file("keystore.treecache", "ERC-8519 tree cache: version 1 | level 10 | nodes", &tc)?),
-        None => None,
+    if let Some(e) = manifest.get(path) {
+        extra(e.time)?;
+        return Ok(Found::Done(Box::new(e.clone())));
+    }
+    if let Some(w) = read_writing(out)?.filter(|w| w.path == path.to_string()) {
+        extra(w.time)?;
+        return Ok(Found::Cut(w.time));
+    }
+    match files.as_slice() {
+        [] => return Ok(Found::Nothing),
+        [one] => {
+            let time = one.rsplit_once('-').and_then(|(_, t)| t.strip_suffix(".json")).and_then(|t| t.parse().ok());
+            if let Some(t) = time.filter(|&t| Names::new(path, t).signing_protection() == *one) {
+                return Ok(Found::History(t));
+            }
+        }
+        _ => {}
+    }
+    Err(Error::Folder(format!(
+        "{path}: {MANIFEST} does not list this key, but {} has files of it: {}. Nothing was changed. Move them away, or \
+         use another directory",
+        keys_dir.display(),
+        files.join(", ")
+    )))
+}
+
+/// Fails if the manifest names a used-leaf file for the key and it is gone. A new, empty one would forget leaves.
+pub fn check_history(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
+    if let Some(name) = &e.signing_protection
+        && !exists(&out.join(KEYS_DIR).join(name))?
+    {
+        return Err(Error::Folder(format!(
+            "{}: {} is missing. It lists the leaves this key has used. Put your latest copy back under that name. \
+             Nothing was changed or signed",
+            e.path,
+            out.join(KEYS_DIR).join(name).display()
+        )));
+    }
+    Ok(())
+}
+
+/// The key files in `validator_keys` that the manifest does not list, without those of a cut run.
+pub fn unlisted(out: &FsPath, manifest: &Manifest) -> Result<Vec<String>, Error> {
+    let mut known: std::collections::BTreeSet<String> = manifest.keys.iter().flat_map(|k| k.names().all()).collect();
+    if let Some(w) = read_writing(out)? {
+        known.extend(Names { key: w.path.replace('/', "_"), time: w.time }.all());
+    }
+    let mut v = key_files(out, None)?;
+    v.retain(|n| !known.contains(n));
+    Ok(v)
+}
+
+/// The entry of a finished key.
+pub fn done(out: &FsPath, path: &Path) -> Result<Option<KeyEntry>, Error> {
+    Ok(read_manifest(out)?.get(path).cloned())
+}
+
+/// The public parameter `P` of the key of `path` and `b` under a BIP-39 seed: the first 20 bytes of its public key. It
+/// comes from the seed and the leaf range alone, so it needs no build.
+pub fn public_param(seed: &[u8], path: &Path, b: u32) -> Result<[u8; 20], Error> {
+    let account_seed = derive::account_seed(seed, path).map_err(|e| Error::Folder(e.to_string()))?;
+    let job = XmssJob::new(&KeySeeds::from_account_seed(&account_seed).xmss, b);
+    Ok(*job.ok_or_else(|| Error::Folder(format!("{path}: b = {b}")))?.public_param())
+}
+
+/// Fails unless every finished key of the manifest comes from the BIP-39 seed `seed`. Two mnemonics have the same paths,
+/// so in one directory a key of the second would pass for one of the first.
+fn one_mnemonic(out: &FsPath, manifest: &Manifest, seed: &[u8]) -> Result<(), Error> {
+    for e in &manifest.keys {
+        if !e.pubkey.starts_with(&hex::encode(&public_param(seed, &e.key_path()?, e.b)?)) {
+            return Err(Error::Folder(format!(
+                "{} has keys of another mnemonic: its key {} (pubkey {}) is not the one that this mnemonic and passphrase \
+                 give. Nothing was changed. Use another --out folder for another mnemonic. If it should be the same \
+                 mnemonic, check the BIP-39 passphrase: a wrong one looks the same as another mnemonic",
+                out.display(),
+                e.path,
+                e.pubkey
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks, before a run writes or builds anything, that the keys in the directory come from its BIP-39 seed
+/// (mnemonic and passphrase), and that each keystore has the public key the manifest gives it. [`write_key`] checks the
+/// seed again.
+pub fn check_mnemonic(out: &FsPath, seed: &[u8]) -> Result<(), Error> {
+    check_layout(out)?;
+    if !exists(out)? {
+        return Ok(());
+    }
+    let _lock = Lock::acquire(out)?;
+    let manifest = read_manifest(out)?;
+    one_mnemonic(out, &manifest, seed)?;
+    for e in &manifest.keys {
+        let Some(name) = &e.keystore else { continue };
+        let file = out.join(KEYS_DIR).join(name);
+        if !exists(&file)? {
+            continue; // before_build reports it if the run asks for this key
+        }
+        let json = fs::read_to_string(&file).map_err(io(&file))?;
+        let ks = Keystore::from_json(&json).map_err(|e| Error::Folder(format!("{}: {e}", file.display())))?;
+        if ks.pubkey != e.pubkey {
+            return Err(Error::Folder(format!(
+                "{} has the public key {}, but {MANIFEST} has {} for it. Nothing was changed",
+                file.display(),
+                ks.pubkey,
+                e.pubkey
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the directory before a key is built, so that hours of work do not end at [`write_key`]. Returns the entry of
+/// a finished key, `None` for one to build. `p` is the public parameter of the key to be built, if known by now: with
+/// `force` the finished key must have it, and so must a used-leaf file that waits for its key.
+pub fn before_build(
+    out: &FsPath,
+    path: &Path,
+    force: bool,
+    gvr: Option<&[u8; 32]>,
+    p: Option<&[u8; 20]>,
+) -> Result<Option<KeyEntry>, Error> {
+    check_layout(out)?;
+    if !exists(out)? {
+        return Ok(None);
+    }
+    let _lock = Lock::acquire(out)?;
+    let manifest = read_manifest(out)?;
+    remove_note(out, &manifest)?;
+    match find(out, &manifest, path)? {
+        Found::Done(e) => {
+            check_history(out, &e)?;
+            if force {
+                if p.is_some_and(|p| !e.pubkey.starts_with(&hex::encode(p))) {
+                    return Err(another_key(path, &e.pubkey));
+                }
+                return Ok(None);
+            }
+            let mut names: Vec<&String> = e.caches().iter().map(|f| &f.file).collect();
+            names.extend(&e.keystore);
+            for n in names {
+                if !exists(&out.join(KEYS_DIR).join(n))? {
+                    return Err(Error::Folder(format!(
+                        "{path}: {MANIFEST} lists {n}, but the file is missing. Put it back, or build the key again \
+                         with --force"
+                    )));
+                }
+            }
+            Ok(Some(*e))
+        }
+        Found::History(time) => {
+            let h = read_history(out, path, time, gvr)?;
+            if p.is_some_and(|p| !h.pubkeys().iter().any(|k| k.starts_with(p))) {
+                return Err(foreign_history(out, path, time));
+            }
+            Ok(None)
+        }
+        Found::Cut(_) | Found::Nothing => Ok(None),
+    }
+}
+
+fn another_key(path: &Path, pubkey: &str) -> Error {
+    Error::Folder(format!(
+        "{path}: this run gives another key than the one in the manifest (pubkey {pubkey}). Another --b, or one of the \
+         two builds had a fault. Nothing was changed. Use another directory for the new key"
+    ))
+}
+
+fn foreign_history(out: &FsPath, path: &Path, time: u64) -> Error {
+    let name = Names::new(path, time).signing_protection();
+    Error::Folder(format!(
+        "{path}: {} is not the used-leaf file of the key this run builds. Nothing was changed. Move it away, or use \
+         the mnemonic it belongs to",
+        out.join(KEYS_DIR).join(name).display()
+    ))
+}
+
+fn read_history(out: &FsPath, path: &Path, time: u64, gvr: Option<&[u8; 32]>) -> Result<Interchange, Error> {
+    let name = Names::new(path, time).signing_protection();
+    let file = out.join(KEYS_DIR).join(&name);
+    let gvr = gvr.ok_or_else(|| {
+        Error::Folder(format!("{path}: pass --genesis-validators-root to go on with {}", file.display()))
+    })?;
+    protection::read(&file, gvr)?.ok_or_else(|| Error::Folder(format!("{} is gone", file.display())))
+}
+
+/// A built key and how to store it.
+pub struct NewKey<'a> {
+    pub spec: &'a KeySpec,
+    pub key: &'a KeyOutput,
+    pub keystore: Option<&'a Keystore>,
+    /// Store a full key's nodes as `.treecache`; else, and for a pruned key, as `.xmsscache`.
+    pub treecache: bool,
+    /// The chain's genesis validators root, for the key's empty EIP-8559 file. `None` writes no such file.
+    pub gvr: Option<&'a [u8; 32]>,
+    pub backend: &'a pqkeygen_backend::BackendInfo,
+    pub run: &'a RunNotes,
+    /// Write a finished key again.
+    pub force: bool,
+    /// The BIP-39 seed, which every other key in the directory must come from too. `None` for raw test seeds.
+    pub seed: Option<&'a [u8]>,
+}
+
+pub enum Written {
+    New(KeyEntry),
+    /// Another process finished this key first. Nothing was written.
+    Already(KeyEntry),
+}
+
+/// Stores a key: the note, every file, all read back, then the manifest. The lock is held from start to end. `step`
+/// hears the name of each step as it is done; the tests kill the process there.
+///
+/// With `force`, a finished key keeps its time, so its files are replaced under their names and its used-leaf file
+/// stays the only one. That file is never touched. The key must be the same; each file is replaced whole, so a cut
+/// leaves files that fit together.
+pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Written, Error> {
+    let NewKey { spec, key, run, .. } = *new;
+    let path = &spec.path;
+    let _lock = Lock::acquire(out)?;
+    let keys_dir = out.join(KEYS_DIR);
+    create_private_dir(&keys_dir)?;
+    let mut manifest = read_manifest(out)?;
+    if let Some(seed) = new.seed {
+        // Another process may have written keys since the run started.
+        one_mnemonic(out, &manifest, seed)?;
+    }
+    let found = find(out, &manifest, path)?;
+    let time = match &found {
+        Found::Done(e) => e.time,
+        Found::History(t) | Found::Cut(t) => *t,
+        Found::Nothing => run.time,
     };
-    let m = Manifest {
-        manifest_version: MANIFEST_VERSION,
-        tool: "pqkeygen".into(),
-        tool_version: env!("CARGO_PKG_VERSION").into(),
-        path: spec.path.to_string(),
-        chain_id: spec.path.chain_id,
-        role: spec.path.role as u32,
-        account: spec.path.account,
-        mnemonic_language: match run.mnemonic_languages.as_slice() {
-            [] => "none".into(),
-            ls => ls.iter().map(|l| l.name()).collect::<Vec<_>>().join("|"),
-        },
+    let names = Names::new(path, time);
+    let at = |name: &str| keys_dir.join(name);
+    let history = at(&names.signing_protection());
+    let mut old = None;
+    let mut write_history = new.gvr.is_some();
+    match found {
+        Found::Done(e) if !new.force => return Ok(Written::Already(*e)),
+        Found::Done(e) => {
+            check_history(out, &e)?;
+            if e.pubkey != hex::encode(&key.pubkey) || e.vrf_root != hex::encode(&key.vrf_root) {
+                return Err(another_key(path, &e.pubkey));
+            }
+            write_history &= !exists(&history)?;
+            old = Some(*e);
+        }
+        Found::History(_) => {
+            if !read_history(out, path, time, new.gvr)?.pubkeys().contains(&key.pubkey) {
+                return Err(foreign_history(out, path, time));
+            }
+            write_history = false;
+        }
+        Found::Cut(_) => {
+            if exists(&history)? {
+                let h = read_history(out, path, time, new.gvr)?;
+                if !h.is_unused() {
+                    return Err(Error::Folder(format!(
+                        "{path}: this key was never finished, but {} lists used leaves. Nothing was changed. If \
+                         {MANIFEST} was lost, put it back, or use another directory",
+                        history.display()
+                    )));
+                }
+                write_history = !h.pubkeys().contains(&key.pubkey);
+            }
+            // The rest was never finished. Temporary files go too.
+            let start = [format!("keystore-{}-{time}.", key_name(path)), format!("{}.tmp", names.signing_protection())];
+            for n in names_in(&keys_dir)?.iter().filter(|n| start.iter().any(|s| n.starts_with(s))) {
+                fs::remove_file(at(n)).map_err(io(&at(n)))?;
+            }
+        }
+        Found::Nothing => {}
+    }
+    if old.is_none() {
+        let note = Writing { path: path.to_string(), time };
+        write_private(&out.join(WRITING), &serde_json::to_vec(&note).expect("serializes"))?;
+        sync_dir(out)?;
+        step("note");
+    }
+
+    // The used-leaf file goes first: a keystore is never there without it.
+    if write_history {
+        let mut h = Interchange::new(*new.gvr.expect("checked"));
+        h.add_key(&key.pubkey);
+        if old.is_some() {
+            // The keystore has been there: another tool may be about to make this file.
+            let _lock = protection::Lock::acquire(&history)?;
+            if !exists(&history)? {
+                protection::write(&history, &h)?;
+            }
+        } else {
+            protection::write(&history, &h)?;
+        }
+    }
+    step("signing_protection");
+    let mut written: Vec<(String, String)> = Vec::new();
+    let mut put = |name: String, format: &str, bytes: &[u8]| -> Result<FileInfo, Error> {
+        write_private(&at(&name), bytes)?;
+        let sha256 = sha256_hex(bytes);
+        written.push((name.clone(), sha256.clone()));
+        Ok(FileInfo { file: name, format: format.into(), bytes: bytes.len() as u64, sha256 })
+    };
+    let vrf_cache =
+        put(names.vrfcache(), "leanvm-0.25 leanVRF cache: LE32 first | LE32 last | cached nodes", &key.vrf_cache)?;
+    step("vrfcache");
+    let tree = new.treecache.then(|| erc8519_tree_cache(&key.xmss_cache)).flatten();
+    let (treecache, xmss_cache) = match tree {
+        Some(tc) => {
+            if leanvm_cache(&tc).as_ref() != Some(&key.xmss_cache) {
+                return Err(Error::Check(format!("{path}: the .treecache does not give the nodes back")));
+            }
+            (Some(put(names.treecache(), "ERC-8519 tree cache: version 1 | level 10 | nodes", &tc)?), None)
+        }
+        None => {
+            let format = "leanvm-0.25 leanXMSS cache: LE32 first | LE32 last | level-10 nodes";
+            (None, Some(put(names.xmsscache(), format, &key.xmss_cache)?))
+        }
+    };
+    step("nodes");
+    let keystore = match new.keystore {
+        Some(ks) => Some(put(names.keystore(), "", ks.to_json().as_bytes())?.file),
+        // --force without a keystore leaves the old one, which is of the same key.
+        None => old.as_ref().and_then(|e| e.keystore.clone()),
+    };
+    step("keystore");
+    sync_dir(&keys_dir)?;
+    for (name, sha256) in &written {
+        if sha256_hex(&fs::read(at(name)).map_err(io(&at(name)))?) != *sha256 {
+            return Err(Error::Check(format!("{name} reads back with other bytes")));
+        }
+    }
+    let has_history = exists(&history)?;
+    if has_history
+        && let Some(gvr) = new.gvr
+        && !protection::read(&history, gvr)?.is_some_and(|h| h.pubkeys().contains(&key.pubkey))
+    {
+        return Err(foreign_history(out, path, time));
+    }
+    step("read back");
+
+    let entry = KeyEntry {
+        path: path.to_string(),
+        chain_id: path.chain_id,
+        role: path.role as u32,
+        account: path.account,
+        time,
+        pubkey: hex::encode(&key.pubkey),
+        vrf_root: hex::encode(&key.vrf_root),
         b: spec.b,
         pruned: spec.b < 32,
         leaf_indices: [0, spec.last()],
         vrf_slots: [0, spec.last()],
-        pubkey: hex::encode(&key.pubkey),
-        vrf_root: hex::encode(&key.vrf_root),
+        keystore,
+        signing_protection: has_history.then(|| names.signing_protection()),
+        treecache,
         xmss_cache,
         vrf_cache,
-        keystore: keystore_name,
-        treecache,
+        mnemonic_language: match run.mnemonic_languages.as_slice() {
+            [] => "none".into(),
+            ls => ls.iter().map(|l| l.name()).collect::<Vec<_>>().join("|"),
+        },
+        tool_version: env!("CARGO_PKG_VERSION").into(),
         leanvm_describe: LEANVM_DESCRIBE.into(),
         leanvm_commit: LEANVM_COMMIT.into(),
-        backend: backend.to_string(),
+        backend: new.backend.to_string(),
         vrf_choice: key.report.vrf_choice.clone(),
         vrf_backend: key.report.vrf_backend.clone(),
         passes: PassesRecord {
@@ -391,7 +969,6 @@ pub fn write_bundle(
             warning: (key.report.passes == 1).then(|| single_pass_warning(&run.ecc)),
             single_pass_accepted_by: if key.report.passes == 1 { run.single_pass_accepted_by.clone() } else { None },
         },
-        second_pass: None,
         ecc: run.ecc.status.to_string(),
         ecc_corrected: run.ecc.corrected,
         ecc_uncorrected: run.ecc.uncorrected,
@@ -400,23 +977,82 @@ pub fn write_bundle(
         ecc_uncorrected_during: key.report.ecc_uncorrected_during,
         verification: (&key.verification).into(),
         report: (&key.report).into(),
-        created_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        created_unix: unix_now(),
     };
-    let json = serde_json::to_string_pretty(&m).expect("a manifest serializes");
-    write_private(&dir.join("manifest.json"), json.as_bytes())?;
-    Ok(dir)
+    manifest.put(entry.clone());
+    write_manifest(out, &manifest, step)?;
+    if let Some(old) = old
+        && old.nodes().file != entry.nodes().file
+    {
+        // The same nodes in the other format, which the manifest no longer lists.
+        let f = at(&old.nodes().file);
+        if exists(&f)? {
+            fs::remove_file(&f).map_err(io(&f))?;
+        }
+    }
+    remove_note(out, &manifest)?;
+    Ok(Written::New(entry))
 }
 
-/// Re-reads the files the manifest lists and checks their size and SHA-256.
-pub fn check_bundle(dir: &FsPath, m: &Manifest) -> Result<(), Error> {
-    let mut files = vec![&m.xmss_cache, &m.vrf_cache];
-    files.extend(m.treecache.as_ref());
-    for f in files {
-        let path = dir.join(&f.file);
-        let bytes = std::fs::read(&path).map_err(|e| Error::Read(path.display().to_string(), e))?;
+/// Removes the note of a key that the manifest has. A cut just before that would leave it, and with the manifest lost
+/// later, it would make a finished key look like a cut one.
+fn remove_note(out: &FsPath, manifest: &Manifest) -> Result<(), Error> {
+    let note = out.join(WRITING);
+    if read_writing(out)?.is_some_and(|w| manifest.keys.iter().any(|k| k.path == w.path)) {
+        fs::remove_file(&note).map_err(io(&note))?;
+        sync_dir(out)?;
+    }
+    Ok(())
+}
+
+/// Records in the manifest that the key has a used-leaf file, so that a loss of the file is noticed. The caller holds
+/// the [`Lock`].
+pub fn record_history(out: &FsPath, path: &Path) -> Result<(), Error> {
+    let mut m = read_manifest(out)?;
+    remove_note(out, &m)?;
+    let Some(mut e) = m.get(path).cloned() else { return Ok(()) };
+    if e.signing_protection.is_none() {
+        e.signing_protection = Some(e.names().signing_protection());
+        m.put(e);
+        write_manifest(out, &m, &|_| {})?;
+    }
+    Ok(())
+}
+
+/// Re-reads the caches of a key and checks their size and SHA-256 against its entry.
+pub fn check_caches(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
+    for f in e.caches() {
+        let path = out.join(KEYS_DIR).join(&f.file);
+        let bytes = fs::read(&path).map_err(io(&path))?;
         if bytes.len() as u64 != f.bytes || sha256_hex(&bytes) != f.sha256 {
             return Err(Error::Check(format!("{} does not match the manifest", f.file)));
         }
     }
     Ok(())
+}
+
+/// Loads a finished key from its seeds and caches through leanVM, which checks the nodes against `pubkey` and the
+/// entry's VRF root. The caller vouches for `pubkey`: from a keystore, or from a test seed.
+pub fn load_key(
+    out: &FsPath,
+    e: &KeyEntry,
+    seeds: &KeySeeds,
+    pubkey: &[u8; 40],
+) -> Result<(LeanXmssExpandedSecretKey, VrfKey), Error> {
+    let read = |f: &FileInfo| {
+        let path = out.join(KEYS_DIR).join(&f.file);
+        fs::read(&path).map_err(io(&path))
+    };
+    let nodes = read(e.nodes())?;
+    let cache = if e.treecache.is_some() { leanvm_cache(&nodes) } else { Some(nodes) };
+    let sk = cache
+        .and_then(|c| {
+            LeanXmssExpandedSecretKey::from_cache_bytes(&seeds.xmss, &LeanXmssPublicKey::from_bytes(pubkey), &c)
+        })
+        .ok_or_else(|| Error::Check(format!("{} does not load under this seed and public key", e.nodes().file)))?;
+    let root: [u8; 40] = hex::decode_array(&e.vrf_root).ok_or_else(|| Error::Check("vrf_root".into()))?;
+    let vrf = VrfKey::from_cache_bytes(*seeds.vrf, &root, &read(&e.vrf_cache)?).ok_or_else(|| {
+        Error::Check(format!("{} does not load under this seed and the manifest's VRF root", e.vrf_cache.file))
+    })?;
+    Ok((sk, vrf))
 }
