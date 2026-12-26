@@ -1,5 +1,5 @@
-//! The key caches from disk, under a fixed test seed and public key: leanVM loads xmss.cache and vrf.cache only when
-//! they hold the bytes it wrote.
+//! The key caches from disk, under a fixed test seed and public key: leanVM loads a .xmsscache and a .vrfcache only
+//! when they hold the bytes it wrote. A .treecache becomes a leanVM cache only with the right header and length.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -9,6 +9,7 @@ use lean_vrf::{VrfKey, VrfValue};
 use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
 use libfuzzer_sys::fuzz_target;
 use pqkeygen_core::derive::KeySeeds;
+use pqkeygen_core::output::leanvm_cache;
 
 #[derive(Arbitrary, Debug)]
 struct Input {
@@ -55,4 +56,6 @@ fuzz_target!(|i: Input| {
         LeanXmssExpandedSecretKey::from_cache_bytes(&k.seeds.xmss, &k.pubkey, &b).is_some()
     };
     assert_eq!(loads, b == *genuine);
+    // No input here has the 80 MiB of a full key's nodes.
+    assert!(leanvm_cache(&b).is_none());
 });

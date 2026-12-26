@@ -115,9 +115,9 @@ gen() {
 show() {
   grep -E 'pass|ECC|WARNING|vrf |backend |error|stopped|VERIFICATION|mismatch' "$RUN/gen-$1.log" | grep -v '^ *-' | head -20
 }
-# field NAME KEY: a string field of account 0's manifest.
+# field NAME KEY: a string field of account 0 in the manifest, its only key.
 field() {
-  sed -n "s/^  \"$2\": \"\\(.*\\)\",*$/\\1/p" "$RUN/gen-$1/out/m_5326_3600_560048_0_0/manifest.json" 2>/dev/null
+  sed -n "s/^ *\"$2\": \"\\(.*\\)\",*$/\\1/p" "$RUN/gen-$1/out/manifest.json" 2>/dev/null
 }
 # expect NAME WHAT PATTERN: the run's log must contain PATTERN.
 expect() {
@@ -162,7 +162,7 @@ echo
 echo "--- cpu default (1 pass) without the accept flag, stdin not a terminal: must refuse and write nothing"
 gen cpu-refuse cpu; rc=$?
 show cpu-refuse
-if [ $rc -ne 0 ] && [ ! -e "$RUN/gen-cpu-refuse/out/m_5326_3600_560048_0_0/manifest.json" ]; then
+if [ $rc -ne 0 ] && [ ! -e "$RUN/gen-cpu-refuse/out" ]; then
   echo "  yes: refused (exit $rc), nothing written"; note "single pass refused without a terminal" 0
 else
   echo "  NO: exit $rc"; note "single pass refused without a terminal" 1

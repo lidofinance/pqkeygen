@@ -1,4 +1,4 @@
-//! The public bundle and manifest of one validator.
+//! The output directory: file names, the manifest and what `write_key` does with files that are there.
 
 use std::os::unix::fs::PermissionsExt;
 
@@ -6,8 +6,8 @@ use pqkeygen_backend::cpu::Cpu;
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{KeySeeds, MnemonicLanguage, Path};
 use pqkeygen_core::ecc::{Ecc, Status};
-use pqkeygen_core::keygen::{self, KeySpec, Options};
-use pqkeygen_core::output::{self, Manifest};
+use pqkeygen_core::keygen::{self, KeyOutput, KeySpec, Options, Report, Verification};
+use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, Manifest, Names, NewKey, RunNotes, Written};
 use pqkeygen_core::{hex, keystore};
 
 #[test]
@@ -20,10 +20,128 @@ fn erc8519_tree_cache_layout() {
     // A pruned key's cache is not the full tree's: no ERC tree cache for it.
     let pruned = [vec![0, 0, 0, 0, 0xff, 0xff, 0, 0], vec![7u8; 20 << 6]].concat();
     assert!(output::erc8519_tree_cache(&pruned).is_none());
+    // Back to leanVM's cache; another version, level or length gives nothing.
+    assert_eq!(output::leanvm_cache(&tc).unwrap(), cache);
+    for at in [0, 1] {
+        let mut bad = tc.clone();
+        bad[at] ^= 1;
+        assert!(output::leanvm_cache(&bad).is_none());
+    }
+    assert!(output::leanvm_cache(&tc[..tc.len() - 1]).is_none());
+}
+
+/// The names of EthStaker's `save_signing_keystore`, `cache_path` and `signing_protection_path` for the same path and
+/// time. ci/ethstaker-layout.py compares with the functions themselves.
+#[test]
+fn names_as_ethstaker_writes_them() {
+    let n = Names::new(&Path::validator(560048, 7).unwrap(), 1_798_300_000);
+    assert_eq!(n.keystore(), "keystore-m_5326_3600_560048_0_7-1798300000.json");
+    assert_eq!(n.treecache(), "keystore-m_5326_3600_560048_0_7-1798300000.treecache");
+    assert_eq!(n.signing_protection(), "signing_protection-m_5326_3600_560048_0_7-1798300000.json");
+    assert_eq!(n.vrfcache(), "keystore-m_5326_3600_560048_0_7-1798300000.vrfcache");
+    assert_eq!(n.xmsscache(), "keystore-m_5326_3600_560048_0_7-1798300000.xmsscache");
+}
+
+fn no_step(_: &str) {}
+
+fn write(
+    out: &std::path::Path,
+    spec: &KeySpec,
+    key: &KeyOutput,
+    ks: Option<&keystore::Keystore>,
+    run: &RunNotes,
+) -> KeyEntry {
+    let new = NewKey {
+        spec,
+        key,
+        keystore: ks,
+        treecache: true,
+        gvr: None,
+        backend: &cpu_info(),
+        run,
+        force: false,
+        seed: None,
+    };
+    match output::write_key(out, &new, &no_step).unwrap() {
+        Written::New(e) => e,
+        Written::Already(_) => panic!("already there"),
+    }
+}
+
+/// A full key with made-up nodes, which `write_key` does not look into: the nodes go to the .treecache alone, or with
+/// --no-treecache to the .xmsscache alone, and `--force` changes from one to the other.
+#[test]
+fn a_full_key_stores_its_nodes_once() {
+    let root = std::env::temp_dir().join(format!("pqkeygen-nodes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let key = KeyOutput {
+        pubkey: [5; 40],
+        vrf_root: [6; 40],
+        xmss_cache: [vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff], vec![7u8; 20 << 22]].concat(),
+        vrf_cache: vec![8; 100],
+        verification: Verification::default(),
+        report: Report { passes: 2, ..Report::default() },
+    };
+    let spec = KeySpec { path: Path::validator(560048, 0).unwrap(), b: 32 };
+    let ecc = Ecc { status: Status::Unknown, controllers: vec![], corrected: None, uncorrected: None };
+    let run = RunNotes { time: 100, ecc, single_pass_accepted_by: None, mnemonic_languages: vec![] };
+    let later = RunNotes { time: 200, ..run.clone() };
+    let store = |treecache, force, run| {
+        let new = NewKey {
+            spec: &spec,
+            key: &key,
+            keystore: None,
+            treecache,
+            gvr: None,
+            backend: &cpu_info(),
+            run,
+            force,
+            seed: None,
+        };
+        output::write_key(&root, &new, &no_step).unwrap()
+    };
+    let caches = || {
+        let mut v: Vec<String> = std::fs::read_dir(root.join(KEYS_DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    let n = Names::new(&spec.path, 100);
+    assert!(matches!(store(true, false, &run), Written::New(e) if e.treecache.is_some() && e.xmss_cache.is_none()));
+    assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
+    let tc = std::fs::read(root.join(KEYS_DIR).join(n.treecache())).unwrap();
+    assert_eq!(output::leanvm_cache(&tc).unwrap(), key.xmss_cache);
+    // A second run without --force writes nothing.
+    assert!(matches!(store(false, false, &later), Written::Already(e) if e.time == 100));
+    assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
+    // --force keeps the time.
+    assert!(matches!(store(false, true, &later), Written::New(e) if e.time == 100 && e.treecache.is_none()));
+    assert_eq!(caches(), [n.vrfcache(), n.xmsscache()]);
+    assert_eq!(std::fs::read(root.join(KEYS_DIR).join(n.xmsscache())).unwrap(), key.xmss_cache);
+    // --force with another key: nothing changes.
+    let other = KeyOutput { pubkey: [9; 40], vrf_cache: vec![1; 100], ..key };
+    let new = NewKey {
+        spec: &spec,
+        key: &other,
+        keystore: None,
+        treecache: true,
+        gvr: None,
+        backend: &cpu_info(),
+        run: &later,
+        force: true,
+        seed: None,
+    };
+    let Err(e) = output::write_key(&root, &new, &no_step) else { panic!("another key was written") };
+    assert!(e.to_string().contains("gives another key"), "{e}");
+    assert_eq!(caches(), [n.vrfcache(), n.xmsscache()]);
+    output::check_caches(&root, &output::done(&root, &spec.path).unwrap().unwrap()).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn bundle_files_manifest_and_modes() {
+fn files_manifest_and_modes() {
     let root = std::env::temp_dir().join(format!("pqkeygen-output-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let seeds = KeySeeds::from_account_seed(&[3; 32]);
@@ -41,33 +159,39 @@ fn bundle_files_manifest_and_modes() {
     .unwrap();
     let ks = keystore::encrypt(&[3; 32], "pw", &key.pubkey, &spec.path.to_string(), keystore::Kdf::PBKDF2).unwrap();
     let out = root.join("out");
-    assert!(output::done(&out, &spec.path).is_none());
+    assert!(output::done(&out, &spec.path).unwrap().is_none());
     let ecc =
         Ecc { status: Status::Present, controllers: vec!["mc0".into()], corrected: Some(2), uncorrected: Some(0) };
     let run = output::RunNotes {
+        time: 1_798_300_000,
         ecc: ecc.clone(),
         single_pass_accepted_by: Some("flag".into()),
         mnemonic_languages: vec![MnemonicLanguage::Japanese],
     };
-    let dir = output::write_bundle(&out, &spec, &key, Some(&ks), false, &cpu_info(), &run).unwrap();
-    assert_eq!(dir, out.join("m_5326_3600_1_0_42"));
-    for name in ["xmss.cache", "vrf.cache", "keystore.json", "manifest.json"] {
-        let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "{name}");
+    write(&out, &spec, &key, Some(&ks), &run);
+    let dir = out.join("validator_keys");
+    let n = Names::new(&spec.path, 1_798_300_000);
+    for file in [dir.join(n.xmsscache()), dir.join(n.vrfcache()), dir.join(n.keystore()), out.join("manifest.json")] {
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", file.display());
     }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no .treecache for b < 32");
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
-    assert!(!dir.join("keystore.treecache").exists(), "not asked for, and b < 32");
 
-    let m: Manifest = output::done(&out, &spec.path).expect("manifest marks the validator done");
+    let m: KeyEntry = output::done(&out, &spec.path).unwrap().expect("the manifest lists the key");
     assert_eq!(m.path, "m/5326/3600/1/0/42");
     assert_eq!((m.chain_id, m.account, m.b, m.pruned), (1, 42, 12, true));
     assert_eq!(m.pubkey, hex::encode(&key.pubkey));
     assert_eq!(m.vrf_root, hex::encode(&key.vrf_root));
-    assert_eq!(m.xmss_cache.bytes, key.xmss_cache.len() as u64);
-    assert_eq!(m.xmss_cache.sha256, output::sha256_hex(&std::fs::read(dir.join("xmss.cache")).unwrap()));
-    assert_eq!(m.vrf_cache.sha256, output::sha256_hex(&std::fs::read(dir.join("vrf.cache")).unwrap()));
-    assert_eq!(m.keystore.as_deref(), Some("keystore.json"));
+    let nodes = m.xmss_cache.as_ref().unwrap();
+    assert_eq!((nodes.file.clone(), nodes.bytes), (n.xmsscache(), key.xmss_cache.len() as u64));
+    assert_eq!(nodes.sha256, output::sha256_hex(&key.xmss_cache));
+    assert_eq!(std::fs::read(dir.join(n.xmsscache())).unwrap(), key.xmss_cache);
+    assert_eq!(std::fs::read(dir.join(n.vrfcache())).unwrap(), key.vrf_cache);
+    assert_eq!(m.vrf_cache.sha256, output::sha256_hex(&key.vrf_cache));
+    assert_eq!((m.keystore, m.time), (Some(n.keystore()), 1_798_300_000));
+    assert_eq!(m.signing_protection, None, "no genesis validators root, no file");
     assert_eq!(m.mnemonic_language, "japanese");
     assert_eq!(m.backend, "cpu: 8 threads [xmss+vrf]");
     assert_eq!((m.vrf_choice.as_str(), m.vrf_backend.as_str()), ("auto", "cpu"));
@@ -82,80 +206,65 @@ fn bundle_files_manifest_and_modes() {
     assert_eq!((m.ecc.as_str(), m.ecc_corrected, m.ecc_uncorrected), ("present", Some(2), Some(0)));
     assert!(!m.ecc_warning, "EDAC shows ECC memory");
     assert_eq!((m.ecc_corrected_during, m.ecc_uncorrected_during), (None, None), "no EDAC at the test's path");
-    output::check_bundle(&dir, &m).unwrap();
+    let m = output::done(&out, &spec.path).unwrap().unwrap();
+    output::check_caches(&out, &m).unwrap();
+    output::load_key(&out, &m, &seeds, &key.pubkey).unwrap();
 
     // Without ECC memory shown, the manifest says the ECC warning was given, and the non-ECC risk comes first.
     let unknown = Ecc { status: Status::Unknown, controllers: vec![], corrected: None, uncorrected: None };
     // No mnemonic (raw test seeds): "none".
     let run = output::RunNotes {
+        time: 1,
         ecc: unknown.clone(),
         single_pass_accepted_by: Some("prompt".into()),
         mnemonic_languages: vec![],
     };
     let out2 = root.join("out2");
-    output::write_bundle(&out2, &spec, &key, None, false, &cpu_info(), &run).unwrap();
-    let m2 = output::done(&out2, &spec.path).unwrap();
+    let m2 = write(&out2, &spec, &key, None, &run);
     assert!(m2.ecc_warning && m2.ecc == "unknown");
     assert_eq!(m2.mnemonic_language, "none");
     // A mnemonic valid in two lists: both, joined with "|".
     let run = output::RunNotes {
+        time: 1,
         ecc: unknown,
         single_pass_accepted_by: Some("prompt".into()),
         mnemonic_languages: vec![MnemonicLanguage::ChineseSimplified, MnemonicLanguage::ChineseTraditional],
     };
     let out3 = root.join("out3");
-    output::write_bundle(&out3, &spec, &key, None, false, &cpu_info(), &run).unwrap();
-    assert_eq!(output::done(&out3, &spec.path).unwrap().mnemonic_language, "chinese_simplified|chinese_traditional");
+    assert_eq!(write(&out3, &spec, &key, None, &run).mnemonic_language, "chinese_simplified|chinese_traditional");
     let w = m2.passes.warning.as_deref().unwrap();
     assert!(w.starts_with("WARNING: NO ECC MEMORY"), "{w}");
 
-    // Manifests from before --passes still parse. The second pass on reads as 2 passes, off as 1, and a manifest
-    // from before the second pass as 1 pass chosen by nothing.
-    let json = std::fs::read(dir.join("manifest.json")).unwrap();
-    let legacy = |second_pass: Option<serde_json::Value>| -> Manifest {
-        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        let mut o = v.as_object().unwrap().clone();
-        let mut skip =
-            vec!["passes", "ecc_warning", "ecc_corrected_during", "ecc_uncorrected_during", "mnemonic_language"];
-        match second_pass {
-            Some(sp) => {
-                o.insert("second_pass".into(), sp);
-            }
-            None => skip.extend(["ecc", "ecc_corrected", "ecc_uncorrected"]),
-        }
-        let o: serde_json::Map<String, serde_json::Value> =
-            o.into_iter().filter(|(k, _)| !skip.contains(&k.as_str())).collect();
-        Manifest::from_json(&serde_json::to_vec(&o).unwrap()).unwrap()
-    };
-    let on = legacy(Some(serde_json::json!({
-        "on": true, "chosen_by": "default", "xmss_nodes_compared": 4, "vrf_nodes_compared": 64,
-        "mismatches": [{"tree": "xmss", "unit": 0, "node": 5, "wrong": "first", "bits": 1}],
-        "warning": null, "off_accepted_by": null
-    })));
-    assert_eq!((on.passes.passes, on.passes.chosen_by.as_str()), (2, "default"));
-    assert_eq!((on.passes.xmss_nodes_compared, on.passes.vrf_nodes_compared), (4, 64));
-    let mm = &on.passes.mismatches[0];
-    assert_eq!((mm.tree.as_str(), mm.unit, mm.node, mm.builds), ("xmss", 0, 5, 3));
-    assert_eq!((mm.outvoted[0].build, mm.outvoted[0].bits), (1, 1), "the first build was outvoted");
-    assert!(!on.ecc_warning);
-    let off = legacy(Some(serde_json::json!({
-        "on": false, "chosen_by": "flag", "xmss_nodes_compared": 0, "vrf_nodes_compared": 0, "mismatches": [],
-        "warning": "WARNING: SECOND PASS OFF.", "off_accepted_by": "prompt"
-    })));
-    assert_eq!((off.passes.passes, off.passes.chosen_by.as_str()), (1, "flag"));
-    assert_eq!(off.passes.single_pass_accepted_by.as_deref(), Some("prompt"));
-    assert_eq!(off.passes.warning.as_deref(), Some("WARNING: SECOND PASS OFF."));
-    let older = legacy(None);
-    assert_eq!((older.passes.passes, older.passes.chosen_by.as_str()), (1, ""));
-    assert_eq!((older.ecc.as_str(), older.ecc_corrected), ("", None));
-    // Before other word lists, every mnemonic was English.
-    assert_eq!((on.mnemonic_language.as_str(), older.mnemonic_language.as_str()), ("english", "english"));
+    // A manifest is read only if it is whole and every name is the one the path and time give.
+    let good: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    let parse = |v: &serde_json::Value| Manifest::from_json(&serde_json::to_vec(v).unwrap());
+    parse(&good).unwrap();
+    let evil = "../../elsewhere/keystore.json";
+    type Edit = fn(&mut serde_json::Value, &str);
+    let edits: [(Edit, &str); 9] = [
+        (|v, _| v["manifest_version"] = 1.into(), "manifest_version 1"),
+        (|v, _| v["keys"] = serde_json::json!([v["keys"][0], v["keys"][0]]), "listed twice"),
+        (|v, evil| v["keys"][0]["keystore"] = evil.into(), "file name"),
+        (|v, evil| v["keys"][0]["signing_protection"] = evil.into(), "file name"),
+        (|v, evil| v["keys"][0]["xmss_cache"]["file"] = evil.into(), "file name"),
+        (|v, _| v["keys"][0]["time"] = 5.into(), "file name"),
+        (|v, _| v["keys"][0]["account"] = 43.into(), "chain_id, role and account"),
+        (|v, _| v["keys"][0]["xmss_cache"] = serde_json::Value::Null, "one of treecache and xmss_cache"),
+        (|v, _| v["keys"][0]["pubkey"] = "12".into(), "40 bytes"),
+    ];
+    for (edit, why) in edits {
+        let mut v = good.clone();
+        edit(&mut v, evil);
+        let e = parse(&v).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    }
 
     // A changed cache byte fails the bundle check.
-    let mut c = std::fs::read(dir.join("vrf.cache")).unwrap();
+    let mut c = key.vrf_cache.clone();
     c[9] ^= 1;
-    std::fs::write(dir.join("vrf.cache"), &c).unwrap();
-    assert!(output::check_bundle(&dir, &m).is_err());
+    std::fs::write(dir.join(n.vrfcache()), &c).unwrap();
+    assert!(output::check_caches(&out, &m).is_err());
+    assert!(output::load_key(&out, &m, &seeds, &key.pubkey).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }
 

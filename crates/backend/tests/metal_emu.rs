@@ -4,7 +4,7 @@
 //! one each test says SKIP. This checks the kernel source, not Apple's compiler or the Rust host code. The unroll
 //! pragmas are empty in C++, so PQ_ROUNDS_UNROLL only changes how the C++ compiler sees the loop.
 //!
-//! The full32 VRF checks read PQKEYGEN_FULL32_DIR/vrf.cache (a full 2^32 test key; README, Tests)
+//! The full32 VRF checks read the VRF cache in PQKEYGEN_FULL32_DIR (a full 2^32 test key; README, Tests)
 //! and skip, loudly, without it. PQKEYGEN_VRF_FULL=1 also builds the whole full32 VRF (2^32 slots, about 16 minutes
 //! on 8 threads of an i7-13700) with the default variant and checks its root.
 
@@ -112,21 +112,10 @@ fn vrf_nodes(exe: &Path, job: &VrfJob, first: u64, count: u64) -> Vec<[u8; 40]> 
 }
 
 fn full32_vrf_cache() -> Option<Vec<u8>> {
-    let Some(dir) = std::env::var_os("PQKEYGEN_FULL32_DIR") else {
-        eprintln!("SKIP full32 VRF checks: PQKEYGEN_FULL32_DIR is not set");
-        return None;
-    };
-    let path = Path::new(&dir).join("vrf.cache");
-    match std::fs::read(&path) {
-        Ok(b) => {
-            assert_eq!(b.len(), 8 + (1 << 16) * 40, "{}: not a full VRF cache", path.display());
-            Some(b)
-        }
-        Err(_) => {
-            eprintln!("SKIP full32 VRF checks: no {}", path.display());
-            None
-        }
-    }
+    let path = pqkeygen_backend::conformance::full32()?.vrf;
+    let b = std::fs::read(&path).unwrap();
+    assert_eq!(b.len(), 8 + (1 << 16) * 40, "{}: not a full VRF cache", path.display());
+    Some(b)
 }
 
 /// Three level-10 nodes of a b = 32 key and every node of a whole b = 12 key, for every variant.

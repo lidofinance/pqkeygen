@@ -1,21 +1,21 @@
 //! `pqkeygen register`: the EIP-8483 proof of possession of each validator, its EIP-8559 record, and the
 //! registration calldata.
 //!
-//! The key comes from the validator's ERC-8519 keystore and xmss.cache in the generate output, or is rebuilt from
+//! The key comes from the validator's ERC-8519 keystore and caches in the generate output, or is rebuilt from
 //! the mnemonic (`--from-mnemonic`, the same build and checks as generate). The leaf is ERC-8570's occasional leaf
 //! over the key's EIP-8559 history, and is written to the EIP-8559 file before the key signs.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Instant;
 
-use lean_vrf::VrfKey;
 use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
+use pqkeygen_core::hex;
 use pqkeygen_core::keygen::{self, KeySpec};
 use pqkeygen_core::keystore::Keystore;
+use pqkeygen_core::output::{self, Found, KeyEntry, Names};
 use pqkeygen_core::protection::{self, Interchange};
 use pqkeygen_core::register::{self, Eip8483, Registration, Request};
-use pqkeygen_core::{hex, output};
 use zeroize::Zeroizing;
 
 use super::{Args, b_arg, common, confirm_language, elapsed, parse_range, secret, sys, test_mode};
@@ -24,9 +24,6 @@ use super::{Args, b_arg, common, confirm_language, elapsed, parse_range, secret,
 pub const MAINNET_REFUSED: &str = "chain id 1 (mainnet): refused. EIP-8483 is a draft and its two versions differ \
                                    in domain, byte order, contract and fee; pqkeygen signs mainnet registrations only \
                                    once EIP-8483 is final. Nothing was signed.";
-
-/// The file name of a validator's EIP-8559 file in its output directory.
-pub const SIGNING_PROTECTION: &str = "signing_protection.json";
 
 pub const USAGE: &str = "\
   pqkeygen register --eip8483 VERSION --chain-id ID --validators A..B --out DIR --bls-pubkeys-file F [options]
@@ -42,15 +39,15 @@ register options:
   --chain-id ID              chain id, signed into the proof. Required. Chain id 1 (mainnet) is refused until
                              EIP-8483 is final.
   --validators A..B          accounts, as for generate. Required.
-  --out DIR                  the generate output directory: keys are read from DIR/m_5326_3600_<id>_0_<account>/,
-                             and each EIP-8559 file is written there. Required.
+  --out DIR                  the generate output directory: keys are read from DIR/validator_keys/ as DIR/manifest.json
+                             lists them, and each EIP-8559 file is updated there. Required.
   --bls-pubkeys-file F       the validators' BLS public keys, 48-byte hex, one per line, in account order (blank
                              lines and lines starting with # are skipped). Required.
   --sweep-threshold N        whole ETH, the same for every validator: 0 (none, default) or 32 to 8192. Not signed.
   --genesis-validators-root H  the chain's, for the EIP-8559 file (built in for mainnet, sepolia and hoodi)
   --signing-protection F     the EIP-8559 file to read and update for every validator (default: each validator's
-                             DIR/<validator>/signing_protection.json). Give the file of every signer that ever
-                             signed with these keys.
+                             signing_protection file in DIR/validator_keys/, which is updated in any case if it is
+                             there). Give the file of every signer that ever signed with these keys.
   --no-history               a key with no EIP-8559 file has never signed: go on without asking (needed when stdin
                              is not a terminal and a file is missing)
   --keystore-password-file F keystore password from a file (keystore mode, the default)
@@ -86,7 +83,7 @@ fn bls_pubkeys(file: &FsPath, n: usize) -> Result<Vec<[u8; 48]>, String> {
 
 /// Where a key comes from.
 enum Source {
-    /// ERC-8519 keystore and xmss.cache in each validator's directory.
+    /// ERC-8519 keystore and caches in the output directory.
     Keystore { password_file: Option<String> },
     /// Rebuilt from the mnemonic.
     Mnemonic {
@@ -96,7 +93,7 @@ enum Source {
         no_passphrase: bool,
         b: u32,
     },
-    /// TEST ONLY: raw seeds and one validator directory (`build-test-seed` output).
+    /// TEST ONLY: raw seeds and an output directory with one key (`build-test-seed`).
     TestSeed { xmss: Zeroizing<[u8; 32]>, vrf: Zeroizing<[u8; 32]>, bundle: PathBuf },
 }
 
@@ -106,67 +103,109 @@ struct Loaded {
     vrf_root: [u8; 40],
 }
 
-/// Loads a key from its seeds and the caches in `dir`, under the public key and VRF root `pubkey` and `vrf_root`.
-/// The caller vouches for `pubkey`: from a keystore, or from a test seed.
-fn load_from_caches(seeds: &KeySeeds, dir: &FsPath, pubkey: &[u8; 40], vrf_root: &[u8; 40]) -> Result<Loaded, String> {
-    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
-    let cache = read("xmss.cache")?;
-    let sk = LeanXmssExpandedSecretKey::from_cache_bytes(&seeds.xmss, &LeanXmssPublicKey::from_bytes(pubkey), &cache)
-        .ok_or_else(|| format!("{}: xmss.cache does not load under this seed and public key", dir.display()))?;
-    let vrf_cache = read("vrf.cache")?;
-    VrfKey::from_cache_bytes(*seeds.vrf, vrf_root, &vrf_cache).ok_or_else(|| {
-        format!("{}: vrf.cache does not load under this seed and the manifest's VRF root", dir.display())
-    })?;
-    Ok(Loaded { sk, vrf_root: *vrf_root })
-}
-
-fn manifest(dir: &FsPath) -> Result<output::Manifest, String> {
-    let file = dir.join("manifest.json");
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    output::Manifest::from_json(&bytes).map_err(|e| format!("{}: {e}", file.display()))
-}
-
 fn decode40(s: &str, what: &str) -> Result<[u8; 40], String> {
     hex::decode_array(s).ok_or_else(|| format!("{what} {s:?} is not 40 bytes of hex"))
 }
 
-/// The keystore-mode key of `path` from `dir`: the account seed under the password, the public key from the
+fn load(out: &FsPath, e: &KeyEntry, seeds: &KeySeeds, pubkey: &[u8; 40]) -> Result<Loaded, String> {
+    let (sk, _) = output::load_key(out, e, seeds, pubkey).map_err(|e| e.to_string())?;
+    Ok(Loaded { sk, vrf_root: decode40(&e.vrf_root, "manifest vrf_root")? })
+}
+
+/// The keystore-mode key of `path` from `out`: the account seed under the password, the public key from the
 /// keystore (its checksum covers it), and the caches.
-fn load_keystore(dir: &FsPath, path: &Path, password: &str) -> Result<Loaded, String> {
-    let file = dir.join("keystore.json");
-    let json = std::fs::read_to_string(&file)
-        .map_err(|e| format!("{}: {e}. Without a keystore, use --from-mnemonic", file.display()))?;
+fn load_keystore(out: &FsPath, path: &Path, password: &str) -> Result<Loaded, String> {
+    let e = output::done(out, path).map_err(|e| e.to_string())?.ok_or_else(|| {
+        format!("{path}: {} does not list this key. Without a keystore, use --from-mnemonic", output::MANIFEST)
+    })?;
+    let name = e.keystore.as_ref().ok_or_else(|| format!("{path}: the key has no keystore. Use --from-mnemonic"))?;
+    let file = out.join(output::KEYS_DIR).join(name);
+    let json = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ks = Keystore::from_json(&json).map_err(|e| format!("{}: {e}", file.display()))?;
     if ks.path != path.to_string() {
         return Err(format!("{}: path {}, expected {path}", file.display(), ks.path));
     }
     let pubkey = decode40(&ks.pubkey, "keystore pubkey")?;
-    let m = manifest(dir)?;
-    if decode40(&m.pubkey, "manifest pubkey")? != pubkey {
-        return Err(format!("{}: the manifest's public key is not the keystore's", dir.display()));
+    if decode40(&e.pubkey, "manifest pubkey")? != pubkey {
+        return Err(format!("{}: the manifest's public key is not the keystore's", file.display()));
     }
     let account_seed = ks.decrypt(password).map_err(|e| format!("{}: {e}", file.display()))?;
-    let seeds = KeySeeds::from_account_seed(&account_seed);
-    load_from_caches(&seeds, dir, &pubkey, &decode40(&m.vrf_root, "manifest vrf_root")?)
+    load(out, &e, &KeySeeds::from_account_seed(&account_seed), &pubkey)
 }
 
-/// The EIP-8559 file of a validator.
-fn protection_file(given: &Option<PathBuf>, dir: &FsPath) -> PathBuf {
-    given.clone().unwrap_or_else(|| dir.join(SIGNING_PROTECTION))
+/// The EIP-8559 files of one validator.
+struct History {
+    /// The file to read and to update: `--signing-protection`, else the key's own.
+    main: PathBuf,
+    /// The key's own file, if there is one and `main` is another.
+    own: Option<PathBuf>,
 }
 
-/// Signs one registration: the history read and the leaf recorded under the file's lock, the file written before
-/// the key signs.
-fn register_one(loaded: &Loaded, request: &Request, file: &FsPath, gvr: &[u8; 32]) -> Result<Registration, String> {
-    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+/// Finds the validator's EIP-8559 files. The key's own file is the one with the key's time in its name. Fails if there is
+/// another one for the key, if the manifest names it and it is gone, or if the key was never finished. `time` names the
+/// file of a key that is not in `out`, which --from-mnemonic can sign for.
+fn history(out: &FsPath, path: &Path, given: &Option<PathBuf>, time: u64) -> Result<History, String> {
+    let text = |e: output::Error| e.to_string();
+    let manifest = output::read_manifest(out).map_err(text)?;
+    let time = match output::find(out, &manifest, path).map_err(text)? {
+        Found::Done(e) => {
+            if given.is_none() {
+                output::check_history(out, &e).map_err(text)?;
+            }
+            e.time
+        }
+        Found::History(t) => t,
+        Found::Cut(_) => {
+            return Err(format!(
+                "{path}: a run was cut while it wrote this key. Run the same generate command again first. Nothing \
+                 was signed"
+            ));
+        }
+        Found::Nothing => time,
+    };
+    let own = out.join(output::KEYS_DIR).join(Names::new(path, time).signing_protection());
+    let Some(given) = given else { return Ok(History { main: own, own: None }) };
+    let same = match (given.canonicalize(), own.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    Ok(History { main: given.clone(), own: (!same && own.exists()).then_some(own) })
+}
+
+/// Signs one registration: the history read and the leaf recorded under the locks, the files written before the key
+/// signs.
+fn register_one(loaded: &Loaded, request: &Request, run: &Run, path: &Path) -> Result<(Registration, PathBuf), String> {
+    let text = |e: protection::Error| e.to_string();
+    let _folder = output::Lock::acquire(&run.out).map_err(|e| e.to_string())?;
+    // Again, now that no other pqkeygen can change the directory.
+    let History { main, own } = history(&run.out, path, &run.given_file, run.time)?;
+    if let Some(parent) = main.parent().filter(|p| !p.as_os_str().is_empty()) {
         pqkeygen_core::ckpt::create_private_dir(parent).map_err(|e| e.to_string())?;
     }
-    let _lock = protection::Lock::acquire(file).map_err(|e| e.to_string())?;
-    let mut history = protection::read(file, gvr).map_err(|e| e.to_string())?.unwrap_or_else(|| Interchange::new(*gvr));
-    register::register(&loaded.sk, &loaded.vrf_root, request, &mut history, |h| {
-        protection::write(file, h).map_err(|e| e.to_string())
+    let _lock = protection::Lock::acquire(&main).map_err(text)?;
+    let _own_lock = own.as_deref().map(protection::Lock::acquire).transpose().map_err(text)?;
+    let read = |f: &FsPath| -> Result<Interchange, String> {
+        Ok(protection::read(f, &run.gvr).map_err(text)?.unwrap_or_else(|| Interchange::new(run.gvr)))
+    };
+    let mut used = read(&main)?;
+    let pubkey = loaded.sk.public_key().to_bytes();
+    let mut own = own.map(|f| read(&f).map(|h| (f, h))).transpose()?;
+    if let Some((_, h)) = &own {
+        used.add_ranges(&pubkey, &h.history(&pubkey));
+    }
+    let reg = register::register(&loaded.sk, &loaded.vrf_root, request, &mut used, |h| {
+        protection::write(&main, h).map_err(text)?;
+        if let Some((f, own)) = &mut own {
+            own.add_ranges(&pubkey, &h.history(&pubkey));
+            protection::write(f, own).map_err(text)?;
+        }
+        if run.given_file.is_none() {
+            output::record_history(&run.out, path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok((reg, main))
 }
 
 /// Asks once, before any key is loaded, about the validators that have no EIP-8559 file: ERC-8570 asks occasional
@@ -278,13 +317,15 @@ pub fn run(mut args: Args) -> Result<(), String> {
             (out, None)
         }
     };
-    let run = Run { t0, eip8483, chain_id, sweep_threshold, gvr, given_file, no_history, out };
+    let time = output::unix_now();
+    let run = Run { t0, time, eip8483, chain_id, sweep_threshold, gvr, given_file, no_history, out };
     sign_all(&run, &paths, &keys, source, build)
 }
 
 /// The settings of one register run.
 struct Run {
     t0: Instant,
+    time: u64,
     eip8483: Eip8483,
     chain_id: u32,
     sweep_threshold: u16,
@@ -301,13 +342,14 @@ fn sign_all(
     source: Source,
     mut build: Option<super::Common>,
 ) -> Result<(), String> {
-    let Run { t0, eip8483, chain_id, sweep_threshold, ref gvr, ref given_file, no_history, ref out } = *run;
-    let dir_of = |path: &Path| match &source {
-        Source::TestSeed { bundle, .. } => bundle.clone(),
-        _ => output::validator_dir(out, path),
-    };
-    let files: Vec<PathBuf> = paths.iter().map(|p| protection_file(given_file, &dir_of(p))).collect();
-    let mut missing: Vec<PathBuf> = files.iter().filter(|f| !f.exists()).cloned().collect();
+    let Run { t0, eip8483, chain_id, sweep_threshold, ref given_file, no_history, ref out, .. } = *run;
+    let mut missing: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let main = history(out, p, given_file, run.time)?.main;
+        if !main.exists() {
+            missing.push(main);
+        }
+    }
     missing.dedup();
     confirm_missing_history(&missing, no_history)?;
 
@@ -327,40 +369,40 @@ fn sign_all(
             } else {
                 secret(passphrase_file.clone(), "BIP-39 passphrase (empty for none): ", false)?
             };
-            Some(mnemonic.to_seed(&passphrase))
+            let seed = mnemonic.to_seed(&passphrase);
+            // Before anything is built, signed or written.
+            output::check_mnemonic(out, &seed[..]).map_err(|e| e.to_string())?;
+            build.as_mut().expect("built for --from-mnemonic").open_ckpt_key()?;
+            Some(seed)
         }
         _ => None,
     };
 
     let reg_dir = out.join("pq_registrations");
     pqkeygen_core::ckpt::create_private_dir(&reg_dir).map_err(|e| e.to_string())?;
-    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let reg_file = reg_dir.join(format!("pq_registration_data-{unix}.json"));
+    let reg_file = reg_dir.join(format!("pq_registration_data-{}.json", output::unix_now()));
     let mut entries = Vec::new();
-    for ((path, bls), file) in paths.iter().zip(keys).zip(&files) {
-        let dir = dir_of(path);
+    for (path, bls) in paths.iter().zip(keys) {
         let loaded = match &source {
-            Source::Keystore { .. } => load_keystore(&dir, path, password.as_ref().expect("asked above"))?,
-            Source::TestSeed { xmss, vrf, .. } => {
+            Source::Keystore { .. } => load_keystore(out, path, password.as_ref().expect("asked above"))?,
+            Source::TestSeed { xmss, vrf, bundle } => {
                 let seeds = KeySeeds { xmss: xmss.clone(), vrf: vrf.clone() };
-                let m = manifest(&dir)?;
-                load_from_caches(
-                    &seeds,
-                    &dir,
-                    &decode40(&m.pubkey, "manifest pubkey")?,
-                    &decode40(&m.vrf_root, "manifest vrf_root")?,
-                )?
+                let m = output::read_manifest(bundle).map_err(|e| e.to_string())?;
+                let [e] = m.keys.as_slice() else {
+                    return Err(format!("{}: {} keys, want one", bundle.display(), m.keys.len()));
+                };
+                load(bundle, e, &seeds, &decode40(&e.pubkey, "manifest pubkey")?)?
             }
             Source::Mnemonic { b, .. } => {
                 let c = build.as_mut().expect("built for --from-mnemonic");
                 let account_seed =
                     derive::account_seed(&seed.as_ref().expect("asked above")[..], path).map_err(|e| e.to_string())?;
                 let seeds = KeySeeds::from_account_seed(&account_seed);
-                rebuild(c, &seeds, &KeySpec { path: *path, b: *b }, &dir, t0)?
+                rebuild(c, &seeds, &KeySpec { path: *path, b: *b }, out, t0)?
             }
         };
         let request = Request { eip8483, chain_id, bls_pubkey: *bls, sweep_threshold };
-        let reg = register_one(&loaded, &request, file, gvr).map_err(|e| format!("{path}: {e}"))?;
+        let (reg, file) = register_one(&loaded, &request, run, path).map_err(|e| format!("{path}: {e}"))?;
         eprintln!(
             "{} {path}: proof of possession at leaf {} for BLS 0x{}, leaf recorded in {}",
             elapsed(t0),
@@ -388,13 +430,13 @@ fn sign_all(
     Ok(())
 }
 
-/// Rebuilds a key from the mnemonic with generate's build and checks, in memory. When the validator's directory has
-/// a manifest, its public key and VRF root must match the rebuilt ones.
+/// Rebuilds a key from the mnemonic with generate's build and checks, in memory. When the manifest in `out` lists the
+/// key, its public key and VRF root must match the rebuilt ones.
 fn rebuild(
     c: &mut super::Common,
     seeds: &KeySeeds,
     spec: &KeySpec,
-    dir: &FsPath,
+    out: &FsPath,
     t0: Instant,
 ) -> Result<Loaded, String> {
     let path = spec.path;
@@ -405,19 +447,17 @@ fn rebuild(
     let key = r.map_err(|e| format!("{path}: {e}"))?;
     wiped.map_err(|e| e.to_string())?;
     keygen::remove_checkpoints(&c.ckpt_dir, &path).map_err(|e| e.to_string())?;
-    if dir.join("manifest.json").exists() {
-        let m = manifest(dir)?;
-        if decode40(&m.pubkey, "manifest pubkey")? != key.pubkey
-            || decode40(&m.vrf_root, "manifest vrf_root")? != key.vrf_root
-        {
-            return Err(format!(
-                "{path}: the key rebuilt from the mnemonic (pubkey {}) is not the one in {} (pubkey {}): another \
+    if let Some(m) = output::done(out, &path).map_err(|e| e.to_string())?
+        && (decode40(&m.pubkey, "manifest pubkey")? != key.pubkey
+            || decode40(&m.vrf_root, "manifest vrf_root")? != key.vrf_root)
+    {
+        return Err(format!(
+            "{path}: the key rebuilt from the mnemonic (pubkey {}) is not the one in {} (pubkey {}): another \
                  mnemonic, passphrase or --b, or a damaged bundle",
-                hex::encode(&key.pubkey),
-                dir.display(),
-                m.pubkey
-            ));
-        }
+            hex::encode(&key.pubkey),
+            out.display(),
+            m.pubkey
+        ));
     }
     let sk = LeanXmssExpandedSecretKey::from_cache_bytes(
         &seeds.xmss,

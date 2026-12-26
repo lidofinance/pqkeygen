@@ -251,19 +251,15 @@ fn registration_json_has_the_ethstaker_keys() {
     assert_eq!(v["value_wei"], "500000000000000");
 }
 
-/// The full 2^32-leaf test key, from its pqkeygen bundle (PQKEYGEN_FULL32_BUNDLE; skipped when
-/// missing): loaded from xmss.cache under its seed, the ASCII "full32-TEST-seed-NOT-A-REAL-KEY!", it signs at
+/// The full 2^32-leaf test key (PQKEYGEN_FULL32_DIR; skipped when missing): loaded from its .treecache under its seed, the ASCII "full32-TEST-seed-NOT-A-REAL-KEY!", it signs at
 /// a leaf of the OCCASIONAL range, and the call checks out.
 #[test]
 fn full_key_from_its_cache() {
-    let Ok(dir) = std::env::var("PQKEYGEN_FULL32_BUNDLE") else {
-        eprintln!("skipped: PQKEYGEN_FULL32_BUNDLE is not set");
-        return;
-    };
-    let Ok(cache) = std::fs::read(format!("{dir}/xmss.cache")) else {
-        eprintln!("skipped: no full32 bundle at {dir}");
-        return;
-    };
+    let Some(files) = pqkeygen_backend::conformance::full32() else { return };
+    let mut cache = std::fs::read(&files.nodes).unwrap();
+    if files.nodes.extension().is_some_and(|x| x == "treecache") {
+        cache = pqkeygen_core::output::leanvm_cache(&cache).expect("an ERC-8519 tree cache");
+    }
     let pk =
         hex::decode_array::<40>("adb2d35dd35716522064869f783cec8ec0a9978ec2bb665f485a684531d6d0fbe91e0da8127e73f0")
             .unwrap();

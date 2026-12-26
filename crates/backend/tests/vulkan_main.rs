@@ -18,9 +18,7 @@ fn main() {
     }
     let device = std::env::var("PQKEYGEN_VULKAN_DEVICE").ok().map(|v| v.parse().expect("PQKEYGEN_VULKAN_DEVICE"));
     let scale = std::env::var("PQKEYGEN_FULL32_SCALE").map_or(1, |v| v.parse().unwrap());
-    let full32 = std::env::var_os("PQKEYGEN_FULL32_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.join("xmss.cache").exists());
+    let full32 = conformance::full32();
     {
         let mut gpu = pqkeygen_backend::vulkan::Vulkan::open(device).unwrap();
         let job = pqkeygen_backend::XmssJob::new(conformance::TEST_SEED, 32).unwrap();
@@ -58,14 +56,12 @@ fn main() {
         pass(&format!("vrf {a}..={b}"), conformance::vrf_range(backend, a..=b));
     }
     if let Some(full32) = &full32 {
-        pass("xmss full32", conformance::xmss_full32(backend, &full32.join("xmss.cache"), scale));
-        pass("vrf full32", conformance::vrf_full32(backend, &full32.join("vrf.cache")));
-    } else {
-        eprintln!("SKIP full32 checks: PQKEYGEN_FULL32_DIR is not set or has no xmss.cache");
+        pass("xmss full32", conformance::xmss_full32(backend, &full32.nodes, scale));
+        pass("vrf full32", conformance::vrf_full32(backend, &full32.vrf));
     }
     if std::env::var("PQKEYGEN_VRF_FULL").is_ok_and(|v| v == "1") {
-        let cache = full32.as_ref().map(|dir| dir.join("vrf.cache"));
-        pass("vrf full32 root", conformance::vrf_full_root(backend, cache.as_deref()));
+        let cache = full32.as_ref().map(|f| f.vrf.as_path());
+        pass("vrf full32 root", conformance::vrf_full_root(backend, cache));
     } else {
         eprintln!("SKIP vrf full32 root (PQKEYGEN_VRF_FULL=1 runs it)");
     }

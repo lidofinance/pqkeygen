@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use pqkeygen_core::derive::{self, KeySeeds, Path as KeyPath};
+use pqkeygen_core::hex;
 use pqkeygen_core::keystore::{self, Kdf};
+use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, Names};
 use pqkeygen_core::protection::{self, Interchange, occasional_leaf};
 use pqkeygen_core::register::{self, Eip8483};
-use pqkeygen_core::{hex, output};
 use serde_json::Value;
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -65,14 +66,30 @@ fn generate_on(dir: &Path, chain: u32, extra: &[&str]) -> Output {
     o
 }
 
+/// The entry of a finished key.
+fn entry(out: &Path, account: u32) -> KeyEntry {
+    output::done(out, &path(account)).unwrap().expect("in the manifest")
+}
+
+/// The EIP-8559 file of a finished key.
+fn sp(out: &Path, account: u32) -> PathBuf {
+    out.join(KEYS_DIR).join(entry(out, account).names().signing_protection())
+}
+
+/// Takes the EIP-8559 files away and out of the manifest, as if generate had not known the chain's root.
+fn forget_histories(out: &Path) {
+    let mut m = output::read_manifest(out).unwrap();
+    for e in &mut m.keys {
+        std::fs::remove_file(out.join(KEYS_DIR).join(e.signing_protection.take().unwrap())).unwrap();
+    }
+    std::fs::write(out.join("manifest.json"), m.to_json()).unwrap();
+}
+
 /// The bundle of [`generate_on`] on hoodi, without the EIP-8559 files generate writes, so the tests start from keys
 /// with no file.
 fn generate(dir: &Path) {
     generate_on(dir, CHAIN, &[]);
-    for a in 0..2 {
-        std::fs::remove_file(output::validator_dir(&dir.join("out"), &path(a)).join("signing_protection.json"))
-            .unwrap();
-    }
+    forget_histories(&dir.join("out"));
 }
 
 fn bls_file(dir: &Path, keys: &[&str]) -> PathBuf {
@@ -136,7 +153,7 @@ fn check_entry(e: &Value, out: &Path, account: u32, bls: &str) -> (u32, Vec<u8>)
     let calldata = hex::decode(e["calldata"].as_str().unwrap()).unwrap();
     let leaf = register::check_validator_calldata(Eip8483::HegotaDevnet1, CHAIN.into(), &calldata).unwrap();
     assert_eq!(e["leaf_index"], leaf);
-    let m = output::done(out, &path(account)).unwrap();
+    let m = entry(out, account);
     let pk = hex::decode_array::<40>(&m.pubkey).unwrap();
     assert_eq!(e["xmss_pubkey"], format!("0x{}", m.pubkey));
     assert_eq!(e["vrf_root"], format!("0x{}", m.vrf_root));
@@ -164,27 +181,30 @@ fn history(file: &Path, account_pk: &str) -> Vec<(u32, u32)> {
     f.history(&hex::decode_array(account_pk).unwrap())
 }
 
-/// Writes an ERC-8519 keystore for a pruned test bundle, which generate never does, so keystore mode can be run on
-/// a key that builds in a second. Cheap PBKDF2: test only.
-fn add_keystore(out: &Path, account: u32) {
+/// Adds an ERC-8519 keystore to a pruned test key, which generate never does, so keystore mode can be run on
+/// a key that builds in a second.
+fn add_keystore(out: &Path, path: &KeyPath, kdf: Kdf) {
     let seed = derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
-    let account_seed = derive::account_seed(&seed[..], &path(account)).unwrap();
-    let m = output::done(out, &path(account)).unwrap();
+    let account_seed = derive::account_seed(&seed[..], path).unwrap();
+    let mut all = output::read_manifest(out).unwrap();
+    let m = all.get(path).unwrap().clone();
     let pk = hex::decode_array::<40>(&m.pubkey).unwrap();
-    let ks =
-        keystore::encrypt(&account_seed, PASSWORD, &pk, &path(account).to_string(), Kdf::Pbkdf2 { c: 16 }).unwrap();
-    let dir = output::validator_dir(out, &path(account));
-    std::fs::write(dir.join("keystore.json"), ks.to_json()).unwrap();
+    let ks = keystore::encrypt(&account_seed, PASSWORD, &pk, &path.to_string(), kdf).unwrap();
+    std::fs::write(out.join(KEYS_DIR).join(m.names().keystore()), ks.to_json()).unwrap();
+    all.put(KeyEntry { keystore: Some(m.names().keystore()), ..m });
+    std::fs::write(out.join("manifest.json"), all.to_json()).unwrap();
 }
 
-fn copy_bundle(from: &Path, to: &Path) {
-    for a in 0..2 {
-        let (src, dst) = (output::validator_dir(from, &path(a)), output::validator_dir(to, &path(a)));
-        std::fs::create_dir_all(&dst).unwrap();
-        for f in ["xmss.cache", "vrf.cache", "manifest.json", "keystore.json"] {
-            std::fs::copy(src.join(f), dst.join(f)).unwrap();
+/// Copies `out` without the EIP-8559 files and registrations.
+fn copy_without_history(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.join(KEYS_DIR)).unwrap();
+    std::fs::copy(from.join("manifest.json"), to.join("manifest.json")).unwrap();
+    for f in std::fs::read_dir(from.join(KEYS_DIR)).unwrap().map(|e| e.unwrap().path()) {
+        if !f.to_str().unwrap().ends_with(".lock") {
+            std::fs::copy(&f, to.join(KEYS_DIR).join(f.file_name().unwrap())).unwrap();
         }
     }
+    forget_histories(to);
 }
 
 #[test]
@@ -201,8 +221,8 @@ fn mnemonic_and_keystore_give_the_same_registration() {
     let mut calls = Vec::new();
     for a in 0..2u32 {
         let (leaf, calldata) = check_entry(&first[a as usize], &out, a, BLS[a as usize]);
-        let file = output::validator_dir(&out, &path(a)).join("signing_protection.json");
-        let pk = output::done(&out, &path(a)).unwrap().pubkey;
+        let file = sp(&out, a);
+        let pk = entry(&out, a).pubkey;
         assert_eq!(history(&file, &pk), vec![(leaf, leaf)], "the leaf is recorded");
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         let raw: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -215,10 +235,10 @@ fn mnemonic_and_keystore_give_the_same_registration() {
 
     // From a keystore, in a copy of the bundle without the EIP-8559 files: the same leaves and the same bytes.
     for a in 0..2 {
-        add_keystore(&out, a);
+        add_keystore(&out, &path(a), Kdf::Pbkdf2 { c: 16 });
     }
     let out2 = dir.join("out2");
-    copy_bundle(&out, &out2);
+    copy_without_history(&out, &out2);
     let pw = private(&dir.join("pw.txt"), &format!("{PASSWORD}\n"));
     let ks_args = ["--no-history", "--keystore-password-file", pw.to_str().unwrap()];
     let o = run(register_cmd(&dir, &out2, &ks_args));
@@ -236,8 +256,8 @@ fn mnemonic_and_keystore_give_the_same_registration() {
     for a in 0..2usize {
         let leaf = calls[a].0;
         assert_eq!(third[a]["leaf_index"], (leaf + 1) % (1 << 12));
-        let file = output::validator_dir(&out2, &path(a as u32)).join("signing_protection.json");
-        let pk = output::done(&out2, &path(a as u32)).unwrap().pubkey;
+        let file = sp(&out2, a as u32);
+        let pk = entry(&out2, a as u32).pubkey;
         assert_eq!(history(&file, &pk), vec![(leaf, leaf), ((leaf + 1) % 4096, (leaf + 1) % 4096)]);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -254,10 +274,10 @@ fn one_shared_signing_protection_file() {
     assert!(o.status.success(), "{}", stderr(&o));
     let regs = registrations(&out);
     for a in 0..2u32 {
-        let pk = output::done(&out, &path(a)).unwrap().pubkey;
+        let pk = entry(&out, a).pubkey;
         let leaf = regs[a as usize]["leaf_index"].as_u64().unwrap() as u32;
         assert_eq!(history(&file, &pk), vec![(leaf, leaf)]);
-        assert!(!output::validator_dir(&out, &path(a)).join("signing_protection.json").exists());
+        assert!(!sp(&out, a).exists());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -270,15 +290,15 @@ fn generate_writes_the_empty_signing_protection_file() {
     generate_on(&dir, CHAIN, &[]);
     let out = dir.join("out");
     for a in 0..2 {
-        let pk = hex::decode_array::<40>(&output::done(&out, &path(a)).unwrap().pubkey).unwrap();
-        let file = output::validator_dir(&out, &path(a)).join("signing_protection.json");
+        let pk = hex::decode_array::<40>(&entry(&out, a).pubkey).unwrap();
+        let file = sp(&out, a);
         let f = protection::read(&file, &gvr()).unwrap().unwrap();
         assert!(f.history(&pk).is_empty());
         assert!(f.to_json().contains(&format!("0x{}", hex::encode(&pk))));
     }
     // A rebuild keeps the file and the leaves it records.
-    let f0 = output::validator_dir(&out, &path(0)).join("signing_protection.json");
-    let pk0 = hex::decode_array::<40>(&output::done(&out, &path(0)).unwrap().pubkey).unwrap();
+    let f0 = sp(&out, 0);
+    let pk0 = hex::decode_array::<40>(&entry(&out, 0).pubkey).unwrap();
     let mut used = Interchange::new(gvr());
     used.record(&pk0, 7);
     protection::write(&f0, &used).unwrap();
@@ -291,10 +311,11 @@ fn generate_writes_the_empty_signing_protection_file() {
     let o = generate_on(&dir, other, &[]);
     assert!(stderr(&o).contains("no EIP-8559 file is written"), "{}", stderr(&o));
     let p0 = KeyPath::validator(other, 0).unwrap();
-    assert!(!output::validator_dir(&dir.join("out"), &p0).join("signing_protection.json").exists());
+    let e = output::done(&dir.join("out"), &p0).unwrap().unwrap();
+    let file = dir.join("out").join(KEYS_DIR).join(Names::new(&p0, e.time).signing_protection());
+    assert!(e.signing_protection.is_none() && !file.exists());
     let root = [0x42; 32];
     generate_on(&dir, other, &["--force", "--genesis-validators-root", &hex::encode(&root)]);
-    let file = output::validator_dir(&dir.join("out"), &p0).join("signing_protection.json");
     assert!(protection::read(&file, &root).unwrap().is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -310,7 +331,7 @@ fn refusals() {
         assert!(!o.status.success(), "should fail: {why}");
         assert!(stderr(&o).contains(why), "want {why:?} in {}", stderr(&o));
     };
-    let no_file = |a: u32| !output::validator_dir(&out, &path(a)).join("signing_protection.json").exists();
+    let no_file = |a: u32| !sp(&out, a).exists();
 
     // No EIP-8559 file, nobody to confirm: nothing signed or written.
     fails(register_cmd(&dir, &out, &[]).args(&mn), "--no-history");
@@ -335,12 +356,12 @@ fn refusals() {
 
     // An EIP-8559 file of another chain.
     let other = Interchange::new([0x99; 32]);
-    let f0 = output::validator_dir(&out, &path(0)).join("signing_protection.json");
+    let f0 = sp(&out, 0);
     protection::write(&f0, &other).unwrap();
     fails(&mut register_cmd(&dir, &out, &mn_hist), "another chain");
 
     // A key whose leaves are all used: refused, and its file is unchanged.
-    let pk0 = hex::decode_array::<40>(&output::done(&out, &path(0)).unwrap().pubkey).unwrap();
+    let pk0 = hex::decode_array::<40>(&entry(&out, 0).pubkey).unwrap();
     let mut used = Interchange::new(gvr());
     for leaf in 0..4096 {
         used.record(&pk0, leaf);
@@ -352,25 +373,47 @@ fn refusals() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The full 2^32-leaf test key (test-seed mode, `build-test-seed` output; skipped when missing): the history goes
-/// to a file of the test, never into the shared bundle.
+/// The output directory of the full test key, for `--bundle`: `dir` as it is, or a copy in `to` of a key folder from
+/// before `validator_keys`, which had the same files under other names.
+fn full32_out(dir: &Path, to: &Path) -> PathBuf {
+    if dir.join(KEYS_DIR).exists() {
+        return dir.to_path_buf();
+    }
+    let mut m: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let n = Names::new(&KeyPath::validator(1, 0).unwrap(), m["created_unix"].as_u64().unwrap());
+    std::fs::create_dir_all(to.join(KEYS_DIR)).unwrap();
+    for (old, field, new) in
+        [("keystore.treecache", "treecache", n.treecache()), ("vrf.cache", "vrf_cache", n.vrfcache())]
+    {
+        std::fs::copy(dir.join(old), to.join(KEYS_DIR).join(&new)).unwrap();
+        m[field]["file"] = new.into();
+    }
+    m["xmss_cache"] = Value::Null;
+    m["mnemonic_language"] = "none".into(); // missing in the oldest manifests
+    m["time"] = m["created_unix"].clone();
+    let doc = serde_json::json!({ "manifest_version": 2, "tool": "pqkeygen", "keys": [m] });
+    std::fs::write(to.join("manifest.json"), doc.to_string()).unwrap();
+    to.to_path_buf()
+}
+
+/// The full 2^32-leaf test key (test-seed mode, PQKEYGEN_FULL32_DIR; skipped when missing) signs from its .treecache:
+/// there is no .xmsscache. The history goes to a file of the test, never into the shared directory.
 #[test]
-fn full_test_key_from_its_bundle() {
-    let Ok(bundle) = std::env::var("PQKEYGEN_FULL32_BUNDLE") else {
-        eprintln!("skipped: PQKEYGEN_FULL32_BUNDLE is not set");
-        return;
-    };
-    if !Path::new(&bundle).join("xmss.cache").exists() {
-        eprintln!("skipped: no full32 bundle at {bundle}");
+fn full_test_key_from_its_treecache() {
+    if pqkeygen_backend::conformance::full32().is_none() {
         return;
     }
     let dir = tmp("full32");
+    let bundle = full32_out(Path::new(&std::env::var("PQKEYGEN_FULL32_DIR").unwrap()), &dir.join("key"));
+    let [e] = &output::read_manifest(&bundle).unwrap().keys[..] else { panic!("one key") };
+    assert!(e.treecache.is_some() && !bundle.join(KEYS_DIR).join(e.names().xmsscache()).exists());
     let seed = hex::encode(b"full32-TEST-seed-NOT-A-REAL-KEY!");
     let file = dir.join("sp.json");
     let mut c = Command::new(bin());
     c.env("PQKEYGEN_ALLOW_TEST_SEEDS", "1")
         .args(["register", "--eip8483", "eip8483-pr12998", "--chain-id", "560048", "--validators", "0"])
-        .args(["--xmss-seed-hex", &seed, "--vrf-seed-hex", &seed, "--bundle", &bundle])
+        .args(["--xmss-seed-hex", &seed, "--vrf-seed-hex", &seed, "--bundle"])
+        .arg(&bundle)
         .arg("--bls-pubkeys-file")
         .arg(bls_file(&dir, &BLS[..1]))
         .arg("--signing-protection")
@@ -388,5 +431,53 @@ fn full_test_key_from_its_bundle() {
     let hoodi = protection::known_genesis_validators_root(560048).unwrap();
     let f = protection::read(&file, &hoodi).unwrap().unwrap();
     assert_eq!(f.history(&calldata[48..88].try_into().unwrap()), vec![(leaf, leaf)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// EthStaker's own code on our files, both ways: its names, its keystore class and its `pq-registration` in reuse mode,
+/// which records its leaves in our files; then `register`, which must skip those leaves. Needs a checkout of the EthStaker
+/// deposit CLI and a Python with its requirements: PQKEYGEN_ETHSTAKER and PQKEYGEN_ETHSTAKER_PYTHON.
+#[test]
+fn ethstaker_uses_the_same_folder() {
+    let (Ok(checkout), Ok(python)) = (std::env::var("PQKEYGEN_ETHSTAKER"), std::env::var("PQKEYGEN_ETHSTAKER_PYTHON"))
+    else {
+        eprintln!("skipped: PQKEYGEN_ETHSTAKER and PQKEYGEN_ETHSTAKER_PYTHON are not set");
+        return;
+    };
+    let dir = tmp("ethstaker");
+    let out = dir.join("out");
+    let (chain, root) = (31337, "21".repeat(32));
+    let paths = [0, 1].map(|a| KeyPath::validator(chain, a).unwrap());
+    let o = generate_on(&dir, chain, &["--genesis-validators-root", &root]);
+    assert!(o.status.success());
+    for p in &paths {
+        add_keystore(&out, p, Kdf::SCRYPT);
+    }
+    let pw = private(&dir.join("pw.txt"), &format!("{PASSWORD}\n"));
+    let setting = serde_json::json!({
+        "network_name": "pqkeygen-test", "genesis_fork_version": "20000910", "exit_fork_version": "40000910",
+        "chain_id": chain, "genesis_validator_root": root,
+    });
+    let mut c = Command::new(python);
+    c.arg("-I").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ci/ethstaker-layout.py")).arg(checkout);
+    c.arg(&out).arg(dir.join("mnemonic.txt")).arg(&pw).arg(setting.to_string()).arg(BLS.join(","));
+    let o = run(c);
+    eprintln!("{}", String::from_utf8_lossy(&o.stdout));
+    assert!(o.status.success());
+
+    let used = |p: &KeyPath| {
+        let e = output::done(&out, p).unwrap().unwrap();
+        let file = out.join(KEYS_DIR).join(e.signing_protection.unwrap());
+        let gvr = hex::decode_array(&root).unwrap();
+        protection::read(&file, &gvr).unwrap().unwrap().history(&hex::decode_array(&e.pubkey).unwrap())
+    };
+    let theirs: Vec<_> = paths.iter().map(used).collect();
+    let extra = ["--genesis-validators-root", &root, "--keystore-password-file", pw.to_str().unwrap()];
+    let o = run(register_with(&dir, &out, "hegota-devnet-1", chain, &BLS, &extra));
+    assert!(o.status.success(), "{}", stderr(&o));
+    for (p, theirs) in paths.iter().zip(theirs) {
+        let next = (theirs[0].0 + 1) % (1 << 12);
+        assert_eq!(used(p), [theirs[0], (next, next)], "the same message, so the next leaf up");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

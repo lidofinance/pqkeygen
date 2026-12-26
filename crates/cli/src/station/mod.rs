@@ -5,8 +5,8 @@
 //! 2. Menu: new keys (new mnemonic), keys from my mnemonic, recover, check a key USB, resume a cut run.
 //! 3. Details: network, first validator index, count, passes, keystore password; a time estimate.
 //! 4. Mnemonic: typed word by word. A new one is shown and retyped in full; an existing one is in any BIP-39 list.
-//! 5. USB disks: the KEYSTORE USB (erased, GPT, LUKS2 in its one partition) holds keystores, checkpoints and the run
-//!    record; the PUBLIC USB (MBR, one FAT32 partition) gets the public bundle.
+//! 5. USB disks: the KEYSTORE USB (erased, GPT, LUKS2 in its one partition) holds what `generate` writes, checkpoints
+//!    and the run record; the PUBLIC USB (MBR, one FAT32 partition) gets the public bundle: the manifest and the caches.
 //! 6. Progress, then the public bundle's sha256 to write down, eject, power off.
 //!
 //! Secrets stay in memory: the mnemonic, the BIP-39 passphrase, the LUKS passphrase and the keystore password are
@@ -31,12 +31,13 @@ use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
 use pqkeygen_core::keystore::{Kdf, Keystore, encode_password};
-use pqkeygen_core::{ecc, output};
+use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, MANIFEST, Manifest};
+use pqkeygen_core::{ecc, protection};
 use zeroize::Zeroizing;
 
 use host::{Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use progress::{Progress, hms};
-use state::{CKPT_DIR, CKPT_KEY, KEYS_DIR, Mode, SUMMARY_FILE, SUMS_FILE, State};
+use state::{CKPT_DIR, CKPT_KEY, Mode, SUMMARY_FILE, SUMS_FILE, State};
 use term::Term;
 
 /// The networks the details screen offers by name.
@@ -153,9 +154,10 @@ const MIN_PASSWORD: usize = 12;
 /// Recover cannot know which leaves the keys used: that is only in the old KEYSTORE USB's files or their backup.
 const RECOVER_WARNING: &str = "\
 WARNING: a recovered key does not know which leaves it has used. Its new
-signing_protection.json, if there is one, lists none. If a key ever signed,
-also only its registration, put your latest copy of its old
-signing_protection.json in place of the new one before the key signs again.
+signing_protection file in validator_keys, if there is one, lists none. If a
+key ever signed, also only its registration, copy your latest old file over
+the new one before the key signs again. Keep the name of the new file: its
+number is that of the new keystore. Never leave two files for one key.
 Signing two messages at one leaf can let others forge signatures.";
 
 /// Hex in groups of four, eight groups a line: easier to copy onto paper.
@@ -777,17 +779,25 @@ impl<'a> Station<'a> {
         Err("three wrong passwords".into())
     }
 
-    /// Screen 5, public USB: erased and FAT32, or an existing PQPUBLIC one when `keep_existing`.
-    fn public_usb(&self, keystore: &Disk, keep_existing: bool) -> Result<PathBuf, String> {
+    /// Screen 5, public USB: erased and FAT32, or the PUBLIC USB of the run `resumed`, which is kept.
+    fn public_usb(&self, keystore: &Disk, resumed: Option<&State>) -> Result<PathBuf, String> {
         self.screen("PUBLIC USB");
         let before = self.disk_names();
-        self.say("Insert the PUBLIC USB stick. It gets the public keys, the manifests and the SHA256SUMS. Leave the");
+        self.say("Insert the PUBLIC USB stick. It gets the public keys, the caches and the SHA256SUMS. Leave the");
         self.say("KEYSTORE USB in.");
         self.ask("[Enter] when it is in: ")?;
         let d = self.pick_disk("PUBLIC", Some(&keystore.name), &before)?;
-        if keep_existing && d.fat.as_deref() == Some(PUBLIC_LABEL) {
-            self.say(&format!("{} is a PUBLIC USB of the station; it is kept and completed.", d.name));
-            return self.host.open_public(&d, false);
+        if let Some(state) = resumed
+            && d.fat.as_deref() == Some(PUBLIC_LABEL)
+        {
+            let root = self.host.open_public(&d, false)?;
+            match of_this_run(&root, state) {
+                Ok(()) => {
+                    self.say(&format!("{} is the PUBLIC USB of this run; it is kept and completed.", d.name));
+                    return Ok(root);
+                }
+                Err(why) => self.say(&format!("{} is a PUBLIC USB, but not of this run: {why}.", d.name)),
+            }
         }
         self.confirm_erase(&d)?;
         let root = self.host.format_public(&d)?;
@@ -810,7 +820,7 @@ impl<'a> Station<'a> {
             }
         };
         let (ks_disk, ks_root) = self.new_keystore_usb(&password)?;
-        let pub_root = self.public_usb(&ks_disk, false)?;
+        let pub_root = self.public_usb(&ks_disk, None)?;
         let state = State {
             version: 1,
             mode,
@@ -839,12 +849,12 @@ impl<'a> Station<'a> {
         self.ask("[Enter] when it is in: ")?;
         let d = self.pick_disk("earlier PUBLIC", None, &before)?;
         let root = self.host.open_public(&d, true)?;
-        let manifests = read_manifests(&root.join(KEYS_DIR))?;
+        let manifests = read_manifest(&root)?.keys;
         self.host.close_all()?;
-        let first = manifests.first().ok_or("no manifests under keys/ on that USB")?;
+        let first = manifests.first().ok_or(format!("no {MANIFEST} with keys on that USB"))?;
         let (chain_id, b) = (first.chain_id, first.b);
         if manifests.iter().any(|m| m.chain_id != chain_id || m.b != b || m.role != 0) {
-            return Err("the manifests differ in chain id, height or role; recover one kind at a time".into());
+            return Err("the keys differ in chain id, height or role; recover one kind at a time".into());
         }
         let expected: Vec<(u32, String)> = manifests.iter().map(|m| (m.account, m.pubkey.clone())).collect();
         self.say(&format!(
@@ -888,16 +898,17 @@ impl<'a> Station<'a> {
 
     fn resume(&mut self) -> Result<Next, String> {
         let (ks_disk, ks_root, luks) = self.open_keystore_usb(false)?;
+        let manifest = read_manifest(&ks_root)?;
         let state = State::load(&ks_root)?.ok_or("no station run on this USB")?;
         if state.finished {
             return Err("the run on this USB has finished; use 4 (check a key USB)".into());
         }
-        let out = ks_root.join(KEYS_DIR);
-        let done = state
+        let entries: Vec<&KeyEntry> = state
             .accounts
             .iter()
-            .filter(|&&a| Path::validator(state.chain_id, a).is_ok_and(|p| output::done(&out, &p).is_some()))
-            .count();
+            .filter_map(|&a| Path::validator(state.chain_id, a).ok().and_then(|p| manifest.get(&p)))
+            .collect();
+        let done = entries.len();
         self.screen("resume");
         self.say(&format!(
             "Run found: {} on {} (chain id {}), height {}, {} passes, {} of {} validators done.",
@@ -921,15 +932,11 @@ impl<'a> Station<'a> {
             }
             self.say("This mnemonic, or its passphrase, is not the one this run started with.");
         };
-        let existing = state.accounts.iter().find_map(|&a| {
-            let p = Path::validator(state.chain_id, a).ok()?;
-            let f = output::validator_dir(&out, &p).join("keystore.json");
-            f.exists().then_some(f)
-        });
+        let existing = entries.iter().find_map(|e| e.keystore.as_ref()).map(|n| ks_root.join(KEYS_DIR).join(n));
         let password = self.keystore_password(existing.as_deref(), Some(&luks))?;
         let pub_root = match state.mode {
             Mode::Recover => None,
-            _ => Some(self.public_usb(&ks_disk, true)?),
+            _ => Some(self.public_usb(&ks_disk, Some(&state))?),
         };
         self.build(state, &ks_root, pub_root.as_deref(), &secret, &password)
     }
@@ -954,7 +961,7 @@ impl<'a> Station<'a> {
         };
         mounted(self.host)?;
         self.screen("building");
-        let out = ks_root.join(KEYS_DIR);
+        let out = ks_root.to_path_buf();
         let ckpt_dir = ks_root.join(CKPT_DIR);
         let key_file = ks_root.join(CKPT_KEY);
         let ckpt_key = if key_file.exists() { CkptKey::from_file(&key_file) } else { CkptKey::create_file(&key_file) }
@@ -968,7 +975,9 @@ impl<'a> Station<'a> {
             out: out.clone(),
             ckpt_dir,
             ckpt_key,
+            ckpt_key_file: None,
             run: output::RunNotes {
+                time: state.started_unix,
                 ecc: ecc_now,
                 single_pass_accepted_by: (state.passes == 1).then(|| "prompt".to_string()),
                 mnemonic_languages: secret.languages.clone(),
@@ -980,13 +989,14 @@ impl<'a> Station<'a> {
         let progress = Progress::new(self.term, self.host, state.passes, speed.key_secs(state.b, state.passes), n);
         let mut built = 0;
         let mut pubkeys = Vec::new();
+        let mut public = Manifest::default();
         // Each key's empty EIP-8559 file goes next to its keystore, when the chain's root is built in.
-        let gvr = pqkeygen_core::protection::known_genesis_validators_root(state.chain_id);
+        let gvr = protection::known_genesis_validators_root(state.chain_id);
         for (i, &a) in state.accounts.iter().enumerate() {
             let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
             mounted(self.host)?;
             progress.start_key(i, &path.to_string());
-            if output::done(&out, &path).is_some() {
+            if output::before_build(&out, &path, false, gvr.as_ref(), None).map_err(|e| e.to_string())?.is_some() {
                 self.say("   done in an earlier run, skipped");
                 progress.key_done(true);
             } else {
@@ -996,11 +1006,18 @@ impl<'a> Station<'a> {
                 let ks =
                     |pk: &[u8; 40]| crate::make_keystore(&account_seed, password, pk, &path, Kdf::SCRYPT).map(Some);
                 let say = |line: &str| progress.line(line);
-                crate::build_one(&mut c, &seeds, &spec, &ks, true, gvr.as_ref(), &say)?;
+                let store = crate::Store {
+                    keystore: &ks,
+                    treecache: true,
+                    gvr: gvr.as_ref(),
+                    force: false,
+                    seed: Some(&secret.seed[..]),
+                };
+                crate::build_one(&mut c, &seeds, &spec, &store, &say)?;
                 progress.key_done(false);
                 built += 1;
             }
-            let m = output::done(&out, &path).ok_or("manifest unreadable")?;
+            let m = read_manifest(&out)?.get(&path).cloned().ok_or("the new key is not in the manifest")?;
             if let Some(want) = expected.get(&a) {
                 if *want != m.pubkey {
                     return Err(format!(
@@ -1012,7 +1029,8 @@ impl<'a> Station<'a> {
                 self.say("   matches the earlier PUBLIC USB");
             }
             if let Some(pr) = pub_root {
-                copy_public(&out, pr, &path)?;
+                public.put(m.clone());
+                copy_public(&out, pr, &m, &public)?;
             }
             pubkeys.push((path, m.pubkey));
         }
@@ -1095,12 +1113,12 @@ impl<'a> Station<'a> {
     /// Menu 4: opens the KEYSTORE USB read-only and checks every key; then, if given, the PUBLIC USB.
     fn check_usb(&mut self) -> Result<Next, String> {
         let (ks_disk, ks_root, _) = self.open_keystore_usb(true)?;
-        let out = ks_root.join(KEYS_DIR);
-        let manifests = read_manifests(&out)?;
-        if manifests.is_empty() {
+        let out = ks_root;
+        let manifest = read_manifest(&out)?;
+        if manifest.keys.is_empty() {
             return Err("no keys on this USB".into());
         }
-        if let Ok(Some(s)) = State::load(&ks_root) {
+        if let Ok(Some(s)) = State::load(&out) {
             self.say(&format!(
                 "Run record: {} validators on {}, {}.",
                 s.accounts.len(),
@@ -1108,42 +1126,23 @@ impl<'a> Station<'a> {
                 if s.finished { "finished" } else { "NOT finished (use 5 to resume)" }
             ));
         }
-        let with_keystore = manifests.iter().any(|m| m.keystore.is_some());
+        let with_keystore = manifest.keys.iter().any(|m| m.keystore.is_some());
         let password = if with_keystore { Some(self.hidden("Keystore password: ")?) } else { None };
         let mut bad = 0;
-        for m in &manifests {
-            let path = Path::validator(m.chain_id, m.account).map_err(|e| e.to_string())?;
-            let dir = output::validator_dir(&out, &path);
-            let mut problems = Vec::new();
-            if let Err(e) = output::check_bundle(&dir, m) {
-                problems.push(e.to_string());
-            }
-            if let (Some(name), Some(pw)) = (&m.keystore, &password) {
-                match std::fs::read_to_string(dir.join(name))
-                    .map_err(|e| e.to_string())
-                    .and_then(|j| Keystore::from_json(&j).map_err(|e| e.to_string()))
-                {
-                    Ok(ks) if ks.pubkey != m.pubkey => {
-                        problems.push("keystore pubkey differs from the manifest".into())
-                    }
-                    Ok(ks) => {
-                        if ks.decrypt(pw).is_err() {
-                            problems.push("the password does not open the keystore".into());
-                        }
-                    }
-                    Err(e) => problems.push(format!("keystore: {e}")),
-                }
-            } else if m.keystore.is_none() {
-                problems.push("no keystore".into());
-            }
+        for m in &manifest.keys {
+            let problems = key_problems(&out, &manifest, m, password.as_ref().map(|p| p.as_str()));
             if problems.is_empty() {
-                self.say(&format!("  OK    {path}  {}...", &m.pubkey[..16]));
+                self.say(&format!("  OK    {}  {}...", m.path, &m.pubkey[..16]));
             } else {
                 bad += 1;
-                self.say(&format!("  FAIL  {path}: {}", problems.join("; ")));
+                self.say(&format!("  FAIL  {}: {}", m.path, problems.join("; ")));
             }
         }
-        self.say(&format!("\nKEYSTORE USB: {} keys, {} with problems.", manifests.len(), bad));
+        for n in output::unlisted(&out, &manifest).map_err(|e| e.to_string())? {
+            bad += 1;
+            self.say(&format!("  FAIL  {n}: not in the manifest"));
+        }
+        self.say(&format!("\nKEYSTORE USB: {} keys, {} with problems.", manifest.keys.len(), bad));
         if self.ask("\nCompare with the PUBLIC USB too? [Enter] yes   [s] skip: ")? != "s" {
             let before = self.disk_names();
             self.say("Insert the PUBLIC USB (it is only read); leave the KEYSTORE USB in.");
@@ -1160,9 +1159,9 @@ impl<'a> Station<'a> {
                     self.say(&format!("SHA256SUMS: FAIL: {e}"));
                 }
             }
-            let public = read_manifests(&pr.join(KEYS_DIR))?;
-            for m in &manifests {
-                match public.iter().find(|p| p.path == m.path) {
+            let public = read_manifest(&pr)?;
+            for m in &manifest.keys {
+                match public.keys.iter().find(|p| p.path == m.path) {
                     Some(p) if p.pubkey == m.pubkey => {}
                     Some(_) => {
                         bad += 1;
@@ -1205,18 +1204,72 @@ fn compact(v: &[u32]) -> String {
     parts.join(", ")
 }
 
-/// Every `keys/*/manifest.json` under `dir`, sorted by account. A missing directory is an empty list.
-fn read_manifests(dir: &FsPath) -> Result<Vec<output::Manifest>, String> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
-    let mut v = Vec::new();
-    for e in entries.filter_map(|e| e.ok()) {
-        let f = e.path().join("manifest.json");
-        if let Ok(b) = std::fs::read(&f) {
-            v.push(output::Manifest::from_json(&b).map_err(|e| format!("{}: {e}", f.display()))?);
+fn read_manifest(root: &FsPath) -> Result<Manifest, String> {
+    output::read_manifest(root).map_err(|e| e.to_string())
+}
+
+/// What is wrong with one key of the KEYSTORE USB: its files against the manifest, the keystore under `password`, the
+/// caches under the keystore's seed, and the used-leaf file.
+fn key_problems(out: &FsPath, manifest: &Manifest, m: &KeyEntry, password: Option<&str>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut check = |r: Result<(), String>| problems.extend(r.err());
+    let text = |e: output::Error| e.to_string();
+    check(m.key_path().and_then(|p| output::find(out, manifest, &p)).map(|_| ()).map_err(text));
+    check(output::check_history(out, m).map_err(text));
+    if let (Some(name), Some(gvr)) = (&m.signing_protection, protection::known_genesis_validators_root(m.chain_id)) {
+        check(match protection::read(&out.join(KEYS_DIR).join(name), &gvr) {
+            Ok(Some(h)) if !h.pubkeys().iter().any(|k| pqkeygen_core::hex::encode(k) == m.pubkey) => {
+                Err(format!("{name} is of another key"))
+            }
+            Ok(_) => Ok(()), // a missing file is reported above
+            Err(e) => Err(e.to_string()),
+        });
+    }
+    check(output::check_caches(out, m).map_err(text));
+    let (Some(name), Some(pw)) = (&m.keystore, password) else {
+        check(Err("no keystore".into()));
+        return problems;
+    };
+    let ks = std::fs::read_to_string(out.join(KEYS_DIR).join(name))
+        .map_err(|e| e.to_string())
+        .and_then(|j| Keystore::from_json(&j).map_err(|e| e.to_string()));
+    match ks {
+        Ok(ks) if ks.pubkey != m.pubkey => check(Err("keystore pubkey differs from the manifest".into())),
+        Ok(ks) => match (ks.decrypt(pw), pqkeygen_core::hex::decode_array::<40>(&ks.pubkey)) {
+            (Ok(seed), Some(pubkey)) => {
+                let seeds = KeySeeds::from_account_seed(&seed);
+                check(output::load_key(out, m, &seeds, &pubkey).map(|_| ()).map_err(text));
+            }
+            _ => check(Err("the password does not open the keystore".into())),
+        },
+        Err(e) => check(Err(format!("keystore: {e}"))),
+    }
+    problems
+}
+
+/// Whether a PUBLIC USB can be completed by the run `state`: all its key files, if any, are the run's caches. The
+/// manifest does not matter, since the run writes it again.
+fn of_this_run(root: &FsPath, state: &State) -> Result<(), String> {
+    output::check_layout(root).map_err(|e| e.to_string())?;
+    let mut known = std::collections::BTreeSet::new();
+    for &a in &state.accounts {
+        let n = output::Names::new(&Path::validator(state.chain_id, a).map_err(|e| e.to_string())?, state.started_unix);
+        known.extend([n.treecache(), n.vrfcache(), n.xmsscache()]);
+    }
+    let dir = root.join(KEYS_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(d) => d,
+        // An earlier run's manifest without its folder is of no use, but it is not ours either.
+        Err(_) if root.join(MANIFEST).exists() => return Err(format!("it has a {MANIFEST} without {KEYS_DIR}")),
+        Err(_) => return Ok(()),
+    };
+    for e in entries {
+        let n = e.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
+        if !known.contains(&n) {
+            return Err(format!("it has {n}"));
         }
     }
-    v.sort_by_key(|m| (m.chain_id, m.account));
-    Ok(v)
+    Ok(())
 }
 
 /// Writes `bytes` and syncs. No chmod: the PUBLIC USB is FAT.
@@ -1225,23 +1278,23 @@ fn write_synced(path: &FsPath, bytes: &[u8]) -> Result<(), String> {
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The public files of one validator to the PUBLIC USB, then checked against its manifest there.
-fn copy_public(out: &FsPath, pub_root: &FsPath, path: &Path) -> Result<(), String> {
-    let src = output::validator_dir(out, path);
-    let dst = output::validator_dir(&pub_root.join(KEYS_DIR), path);
+/// The caches of one key to the PUBLIC USB, checked there against the manifest; then `manifest`, the keys copied so far.
+fn copy_public(out: &FsPath, pub_root: &FsPath, m: &KeyEntry, manifest: &Manifest) -> Result<(), String> {
+    let (src, dst) = (out.join(KEYS_DIR), pub_root.join(KEYS_DIR));
     std::fs::create_dir_all(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    for name in ["xmss.cache", "vrf.cache", "keystore.treecache", "manifest.json"] {
-        let s = src.join(name);
-        if s.exists() {
-            let bytes = std::fs::read(&s).map_err(|e| format!("{}: {e}", s.display()))?;
-            write_synced(&dst.join(name), &bytes)?;
-        }
+    for f in m.caches() {
+        let s = src.join(&f.file);
+        let bytes = std::fs::read(&s).map_err(|e| format!("{}: {e}", s.display()))?;
+        write_synced(&dst.join(&f.file), &bytes)?;
     }
-    let m = output::done(&pub_root.join(KEYS_DIR), path).ok_or("manifest unreadable on the PUBLIC USB")?;
-    output::check_bundle(&dst, &m).map_err(|e| format!("PUBLIC USB: {e}"))
+    output::check_caches(pub_root, m).map_err(|e| format!("PUBLIC USB: {e}"))?;
+    let (tmp, file) = (pub_root.join(format!("{MANIFEST}.tmp")), pub_root.join(MANIFEST));
+    write_synced(&tmp, manifest.to_json().as_bytes())?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+    File::open(pub_root).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", pub_root.display()))
 }
 
-/// Every file under `root/keys` and the summary, as `sha256  relative/path` lines, sorted.
+/// Every file under `root/validator_keys`, the manifest and the summary, as `sha256  relative/path` lines, sorted.
 fn sums_lines(root: &FsPath) -> Result<String, String> {
     fn walk(root: &FsPath, dir: &FsPath, v: &mut Vec<String>) -> Result<(), String> {
         for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -1258,8 +1311,10 @@ fn sums_lines(root: &FsPath) -> Result<String, String> {
     }
     let mut v = Vec::new();
     walk(root, &root.join(KEYS_DIR), &mut v)?;
-    let summary = std::fs::read(root.join(SUMMARY_FILE)).map_err(|e| format!("{SUMMARY_FILE}: {e}"))?;
-    v.push(format!("{}  {SUMMARY_FILE}", output::sha256_hex(&summary)));
+    for name in [MANIFEST, SUMMARY_FILE] {
+        let bytes = std::fs::read(root.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        v.push(format!("{}  {name}", output::sha256_hex(&bytes)));
+    }
     v.sort_by(|a, b| a[66..].cmp(&b[66..]));
     Ok(v.iter().map(|l| format!("{l}\n")).collect())
 }

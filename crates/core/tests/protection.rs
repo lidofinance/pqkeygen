@@ -192,3 +192,23 @@ fn known_roots() {
     assert_eq!(root(560048).unwrap(), "212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f");
     assert!(root(7).is_none());
 }
+
+/// Two files that both record leaves of one key: each gets the ranges it lacks, once.
+#[test]
+fn ranges_of_another_file_are_added_once() {
+    let (key, other) = ([1u8; 40], [2u8; 40]);
+    let mut a = Interchange::new([9; 32]);
+    a.record(&key, 5);
+    assert!(!a.is_unused());
+    let mut b = Interchange::new([9; 32]);
+    b.add_key(&key);
+    b.add_key(&other);
+    assert!(b.is_unused());
+    assert_eq!(b.pubkeys(), [key, other]);
+    for _ in 0..2 {
+        b.add_ranges(&key, &a.history(&key));
+        b.add_ranges(&key, &[(7, 9)]);
+    }
+    assert_eq!(b.history(&key), [(5, 5), (7, 9)]);
+    assert!(b.history(&other).is_empty());
+}
