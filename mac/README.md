@@ -11,7 +11,8 @@ use it with a real mnemonic.
 
 Every step below except 8 passed on an Apple M1 (16 GB, macOS 27.3.1, Rust 1.99.1) with the default variant,
 interleaved lanes and the round loop: conformance with the full 2^32 VRF root on the GPU, and end to end on metal and
-cpu with the same keys. The README has the timings. The optional embedded metallib has not been run on a Mac.
+cpu with the same keys. [docs/backends.md](../docs/backends.md#measurements) has the timings. The
+optional embedded metallib has not been run on a Mac.
 
 ## Running it
 

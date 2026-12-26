@@ -1,6 +1,6 @@
 # Security policy
 
-pqkeygen is not audited. It is for Ethereum devnets and testnets, not for mainnet.
+For Ethereum devnets and testnets, not for mainnet.
 
 ## Report a vulnerability
 

@@ -1,5 +1,5 @@
-# The unsafe code under AddressSanitizer and Miri (ci/memory.sh; README,
-# Fuzzing and memory checks, says what they reach). Runs nightly and by
+# The unsafe code under AddressSanitizer and Miri (ci/memory.sh;
+# docs/testing.md says what they reach). Runs nightly and by
 # hand. The nightly Rust (ci/nightly.env) is for this workflow and
 # fuzz-nightly only.
 name: memory-nightly

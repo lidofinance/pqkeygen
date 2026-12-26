@@ -38,8 +38,8 @@ Every commit is signed (GPG or SSH, with a key on your GitHub account).
 - `ci/lint.sh` needs shellcheck, clang-format, hadolint, actionlint and zizmor, in the versions pinned in
   `.github/workflows/lint.yml`. `ci/lint.sh --fix` reformats the kernels. If a finding is wrong, ignore it on that
   line and give the reason.
-- CI has no GPU. If you change a kernel or a GPU backend, run the conformance suite on that backend (README, Tests)
-  and name the backends and cards you ran in the PR.
+- CI has no GPU. If you change a kernel or a GPU backend, run the conformance suite on that backend
+  ([docs/testing.md](docs/testing.md)) and name the backends and cards you ran in the PR.
 - Get at least one reviewer approval. The author does not count.
 - Squash when merging; the final commit follows the rules above.
 
@@ -47,7 +47,7 @@ Every commit is signed (GPG or SSH, with a key on your GitHub account).
 
 - Any code that signs returns the smallest valid randomizer. Read [AGENTS.md](AGENTS.md) before you touch it.
 - Do not edit `third_party/leanvm` by hand. Change `UPSTREAM` or a file in `patches/`, then run
-  `ci/check-leanvm-vendor.sh --write` (README, leanVM dependency).
+  `ci/check-leanvm-vendor.sh --write` ([docs/building.md](docs/building.md#the-leanvm-dependency)).
 - Pin every download in `container/` and `iso/` by SHA-256 or digest. Pin GitHub Actions by commit.
 - Tests use public test seeds and mnemonics only.
 

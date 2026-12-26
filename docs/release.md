@@ -1,13 +1,13 @@
 # Releases
 
 A release is a signed tag `v<version>` on `main`. `.github/workflows/release.yml` builds it and makes a draft; a human
-publishes the draft. Nothing here changes the status of the project: for Ethereum devnets and testnets, not for
-mainnet, with no audit and none planned.
+publishes the draft. A release does not change the status of the project: for Ethereum devnets and testnets, not
+for mainnet.
 
 ## Make a release
 
 1. Set `version` in the root `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and merge that to `main`.
-2. Run the conformance suite on each GPU backend (README, Tests). CI has no GPU.
+2. Run the conformance suite on each GPU backend ([testing.md](testing.md)). CI has no GPU.
 3. Rehearse: Actions, release, "Run workflow" on `main`. It builds and compares everything and makes no draft.
 4. Tag the commit on `main` and push the tag:
 

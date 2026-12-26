@@ -79,7 +79,7 @@ __constant__ uint64_t RC[24] = {
 #ifdef PQ_ROTATE_PLAIN
 #define PQ_ROTATE_NAME "plain"
 // The 64-bit form. ROCm 7.1.1 emits two 64-bit shifts and two v_or per rotate, not v_alignbit, and an RX 7700 XT
-// needs 16% more time for it (README, "The HIP build for AMD rotates the 32-bit halves").
+// needs 16% more time for it (docs/backends.md, "Rotates on AMD").
 __device__ __forceinline__ uint64_t rotl(uint64_t x, int n) { return n == 0 ? x : (x << n) | (x >> (64 - n)); }
 #else
 #define PQ_ROTATE_NAME "funnel"
@@ -106,8 +106,8 @@ __device__ __forceinline__ uint64_t rotl(uint64_t x, int n) {
 // How the Keccak round loops are compiled. Default: #pragma unroll, and the compiler decides (nvcc unrolls all 24;
 // ROCm 7.1.1 keeps plain as a loop and runs funnel as 2 passes of 12 unless build.rs raises the unroll threshold).
 // PQ_ROUNDS_LOOP (PQKEYGEN_HIP_ROUNDS=loop): #pragma unroll 1, one round of code in a loop over the constants, the
-// form that won on Apple GPUs (README, Metal). The state indices stay constants either way, so it stays in
-// registers.
+// form that won on Apple GPUs (docs/backends.md, "Metal variants"). The state indices stay constants either
+// way, so it stays in registers.
 #ifdef PQ_ROUNDS_LOOP
 #define PQ_ROUNDS_NAME "loop"
 #define PQ_ROUNDS _Pragma("unroll 1")

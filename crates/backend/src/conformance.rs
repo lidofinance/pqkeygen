@@ -15,7 +15,7 @@ use crate::{Error, SubtreeBackend, VrfJob, VrfValue, XmssDigest, XmssJob};
 
 /// The suite's seed. TEST ONLY, public.
 pub const TEST_SEED: &[u8; 32] = b"pqkeygen-TEST-seed-NOT-REAL-KEY!";
-/// The seed of the full 2^32 test key (full32), whose cache holds every level-10 node. README, Tests, says how to
+/// The seed of the full 2^32 test key (full32), whose cache holds every level-10 node. docs/testing.md says how to
 /// build it.
 pub const FULL32_SEED: &[u8; 32] = b"full32-TEST-seed-NOT-A-REAL-KEY!";
 /// The full32 key's public key, `P | root`, as pqkeygen's CUDA build gives it and the CPU confirms.
@@ -129,7 +129,7 @@ pub struct Full32 {
     pub vrf: PathBuf,
 }
 
-/// The full32 test key in PQKEYGEN_FULL32_DIR: the `--out` directory of `build-test-seed` (docs: "The full test key"),
+/// The full32 test key in PQKEYGEN_FULL32_DIR: the `--out` directory of `build-test-seed` (docs/testing.md, "The full test key"),
 /// or a key folder from before `validator_keys`. `None`, with a line that says so, if the variable is not set or the
 /// files are not there.
 pub fn full32() -> Option<Full32> {
