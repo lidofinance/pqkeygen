@@ -16,7 +16,7 @@ cuda = []
 # Vulkan compute, any vendor with shaderInt64. Building needs glslangValidator (GLSLANG_VALIDATOR or PATH).
 vulkan = ["dep:ash"]
 # AMD HIP, from the CUDA kernel source. Building needs hipcc: ROCM_PATH (default /opt/rocm), PQKEYGEN_HIP_ARCH
-# (default: three gfx targets, the four generic ISAs and amdgcnspirv; see README); PQKEYGEN_HIP_PLATFORM=nvidia builds it for NVIDIA through HIP instead.
+# (default: three gfx targets, the four generic ISAs and amdgcnspirv; see docs/backends.md); PQKEYGEN_HIP_PLATFORM=nvidia builds it for NVIDIA through HIP instead.
 hip = []
 # SYCL 2020. Building needs DPC++: DPCPP_HOME (default /opt/dpcpp), PQKEYGEN_SYCL_TARGETS (default spir64).
 sycl = []

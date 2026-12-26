@@ -2,7 +2,7 @@
 
 This decides which Keccak form the AMD HIP build uses. It times four builds of the same kernel source. An RX 7700 XT
 chose `funnel`, now the default (results below); an RDNA4 card has not run it yet. ROCm 7.1.1 compiles them very
-differently (README, "The HIP build for AMD rotates the 32-bit halves"); counts from `hipcc -S` for gfx1100 (gfx1201
+differently ([docs/backends.md](../../docs/backends.md#rotates-on-amd)); counts from `hipcc -S` for gfx1100 (gfx1201
 within 1%):
 
 | Form | Source | chains kernel | leaves kernel | code object |
@@ -13,7 +13,7 @@ within 1%):
 | `funnel-loop` | the halves, `#pragma unroll 1`, no unroll flag | 1,268, 174 `v_alignbit_b32` | 5,337 | 70 KB |
 
 The loop forms keep one round of code and run it 24 times. On an Apple M1 GPU that layout beat full unrolling by 13%
-for both lane forms timed both ways (README, Metal), most likely from code size. Funnel executes
+for both lane forms timed both ways ([docs/backends.md](../../docs/backends.md#metal-variants)), most likely from code size. Funnel executes
 8-9% fewer instructions per thread than plain; the loops add a counter, a branch and a round constant load per
 round. Only a real card shows which wins.
 

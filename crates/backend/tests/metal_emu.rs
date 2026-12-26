@@ -4,7 +4,7 @@
 //! one each test says SKIP. This checks the kernel source, not Apple's compiler or the Rust host code. The unroll
 //! pragmas are empty in C++, so PQ_ROUNDS_UNROLL only changes how the C++ compiler sees the loop.
 //!
-//! The full32 VRF checks read the VRF cache in PQKEYGEN_FULL32_DIR (a full 2^32 test key; README, Tests)
+//! The full32 VRF checks read the VRF cache in PQKEYGEN_FULL32_DIR (a full 2^32 test key; docs/testing.md)
 //! and skip, loudly, without it. PQKEYGEN_VRF_FULL=1 also builds the whole full32 VRF (2^32 slots, about 16 minutes
 //! on 8 threads of an i7-13700) with the default variant and checks its root.
 

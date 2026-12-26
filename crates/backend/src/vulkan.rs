@@ -89,8 +89,8 @@ pub struct KernelOptions {
 
 impl KernelOptions {
     /// Interleaved lanes, rounds as a loop: on dozen over the RTX 5060 Ti 18% faster at 2^24 leaves and 21% on the
-    /// full VRF than plain unrolled, the earlier default, and its pipelines compile in 1 s instead of 16 s (README,
-    /// Vulkan variants). On NVIDIA's own Windows driver it is second by 2.5%; `PQKEYGEN_VULKAN_*` picks another variant.
+    /// full VRF than plain unrolled, the earlier default, and its pipelines compile in 1 s instead of 16 s
+    /// (docs/backends.md, "Vulkan variants"). On NVIDIA's own Windows driver it is second by 2.5%; `PQKEYGEN_VULKAN_*` picks another variant.
     pub const DEFAULT: KernelOptions = KernelOptions { rotate: Rotate::Interleaved, rounds_loop: true };
 
     /// Every variant, the default first.

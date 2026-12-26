@@ -73,8 +73,8 @@ fn hip(out: &Path) {
     let rocm = PathBuf::from(env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into()));
     let platform = env::var("PQKEYGEN_HIP_PLATFORM").unwrap_or_else(|_| "amd".into());
     // The Keccak rotate: funnel (shifts on the 32-bit halves, the default, as the CUDA build) or plain (64-bit
-    // shifts). Funnel on AMD also raises the unroll threshold, which keeps the 24 rounds unrolled (README, "The HIP
-    // build for AMD rotates the 32-bit halves").
+    // shifts). Funnel on AMD also raises the unroll threshold, which keeps the 24 rounds unrolled (docs/backends.md,
+    // "Rotates on AMD").
     let rotate = env::var("PQKEYGEN_HIP_ROTATE").unwrap_or_else(|_| "funnel".into());
     // The Keccak rounds: unroll (default, the compiler decides) or loop (#pragma unroll 1, no unroll flag).
     let rounds = env::var("PQKEYGEN_HIP_ROUNDS").unwrap_or_else(|_| "unroll".into());

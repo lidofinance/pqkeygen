@@ -2,7 +2,7 @@
 //! own binary, vulkan_main.rs); PQKEYGEN_CUDA_DEVICE, PQKEYGEN_HIP_DEVICE, PQKEYGEN_SYCL_DEVICE and
 //! PQKEYGEN_METAL_DEVICE pick a device, and
 //! PQKEYGEN_FULL32_SCALE shrinks the full32 ranges for slow devices (a CPU through SYCL). The full32 checks need PQKEYGEN_FULL32_DIR,
-//! the directory with a full 2^32 test key (README, Tests), and are skipped, loudly, without it.
+//! the directory with a full 2^32 test key (docs/testing.md), and are skipped, loudly, without it.
 
 use pqkeygen_backend::conformance::{self, Outcome};
 use pqkeygen_backend::{Kind, Spec, SubtreeBackend};

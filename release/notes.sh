@@ -6,11 +6,11 @@ set -euo pipefail
 dist=${1:?} attested=${2:?}
 repo=${GITHUB_REPOSITORY:-lidofinance/pqkeygen}
 cat <<NOTES
-**For Ethereum devnets and testnets, not for mainnet. It has no audit, and none is planned.**
+**For Ethereum devnets and testnets, not for mainnet.**
 
 ## Files
 
-- \`pqkeygen-*-linux-x86_64-VARIANT.tar.gz\`: the binary for one kind of GPU. README, "Container build", says what each
+- \`pqkeygen-*-linux-x86_64-VARIANT.tar.gz\`: the binary for one kind of GPU. docs/building.md says what each
   variant needs on the machine that runs it.
 - \`pqkeygen-*-VARIANT.iso\`: the offline keygen station. \`.iso.notices.txt\` has its licences, \`.iso.sources.txt\` its
   Ubuntu source packages.

@@ -1,4 +1,4 @@
-# Fuzz targets for cargo-fuzz (README, Fuzzing and memory checks). A workspace of its own: the main workspace, its
+# Fuzz targets for cargo-fuzz (docs/testing.md). A workspace of its own: the main workspace, its
 # Cargo.lock and its builds never see this crate or its dependencies. Needs the nightly in ci/nightly.env.
 [package]
 name = "pqkeygen-fuzz"

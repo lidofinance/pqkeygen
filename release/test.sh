@@ -168,7 +168,7 @@ expect ok "it is a draft" -- grep -qx -e --draft "$GH_DIR/created"
 visibility '"private"'
 expect ok "draft: NVIDIA ISO, private repo" -- "$draft" "$tag" "$nv" "$tmp/nvsums" yes
 expect ok "it has the ISO" -- grep -q 'pqkeygen-nvidia.iso$' "$GH_DIR/created"
-expect ok "the notes have the status line" "**For Ethereum devnets and testnets, not for mainnet. It has no audit, and none is planned.**" -- "$repo/release/notes.sh" "$a" yes
+expect ok "the notes have the status line" "**For Ethereum devnets and testnets, not for mainnet.**" -- "$repo/release/notes.sh" "$a" yes
 expect ok "the notes say there is no attestation" "no build attestation" -- "$repo/release/notes.sh" "$a" no
 
 echo "== the notices of a binary"
