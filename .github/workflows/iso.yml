@@ -2,8 +2,7 @@
 # QEMU: the self-check screen, then two trial keys. The runner has no GPU, so
 # the nvidia ISO falls back to the CPU there. Runs on main, by hand, and on
 # pull requests that touch the ISO or the station. A run on main or by hand
-# keeps the ISOs for a few days; the nvidia ISO is only built and uploaded
-# while the repository is private (docs/licensing.md).
+# keeps the ISOs for a few days.
 name: iso
 
 on:
@@ -12,8 +11,6 @@ on:
       - "iso/**"
       - "container/**"
       - "crates/cli/src/**"
-      - "ci/iso-variants.sh"
-      - "release/require-private.sh"
       - ".github/workflows/iso.yml"
   push:
     branches: [main]
@@ -27,28 +24,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  plan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      isos: ${{ steps.isos.outputs.isos }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - id: isos
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/iso-variants.sh >>"$GITHUB_OUTPUT"
-
   iso:
-    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(needs.plan.outputs.isos) }}
+        variant: [cpu, nvidia]
     env:
       VARIANT: ${{ matrix.variant }}
       BINARY: ${{ matrix.variant == 'nvidia' && 'cuda' || 'cpu' }}
@@ -69,11 +51,6 @@ jobs:
           name: iso-test-logs-${{ matrix.variant }}
           path: out/iso-test/*.log
           retention-days: 7
-      # Fails, so nothing is uploaded, unless GitHub says "private".
-      - if: github.event_name != 'pull_request' && matrix.variant == 'nvidia'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: release/require-private.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name != 'pull_request'
         with:

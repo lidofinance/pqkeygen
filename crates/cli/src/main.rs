@@ -42,8 +42,8 @@ usage:
 
 generate options:
   --network NAME             mainnet, hoodi or sepolia. This or --network-file is required.
-  --network-file FILE        another network: a JSON file in the format of the EthStaker deposit CLI's
-                             --devnet_chain_setting, with chain_id and genesis_validator_root
+  --network-file FILE        another network: a JSON file with its name, chain id, genesis validators root and fork
+                             versions (docs/usage.md)
   --validators A..B          accounts A to B-1; also A..=B or a single A. Required.
   --out DIR                  output directory (0700): manifest.json and validator_keys/. A rerun skips the keys the
                              manifest has and adds the others. Required.

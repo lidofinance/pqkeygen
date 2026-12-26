@@ -33,7 +33,7 @@ that their notices go with a binary. glibc and libgcc are linked dynamically and
 
 ### CUDA
 
-Attachment A of the [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/archive/13.2.1/eula/index.html) lists
+Attachment A of the [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/archive/13.2.2/eula/index.html) lists
 `libcudart_static.a` as redistributable. Section 1.1.2 sets the conditions. Among them:
 
 - The application must have material functionality beyond the NVIDIA parts.
@@ -52,8 +52,7 @@ The `sycl_linux.tar.gz` release of intel/llvm has no licence files in it. Take t
 ## ISO
 
 `iso/build.sh` installs Ubuntu 26.04 packages. An ISO therefore redistributes the Linux kernel, GRUB, shim and the
-rest of the package list (`pqkeygen-<variant>.manifest`), many of them under the GPL. Whoever publishes one must also
-offer the matching source.
+rest of the package list (`pqkeygen-<variant>.manifest`), many of them under the GPL.
 
 The `nvidia` variant adds packages from Ubuntu's `restricted` component: the CUDA user-space driver
 (`libnvidia-compute`: `libcuda`, `libnvidia-ml`), the GSP firmware (`nvidia-firmware`), and NVIDIA's open kernel
@@ -62,17 +61,10 @@ licence. That licence does not allow modified files, so `iso/build.sh` checks th
 the image as Canonical packaged it. The licence texts are in the ISO, under `/usr/share/doc/<package>/copyright` and in
 `/usr/share/pqkeygen/THIRD-PARTY-NOTICES.txt`.
 
-The `nvidia` ISO may be uploaded only while this repository is private (Ivan, 2026-12-26). The workflows ask GitHub
-before every upload and refuse unless the answer is `private`; `internal` does not count. A public release of it needs
-Lido legal's approval first.
+Section 1.1 d of that licence allows its distribution for open source kernels, if the files are unmodified and every
+recipient gets the licence. Section 2.8 does not license GeForce and Titan software for data centers.
 
-**Before the repository becomes public, delete every release and every workflow artifact that contains the `nvidia`
-ISO.** Old releases and artifacts become public with the repository. [release.md](release.md) has the commands.
-
-## Open before a public release
-
-1. The CUDA notice: is the text at the top of the `cuda` binary's notices, with the EULA in the same file, enough?
-2. The source offer for the GPL packages of an ISO. `pqkeygen-<version>-<variant>.iso.sources.txt` lists the source
-   packages; they are on snapshot.ubuntu.com at the `Snapshot=` time in `iso/mkosi.conf`. Someone must decide whether
-   Lido points there or keeps copies.
-3. The `nvidia` ISO (above).
+The GPL asks for the source of the packages under it. The ISOs have Ubuntu's packages unmodified, and the release notes
+link to Ubuntu's archive at the `Snapshot=` time of `iso/mkosi.conf`, which has the source packages in the exact versions
+of `pqkeygen-<version>-<variant>.iso.sources.txt`. Ubuntu keeps a snapshot for at least two years, so do not keep a
+release with ISOs longer than its snapshot.

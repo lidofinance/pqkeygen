@@ -31,14 +31,14 @@ exit code 3. Other errors give exit code 1.
 
 ## Networks
 
-`--network` takes `mainnet`, `hoodi` or `sepolia`. For another network, `--network-file` takes the object of the
-EthStaker deposit CLI's `--devnet_chain_setting`:
+`--network` takes `mainnet`, `hoodi` or `sepolia`. For another network, `--network-file` takes a JSON file with
+its values (the `devnet_chain_setting` object of deposit tools):
 
     {"network_name": "my-devnet", "chain_id": 31337,
      "genesis_validator_root": "<32 bytes of hex>",
      "genesis_fork_version": "20000910", "exit_fork_version": "40000910"}
 
-`chain_id` and `genesis_validator_root` are optional for EthStaker, but pqkeygen needs both. `multiplier`,
+pqkeygen needs all of these keys. `multiplier`,
 `min_activation_amount` and `min_deposit_amount` may be there and are not used. Any other key is an error. A file that
 has some values of a built-in network must have all of them.
 

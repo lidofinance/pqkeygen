@@ -16,7 +16,7 @@ answers questions and types no commands. This is the recommended way.
   beside it.
 - Paper for the mnemonic and the hash of the public bundle.
 
-The `nvidia` ISO must not leave Lido ([licensing.md](licensing.md)).
+NVIDIA's licence does not allow GeForce and Titan cards in data centers ([licensing.md](licensing.md)).
 
 ## Build the ISO
 

@@ -43,8 +43,8 @@ register options:
   --registration-contract NAME  with --network-file: the network has the contract of hegota-devnet-1 (0x8874...8483,
                              fee 0.0005 ETH) or of the hegota-devnet-2 draft (0x4971...8483, no fee). Take it from the
                              page of your network.
-  --from-json FILE           the validators, in the format of the EthStaker deposit CLI's --from_json, or a
-                             deposit_data-*.json. Required.
+  --from-json FILE           the validators: a validators.json (see validators-file) or a deposit_data-*.json.
+                             Required.
   --start-index N            the key index of the first validator in a file without indices (default 0)
   --out DIR                  the generate output directory: keys are read from DIR/validator_keys/ as DIR/manifest.json
                              lists them, and each EIP-8559 file is updated there. Required.

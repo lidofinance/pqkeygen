@@ -13,8 +13,8 @@ use super::{Args, network_arg};
 pub const USAGE: &str = "\
   pqkeygen validators-file --network NAME --deposit-data FILE|--pubkeys FILE [options]
 
-validators-file: makes the validators.json for register and for the station, in the format of the EthStaker deposit
-CLI's --from_json. It gives every validator the index of its key. Take out exited validators before you make the list.
+validators-file: makes the validators.json for register and for the station. It gives every validator the index of its
+key. Take out exited validators before you make the list.
 
 validators-file options:
   --network NAME             or --network-file FILE, as for generate. Required.
