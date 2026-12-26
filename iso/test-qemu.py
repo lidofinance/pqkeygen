@@ -210,7 +210,7 @@ def self_check(q):
 
 
 def details(q, count, b):
-    q.ask(r"Network \[1\]: ", "2")
+    q.ask(r"Network \[2\]: ", "2")
     q.ask(r"First validator index \[0\]: ", "0")
     q.ask(r"Number of validators \[1\]: ", str(count))
     q.ask(r"Passes, 1 to 5.*?\[2\]: ", "")
