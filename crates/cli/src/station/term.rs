@@ -5,6 +5,9 @@ use std::io::{self, Write};
 
 use zeroize::{Zeroize, Zeroizing};
 
+/// What completes the letters typed so far, if they name one word.
+pub type Rest<'a> = dyn Fn(&str) -> Option<Zeroizing<String>> + 'a;
+
 pub trait Term: Sync {
     /// Prints `text` as it is.
     fn out(&self, text: &str);
@@ -14,8 +17,12 @@ pub trait Term: Sync {
     fn line(&self, prompt: &str) -> io::Result<String>;
     /// One echoed line that may be secret (a mnemonic word), without the newline.
     fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>>;
+    /// [`Term::shown`], with `rest` of the word in grey behind the cursor while a single word is typed.
+    fn word(&self, prompt: &str, rest: &Rest) -> io::Result<Zeroizing<String>>;
     /// One line with echo off, without the newline.
     fn hidden(&self, prompt: &str) -> io::Result<Zeroizing<String>>;
+    /// Waits, and drops what was typed meanwhile.
+    fn pause(&self, time: std::time::Duration);
 }
 
 /// The process's own terminal on fd 0 and fd 1 (systemd hands the station its tty there).
@@ -63,6 +70,82 @@ fn into_string(mut bytes: Zeroizing<Vec<u8>>) -> io::Result<Zeroizing<String>> {
     }
 }
 
+/// One byte from fd 0, `None` at the end of the input.
+fn read_byte() -> io::Result<Option<u8>> {
+    let mut b = 0u8;
+    loop {
+        match unsafe { libc::read(0, (&raw mut b).cast(), 1) } {
+            1 => return Ok(Some(b)),
+            0 => return Ok(None),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Reads a line key by key, echoes it and shows `rest` behind the cursor. Backspace and Ctrl-U work; other control keys
+/// and escape sequences (arrows) do nothing.
+fn edit_word(
+    next: &mut dyn FnMut() -> io::Result<Option<u8>>,
+    out: &dyn Fn(&str),
+    rest: &Rest,
+) -> io::Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::with_capacity(256));
+    // The bytes of a character that is not complete yet.
+    let mut part = Zeroizing::new(Vec::with_capacity(4));
+    loop {
+        let Some(b) = next()? else {
+            if line.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of input"));
+            }
+            break;
+        };
+        match b {
+            b'\r' | b'\n' => break,
+            0x7f | 0x08 => {
+                if let Some(c) = line.pop() {
+                    // Characters outside Latin take two columns on a terminal.
+                    out(if c < '\u{1100}' { "\x08 \x08" } else { "\x08\x08  \x08\x08" });
+                }
+            }
+            0x15 => {
+                for c in line.drain(..).rev() {
+                    out(if c < '\u{1100}' { "\x08 \x08" } else { "\x08\x08  \x08\x08" });
+                }
+            }
+            0x1b => {
+                if next()? == Some(b'[') {
+                    while next()?.is_some_and(|b| !(0x40..=0x7e).contains(&b)) {}
+                }
+            }
+            0..0x20 => {}
+            b => {
+                part.push(b);
+                match std::str::from_utf8(&part) {
+                    Ok(c) => {
+                        line.push_str(c);
+                        out(c);
+                        part.zeroize();
+                    }
+                    Err(e) if e.error_len().is_none() => continue,
+                    Err(_) => part.zeroize(),
+                }
+            }
+        }
+        // Clears the old rest, and puts the cursor back behind the letters typed.
+        out("\x1b[K");
+        if let Some(r) = rest(&line).filter(|r| !r.is_empty()) {
+            out(&Zeroizing::new(format!("\x1b7\x1b[90m{}\x1b[0m\x1b8", r.as_str())));
+        }
+    }
+    out("\x1b[K\n");
+    Ok(line)
+}
+
 impl Term for Tty {
     fn out(&self, text: &str) {
         let mut o = io::stdout().lock();
@@ -101,6 +184,29 @@ impl Term for Tty {
             unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &old) };
         }
         into_string(r?)
+    }
+
+    fn word(&self, prompt: &str, rest: &Rest) -> io::Result<Zeroizing<String>> {
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut old) } != 0 {
+            return self.shown(prompt);
+        }
+        self.out(prompt);
+        let mut raw = old;
+        raw.c_lflag &= !(libc::ECHO | libc::ICANON);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = edit_word(&mut read_byte, &|s| self.out(s), rest);
+        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &old) };
+        r
+    }
+
+    fn pause(&self, time: std::time::Duration) {
+        std::thread::sleep(time);
+        unsafe { libc::tcflush(0, libc::TCIFLUSH) };
     }
 }
 
@@ -154,6 +260,14 @@ impl Term for Script {
     fn hidden(&self, prompt: &str) -> io::Result<Zeroizing<String>> {
         self.next(prompt).map(Zeroizing::new)
     }
+
+    fn word(&self, prompt: &str, _rest: &Rest) -> io::Result<Zeroizing<String>> {
+        self.shown(prompt)
+    }
+
+    fn pause(&self, time: std::time::Duration) {
+        self.out(&format!("[{} s]\n", time.as_secs()));
+    }
 }
 
 #[cfg(test)]
@@ -163,14 +277,40 @@ mod tests {
 
     use super::*;
 
+    /// Types `keys`; returns the line and what a screen shows, with the rest of the word in brackets.
+    fn typed(keys: &[u8]) -> (String, String) {
+        let mut keys = keys.iter().copied();
+        let screen = std::cell::RefCell::new(String::new());
+        let rest =
+            |s: &str| (s.len() >= 4).then(|| "sausage".strip_prefix(s)).flatten().map(|r| Zeroizing::new(r.into()));
+        let line = edit_word(&mut || Ok(keys.next()), &|s| screen.borrow_mut().push_str(s), &rest).unwrap();
+        let shown =
+            screen.into_inner().replace("\x1b7\x1b[90m", "[").replace("\x1b[0m\x1b8", "]").replace("\x1b[K", "");
+        (line.to_string(), shown)
+    }
+
+    #[test]
+    fn the_rest_of_a_word_shows_and_is_not_typed() {
+        assert_eq!(typed(b"saus\n"), ("saus".into(), "saus[age]\n".into()));
+        assert_eq!(typed(b"sausa\r"), ("sausa".into(), "saus[age]a[ge]\n".into()));
+        // Another letter, backspace, Ctrl-U, an arrow key, Tab.
+        assert_eq!(typed(b"sausx\x7f\n").0, "saus");
+        assert_eq!(typed(b"zoo\x15act\x1b[A\t\n").0, "act");
+        assert_eq!(typed("\u{e1}baco\n".as_bytes()).0, "\u{e1}baco");
+        assert_eq!(typed(b"\xff\xffok\n").0, "ok");
+        assert_eq!(typed(b"\x7f\n").0, "");
+        assert!(edit_word(&mut || Ok(None), &|_| (), &|_| None).is_err());
+    }
+
     /// Runs only inside [`tty_on_a_pseudo_terminal`].
     #[test]
     #[ignore = "needs the pseudo-terminal of tty_on_a_pseudo_terminal"]
     fn tty_child() {
         let long = Tty.line("LINE? ").unwrap();
         let secret = Tty.hidden("HIDDEN? ").unwrap();
+        let word = Tty.word("WORD? ", &|s| (s == "saus").then(|| Zeroizing::new("age".into()))).unwrap();
         let after = Tty.line("AFTER? ").unwrap();
-        println!("lengths {} {} {}", long.len(), secret.len(), after.len());
+        println!("lengths {} {} {} {}", long.len(), secret.len(), word.len(), after.len());
     }
 
     /// Echoed and hidden lines on a real terminal, from util-linux `script`: the hidden one never shows.
@@ -190,7 +330,12 @@ mod tests {
         let (mut to, mut from) = (script.stdin.take().unwrap(), script.stdout.take().unwrap());
         let mut seen = Vec::new();
         // Past the 256 bytes the line buffer starts with.
-        for (prompt, line) in [("LINE? ", "x".repeat(300)), ("HIDDEN? ", "s3cret".into()), ("AFTER? ", "ok".into())] {
+        for (prompt, line) in [
+            ("LINE? ", "x".repeat(300)),
+            ("HIDDEN? ", "s3cret".into()),
+            ("WORD? ", "saus".into()),
+            ("AFTER? ", "ok".into()),
+        ] {
             while !String::from_utf8_lossy(&seen).contains(prompt) {
                 let mut b = [0u8; 256];
                 let n = from.read(&mut b).unwrap();
@@ -204,7 +349,7 @@ mod tests {
         from.read_to_end(&mut seen).unwrap();
         let text = String::from_utf8_lossy(&seen);
         assert!(script.wait().unwrap().success(), "{text}");
-        assert!(text.contains("lengths 300 6 2"), "{text}");
+        assert!(text.contains("lengths 300 6 4 2"), "{text}");
         assert!(!text.contains("s3cret") && text.contains("ok"), "{text}");
     }
 }

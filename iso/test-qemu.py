@@ -70,7 +70,7 @@ def check(name, ok, detail=""):
 
 def clean(b):
     text = b.decode(errors="replace")
-    text = re.sub(r"\x1b\][^\x1b\x07]*(\x1b\\|\x07)|\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    text = re.sub(r"\x1b\][^\x1b\x07]*(\x1b\\|\x07)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", text)
     return text.replace("\r", "")
 
 
@@ -534,11 +534,16 @@ def scenario_new():
         q.ask(r"Choice: ", "1")
         bring(q, stick=False)
         details(q, 2, 16)
-        out = q.expect(r"\[Enter\] when the words are written down: ", 60)
-        words = dict(re.findall(r"(\d+)\. ([a-z]+)", out.split("Nobody else may see this screen.")[-1]))
-        phrase = " ".join(words.get(str(i), "?") for i in range(1, 25))
-        check("24 English words shown", len(words) == 24)
-        q.send("")
+        shown = [re.search(r"of 24: ([a-z]+)", q.ask(rf"Word +{i} of 24: [a-z]+   \[Enter\] it is written down: ", "", 60)).group(1)
+                 for i in range(1, 25)]
+        phrase = " ".join(shown)
+        again = r"\[a\] show all words for 5 seconds   \[Enter\].*?: "
+        q.ask(again, "a")
+        words = dict(re.findall(r"(\d+)\. ([a-z]+)", q.expect(r"24\. [a-z]+")))
+        t = time.time()
+        q.ask(again, "")
+        check("all words show for 5 seconds", 4 < time.time() - t < 8, f"{time.time() - t:.1f} s")
+        check("they are the 24 words", [words.get(str(i)) for i in range(1, 25)] == shown)
         wrong = phrase.split(" ")
         wrong[4] = "zoo" if wrong[4] != "zoo" else "abandon"
         for i, w in enumerate(wrong[:5]):
@@ -548,7 +553,7 @@ def scenario_new():
         q.send(phrase.split(" ")[4])
         for i, w in enumerate(phrase.split(" ")[5:], 6):
             q.ask(rf"Word +{i} of 24: ", w[:4])
-        q.expect(r"The mnemonic matches")
+        check("the rest of a word shows", shown[-1][:4] + shown[-1][4:] in q.expect(r"The mnemonic matches"))
         usb(q)
         out, h = finish(q, "new")
         check("new: 2 keys built", "DONE: 2 validator keys on hoodi (2 built in this run" in out)

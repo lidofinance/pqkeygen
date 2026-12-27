@@ -169,6 +169,9 @@ const CANCEL: &str = "cancelled";
 /// The fewest characters of a new keystore password or LUKS passphrase, control codes not counted: the keystore
 /// drops them.
 const MIN_PASSWORD: usize = 12;
+
+/// How long all words of a new mnemonic show.
+const ALL_WORDS: std::time::Duration = std::time::Duration::from_secs(5);
 /// Recover cannot know which leaves the keys used: that is only in the old KEYSTORE USB's files or their backup.
 const RECOVER_WARNING: &str = "\
 WARNING: a recovered key does not know which leaves it has used. Its new
@@ -196,6 +199,19 @@ impl<'a> Station<'a> {
 
     fn hidden(&self, prompt: &str) -> Result<Zeroizing<String>, String> {
         self.term.hidden(prompt).map_err(|e| format!("terminal: {e}"))
+    }
+
+    /// A mnemonic word. The rest of a word of `lists` shows as soon as the letters typed name it.
+    fn word(&self, prompt: &str, lists: &[MnemonicLanguage]) -> Result<Zeroizing<String>, String> {
+        let rest = |typed: &str| {
+            // Looking through all word lists takes too long for every key of a pasted line.
+            if typed.contains(' ') {
+                return None;
+            }
+            let word = words::resolve(typed, lists)?;
+            word.strip_prefix(typed).map(|r| Zeroizing::new(r.to_string()))
+        };
+        self.term.word(prompt, &rest).map_err(|e| format!("terminal: {e}"))
     }
 
     fn shown(&self, prompt: &str) -> Result<Zeroizing<String>, String> {
@@ -606,21 +622,33 @@ impl<'a> Station<'a> {
         }
     }
 
-    /// Screen 5, new mnemonic: 24 English words shown, then all of them typed back, word by word.
+    /// Screen 5, new mnemonic: 24 English words shown one at a time, then all of them typed back. On request all words show
+    /// for [`ALL_WORDS`].
     fn mnemonic_new(&self) -> Result<Secret, String> {
         let mut entropy = Zeroizing::new((self.entropy)()?);
         let phrase = derive::english_mnemonic(&entropy);
         *entropy = [0; 32];
         loop {
-            self.screen("new mnemonic");
-            self.say("Your new mnemonic. Write the 24 words on paper, in order, and check each one.");
-            self.say("Anyone who sees them can rebuild your keys. Nobody else may see this screen.\n");
-            self.say(&grid(&phrase));
-            self.ask("[Enter] when the words are written down: ")?;
-            self.term.clear();
-            self.say("Type the words from your paper, one at a time. The first four letters are enough.");
-            self.say("[<] back one word   [s] show the words again\n");
-            if self.enter_words(24, Some(&phrase))?.is_some() {
+            for (i, word) in phrase.split(' ').enumerate() {
+                self.screen("new mnemonic");
+                self.say("Your new mnemonic, one word at a time. Write the 24 words on paper, in order.");
+                self.say("Anyone who has them can rebuild your keys. Nobody else may see this screen.\n");
+                self.shown(&Zeroizing::new(format!("Word {:>2} of 24: {word}   [Enter] it is written down: ", i + 1)))?;
+            }
+            loop {
+                self.screen("new mnemonic");
+                self.say("All 24 words are written down.");
+                let a = self.ask("[a] show all words for 5 seconds   [Enter] go on and type them from your paper: ")?;
+                if a != "a" {
+                    break;
+                }
+                self.screen("new mnemonic");
+                self.say(&words::grid(&phrase));
+                self.term.pause(ALL_WORDS);
+            }
+            let help = "Type the words from your paper, one at a time. The first four letters are enough.\n\
+                        [s] show the words again\n";
+            if self.enter_words("new mnemonic", help, 24, Some(&phrase))?.is_some() {
                 break;
             }
         }
@@ -629,27 +657,35 @@ impl<'a> Station<'a> {
         Ok(Secret { seed: m.to_seed(""), languages: vec![MnemonicLanguage::English], passphrase: false })
     }
 
-    /// Reads `n` words, one a line, and checks each at once; a line may also hold several words. The words show while
-    /// they are typed, and the screen is cleared after the last. With `want`, each must be the word of that mnemonic,
-    /// and `None` asks to show it again: the operator typed `s`, or three words did not match.
-    fn enter_words(&self, n: usize, want: Option<&str>) -> Result<Option<Vec<Zeroizing<String>>>, String> {
+    /// Reads `n` words, one a line, and checks each at once; a line may also hold several words. Every word is asked on a
+    /// cleared screen, so only the one being typed shows. With `want`, each must be the word of that mnemonic, and `None`
+    /// asks to show it again: the operator typed `s`, or three words did not match.
+    fn enter_words(
+        &self,
+        title: &str,
+        help: &str,
+        n: usize,
+        want: Option<&str>,
+    ) -> Result<Option<Vec<Zeroizing<String>>>, String> {
         let want: Option<Vec<&str>> = want.map(|w| w.split(' ').collect());
         let mut words: Vec<Zeroizing<String>> = Vec::new();
         let mut misses = 0;
+        let mut note = Zeroizing::new(String::new());
         while words.len() < n {
-            let line = self.shown(&format!("Word {:>2} of {n}: ", words.len() + 1))?;
+            self.screen(title);
+            self.say(help);
+            self.say(&note);
+            note.clear();
+            let lists = words::lists_with(&words);
+            let line = self.word(&format!("Word {:>2} of {n}: ", words.len() + 1), &lists)?;
             for typed in line.split_whitespace() {
                 let at = words.len();
-                if typed == "<" {
-                    words.pop();
-                    continue;
-                }
                 if typed == "s" && want.is_some() {
                     self.term.clear();
                     return Ok(None);
                 }
                 if at == n {
-                    self.say(&format!("More than {n} words. Start again."));
+                    note = Zeroizing::new(format!("More than {n} words. Start again."));
                     words.clear();
                     break;
                 }
@@ -657,8 +693,8 @@ impl<'a> Station<'a> {
                 let Some(word) = words::resolve(typed, &lists) else {
                     let names: Vec<&str> = lists.iter().map(|l| l.name()).collect();
                     let which = if names.len() > 3 { String::new() } else { format!(" {}", names.join(" or ")) };
-                    self.say(&format!(
-                        "Word {} is not in the{which} word list, or it begins several words. Type it in full.",
+                    note = Zeroizing::new(format!(
+                        "{typed} is not in the{which} word list, or it begins several words. Type word {} in full.",
                         at + 1
                     ));
                     break;
@@ -671,7 +707,10 @@ impl<'a> Station<'a> {
                         self.term.clear();
                         return Ok(None);
                     }
-                    self.say(&format!("Word {} does not match. Look at your paper and type it again.", at + 1));
+                    note = Zeroizing::new(format!(
+                        "Word {} does not match. Look at your paper and type it again.",
+                        at + 1
+                    ));
                     break;
                 }
                 words.push(word);
@@ -681,8 +720,8 @@ impl<'a> Station<'a> {
         Ok(Some(words))
     }
 
-    /// The mnemonic of `words`. If the checksum is wrong, shows them and lets the operator correct single words. `None`:
-    /// start again.
+    /// The mnemonic of `words`. If the checksum is wrong, the operator compares the words with the paper. `None`: start
+    /// again.
     fn checked_mnemonic(&self, words: &mut [Zeroizing<String>]) -> Result<Option<Mnemonic>, String> {
         loop {
             let phrase = Zeroizing::new(words.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "));
@@ -690,27 +729,40 @@ impl<'a> Station<'a> {
                 Ok(m) => return Ok(Some(m)),
                 Err(e) => e,
             };
+            self.screen("mnemonic");
             self.say(&format!("Not a valid mnemonic: {e}"));
-            self.say("Every word is in a word list, but one is wrong or two are swapped. Compare with your paper:\n");
-            self.say(&grid(&phrase));
-            let a = self.ask("Number of the word to correct   [Enter] type all words again: ")?;
-            if a.is_empty() {
+            self.say("Every word is in a word list, but one is wrong or two are swapped.");
+            if self.ask("[Enter] compare them with your paper, one by one   [a] type all words again: ")? == "a" {
                 self.term.clear();
                 return Ok(None);
             }
-            if let Some(i) = a.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).filter(|&i| i < words.len()) {
-                let typed = self.shown(&format!("Word {:>2}: ", i + 1))?;
-                let others: Vec<_> =
-                    words.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, w)| w.clone()).collect();
-                match words::resolve(typed.trim(), &words::lists_with(&others)) {
-                    Some(w) => words[i] = w,
-                    None => {
-                        self.ask("Not in the word list of the other words, or it begins several words. [Enter]: ")?;
-                    }
-                }
-            }
-            self.term.clear();
+            self.compare_words(words)?;
         }
+    }
+
+    /// Shows the words one at a time. Enter keeps a word, another word replaces it.
+    fn compare_words(&self, words: &mut [Zeroizing<String>]) -> Result<(), String> {
+        let (mut i, mut note) = (0, "");
+        while i < words.len() {
+            self.screen("mnemonic");
+            self.say("Compare with your paper. [Enter] the word is right, or type the right word.\n");
+            self.say(note);
+            note = "";
+            let prompt = Zeroizing::new(format!("Word {:>2} of {}: {}   ", i + 1, words.len(), words[i].as_str()));
+            let others: Vec<_> = words.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, w)| w.clone()).collect();
+            let lists = words::lists_with(&others);
+            let typed = self.word(&prompt, &lists)?;
+            if !typed.trim().is_empty() {
+                let Some(w) = words::resolve(typed.trim(), &lists) else {
+                    note = "Not in the word list of the other words, or it begins several words.";
+                    continue;
+                };
+                words[i] = w;
+            }
+            i += 1;
+        }
+        self.term.clear();
+        Ok(())
     }
 
     /// Screen 5, existing mnemonic: any BIP-39 word list, language detected and confirmed; then the passphrase.
@@ -720,23 +772,28 @@ impl<'a> Station<'a> {
             if ![12, 15, 18, 21, 24].contains(&n) {
                 continue;
             }
-            self.say(
-                "Type the words, one at a time. Any of the 10 BIP-39 word lists; accents may be left out, and the",
-            );
-            self.say("first four letters are enough.");
-            self.say("[<] back one word\n");
-            let mut words = self.enter_words(n, None)?.ok_or("no words")?;
-            let Some(m) = self.checked_mnemonic(&mut words)? else { continue };
-            let names: Vec<&str> = m.languages().iter().map(|l| l.name()).collect();
-            let what = if names.len() == 1 {
-                format!("language {}", names[0])
-            } else {
-                format!("valid in {} (the key is the same)", names.join(" and "))
+            let help = "Type the words, one at a time. Any of the 10 BIP-39 word lists; accents may be left out, and the\n\
+                        first four letters are enough.\n";
+            let mut words = self.enter_words("mnemonic", help, n, None)?.ok_or("no words")?;
+            let m = loop {
+                let Some(m) = self.checked_mnemonic(&mut words)? else { break None };
+                let names: Vec<&str> = m.languages().iter().map(|l| l.name()).collect();
+                let what = if names.len() == 1 {
+                    format!("language {}", names[0])
+                } else {
+                    format!("valid in {} (the key is the same)", names.join(" and "))
+                };
+                self.screen("mnemonic");
+                self.say(&format!("Mnemonic accepted: {what}. The checksum does not find every wrong word."));
+                self.say("If you are not sure, answer n: it shows the words again, one by one.");
+                if !self.ask("Right? [Y/n]: ")?.to_lowercase().starts_with('n') {
+                    break Some(m);
+                }
+                self.compare_words(&mut words)?;
             };
-            if self.ask(&format!("Mnemonic accepted: {what}. Right? [Y/n]: "))?.to_lowercase().starts_with('n') {
-                continue;
+            if let Some(m) = m {
+                break m;
             }
-            break m;
         };
         let passphrase = if ask_passphrase {
             loop {
@@ -1376,10 +1433,6 @@ impl<'a> Station<'a> {
         self.ask("[Enter] back to the menu: ")?;
         Ok(Next::Menu)
     }
-}
-
-fn grid(phrase: &str) -> Zeroizing<String> {
-    words::grid(phrase)
 }
 
 fn now() -> u64 {
