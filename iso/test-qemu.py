@@ -18,6 +18,11 @@ Scenarios:
            indices of the file, then their registration in the same visit. The other files stay as they were.
   later    the same with a used exFAT stick and 6 keys, without registration. Booted again: "register keys" from the
            menu, QEMU killed after the first proof. Booted again: the rest signs, and "check a key USB" passes.
+  backup   the ISO on a USB stick, which is pulled out after the self-check. 2 keys, then a backup with one port: the
+           KEYSTORE and PUBLIC sticks are out before the backup stick is in. Booted again: a registration makes the
+           backup old, and it is updated the same way. "check a key USB" takes it, "register keys" does not.
+  restore  after backup: a KEYSTORE stick from the first backup and the PUBLIC stick, one port for the backup and the
+           KEYSTORE stick. It passes "check a key USB", and no key signs again.
   full     the PUBLIC stick has no room: the station says so, and formats it only when told to.
   nvshell  direct kernel boot of the ISO's kernel and initrd with rdinit=/bin/bash and the ISO's command line:
            loads the nvidia modules under module.sig_enforce=1 and prints their signer (nvidia variant).
@@ -111,7 +116,7 @@ class Qemu:
             shutil.copy(iso, img)
             os.truncate(img, 2 << 30)
             cmd += ["-drive", f"file={img},format=raw,if=none,id=boot"]
-            cmd += {"usb": ["-device", "usb-storage,bus=xhci.0,drive=boot,bootindex=0"],
+            cmd += {"usb": ["-device", "usb-storage,bus=xhci.0,drive=boot,id=bootdev,bootindex=0"],
                     "virtio": ["-device", "virtio-blk-pci,drive=boot,bootindex=0"],
                     "ahci": ["-device", "ich9-ahci,id=ahci", "-device", "ide-hd,drive=boot,bus=ahci.0,bootindex=0"]}[medium]
         for name in disks:
@@ -177,6 +182,12 @@ class Qemu:
         self.hmp(f"drive_add 0 if=none,id={name},file={work}/{name}.img,format=raw")
         self.hmp(f"device_add usb-storage,bus=xhci.0,drive={name},id={name}dev,removable=on")
         time.sleep(3)
+
+    def unplug(self, name):
+        self.hmp(f"device_del {name}dev")
+        time.sleep(3)
+        if f'"{name}dev"' in self.hmp("info qtree") or f"{name}dev" in self.hmp("info usb"):
+            check(f"{name} is out", False)
 
     def wait_exit(self, timeout=120):
         end = time.time() + timeout
@@ -460,22 +471,23 @@ def mbr_first(path):
     return s[450], *struct.unpack_from("<II", s, 454)
 
 
-def ks_partition():
-    """KEYSTORE image checks: a protective MBR, a GPT with one PQKEYSTORE partition, LUKS2 at its start. Returns the
-    partition's byte offset and length."""
-    path = f"{work}/ks.img"
+def ks_partition(disk_name="ks", label="PQKEYSTORE"):
+    """Checks of a KEYSTORE or backup image: a protective MBR, a GPT with one partition named `label`, LUKS2 at its
+    start. Returns the partition's byte offset and length."""
+    path = f"{work}/{disk_name}.img"
     head = open(path, "rb").read(4096)
     parts = gpt(path) or []
-    print(f"   KEYSTORE GPT: {[(n, str(t), a, b, hex(x)) for n, t, a, b, x in parts]}")
-    check("KEYSTORE disk: protective MBR, GPT with one partition", head[450] == 0xEE and len(parts) == 1)
+    print(f"   {disk_name} GPT: {[(n, str(t), a, b, hex(x)) for n, t, a, b, x in parts]}")
+    check(f"{label} disk: protective MBR, GPT with one partition", head[450] == 0xEE and len(parts) == 1)
     name, typ, first, last, attrs = parts[0]
-    check("KEYSTORE partition: name PQKEYSTORE, type Linux LUKS, attributes hidden + no drive letter",
-          name == "PQKEYSTORE" and typ == LUKS_TYPE and attrs >> 62 == 3, f"{name} {typ} {attrs:#x}")
+    check(f"{label} partition: its name, type Linux LUKS, attributes hidden + no drive letter",
+          name == label and typ == LUKS_TYPE and attrs >> 62 == 3, f"{name} {typ} {attrs:#x}")
     with open(path, "rb") as f:
         f.seek(first * 512)
         ks = f.read(4096)
-    check(f"KEYSTORE partition at LBA {first}: LUKS2 header, label PQKEYSTORE; none at the disk start",
-          ks[:6] == b"LUKS\xba\xbe" and ks[6:8] == b"\0\2" and ks[24:34] == b"PQKEYSTORE" and head[:4] != b"LUKS")
+    check(f"{label} partition at LBA {first}: LUKS2 header with that label; none at the disk start",
+          ks[:6] == b"LUKS\xba\xbe" and ks[6:8] == b"\0\2" and ks[24:72].rstrip(b"\0") == label.encode()
+          and head[:4] != b"LUKS")
     return first * 512, (last + 1 - first) * 512
 
 
@@ -524,6 +536,15 @@ def scenario_boot():
         q.kill()
 
 
+ALL_WORDS = r"\[a\] show all words for 5 seconds   \[Enter\].*?: "
+
+
+def shown_words(q):
+    """The words of a new mnemonic, each read off its own screen."""
+    one = r"Word +{} of 24: [a-z]+   \[Enter\] it is written down: "
+    return [re.search(r"of 24: ([a-z]+)", q.ask(one.format(i), "", 60)).group(1) for i in range(1, 25)]
+
+
 def scenario_new():
     disk("ks", 2 << 30)
     disk("pub", 1 << 30)
@@ -534,14 +555,12 @@ def scenario_new():
         q.ask(r"Choice: ", "1")
         bring(q, stick=False)
         details(q, 2, 16)
-        shown = [re.search(r"of 24: ([a-z]+)", q.ask(rf"Word +{i} of 24: [a-z]+   \[Enter\] it is written down: ", "", 60)).group(1)
-                 for i in range(1, 25)]
+        shown = shown_words(q)
         phrase = " ".join(shown)
-        again = r"\[a\] show all words for 5 seconds   \[Enter\].*?: "
-        q.ask(again, "a")
+        q.ask(ALL_WORDS, "a")
         words = dict(re.findall(r"(\d+)\. ([a-z]+)", q.expect(r"24\. [a-z]+")))
         t = time.time()
-        q.ask(again, "")
+        q.ask(ALL_WORDS, "")
         check("all words show for 5 seconds", 4 < time.time() - t < 8, f"{time.time() - t:.1f} s")
         check("they are the 24 words", [words.get(str(i)) for i in range(1, 25)] == shown)
         wrong = phrase.split(" ")
@@ -565,7 +584,7 @@ def scenario_new():
 
 def scenario_check(ks="ks"):
     h = open(f"{work}/bundle.sha256").read().strip()
-    q = Qemu("check" if ks == "ks" else "oldcheck", disks=(ks, "pub"))
+    q = Qemu({"ks": "check", "ksold": "oldcheck"}.get(ks, f"check-{ks}"), disks=(ks, "pub"))
     try:
         q.expect(r"\[Enter\] continue.*?: ", 300)
         q.send("")
@@ -675,7 +694,7 @@ def scenario_register():
               and "FAT32" not in out)
         used_public(q)
         start(q)
-        out = q.ask(r"\[r\] register these keys now   \[Enter\] eject the USB disks: ", "r", 600)
+        out = q.ask(r"\[r\] register these keys now   \[b\] make a backup   \[Enter\] eject the USB disks: ", "r", 600)
         check("register: 2 keys built", "DONE: 2 validator keys on Test Net (2 built in this run" in out)
         open(f"{work}/bundle.sha256", "w").write(hexlines(out.split("Public bundle: ")[-1]) + "\n")
         q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
@@ -734,6 +753,136 @@ def scenario_later():
     scenario_check()
 
 
+def screen(out, title):
+    print("   | " + "\n   | ".join(out.split(f"==== {title}")[-1].strip().splitlines()))
+
+
+def backup_in_one_port(q):
+    """The station asks for the backup stick: first the other sticks come out."""
+    q.expect(r"insert the backup stick\..*?\[Enter\] when it is in: ", 60)
+    q.unplug("ks")
+    q.unplug("pub")
+    q.plug("bk")
+    q.send("")
+    out = q.ask(r"Disk number.*?: ", "")
+    offered = re.findall(r"^  \d  .*", out, re.M)
+    check("backup: the backup stick is the only one in", len(offered) == 1, str(offered))
+
+
+def scenario_backup():
+    global medium
+    medium = "usb"
+    disk("ks", 2 << 30)
+    disk("bk", 1 << 30)
+    before = online_files([0, 1])
+    used_stick("pub", 1 << 30, "FAT32", before)
+    q = Qemu("backup-1", disks=("pub",))
+    try:
+        self_check(q)
+        q.unplug("boot")
+        q.send("r")
+        out = q.expect(r"\[Enter\] continue.*?: ", 120).split("==== self-check")[-1]
+        print("   | " + "\n   | ".join(out.strip().splitlines()[:8]))
+        check("backup: check again says that the ISO stick is out, and keeps the hash",
+              "The ISO stick is out" in out and "you can remove" not in out and hexlines(out) == iso_sha)
+        q.send("")
+        q.ask(r"Choice: ", "2")
+        bring(q)
+        brought_details(q, 2, 16)
+        keystore_usb(q)
+        used_public(q)
+        start(q)
+        out = q.ask(r"\[r\] register these keys now   \[b\] make a backup   \[Enter\] eject the USB disks: ", "b", 600)
+        screen(out, "done")
+        open(f"{work}/bundle.sha256", "w").write(hexlines(out.split("Public bundle: ")[-1]) + "\n")
+        q.ask(r"How many backup sticks.*?: ", "")
+        backup_in_one_port(q)
+        q.ask(r"Type ERASE to go on: ", "ERASE")
+        q.ask(r"USB stick password, \[Enter\] for that of the KEYSTORE stick: ", "")
+        out = q.ask(r"A backup never signs\..*?\[Enter\] go on: ", "", 180)
+        screen(out, "backup done")
+        check("backup: written", "BACKUP WRITTEN: backup 1 of its run, made 20" in out)
+        q.ask(r"\[Enter\] power off   \[m\] menu: ", "")
+        check("backup: powered off by itself", q.wait_exit())
+    finally:
+        q.kill()
+    ks_partition("bk", "PQBACKUP")
+    subprocess.run(["cp", "--sparse=always", f"{work}/bk.img", f"{work}/bkold.img"], check=True)
+    q = Qemu("backup-2", disks=("ks", "pub"))
+    try:
+        register_menu(q)
+        out = q.ask(r"\[b\] update the backups   \[Enter\] eject the USB disks: ", "b", 600)
+        screen(out, "registered")
+        check("backup: the registration makes it old", "WARNING: 1 backup of these keys is now out of date." in out)
+        q.ask(r"\[u\] update a backup stick   \[n\] make a new one   \[m\] menu: ", "u")
+        backup_in_one_port(q)
+        out = q.ask(r"\[b\] update one more backup   \[Enter\] go on: ", "", 180)
+        check("backup: updated", "BACKUP UPDATED: backup 1 of its run" in out)
+        q.ask(r"\[Enter\] power off   \[m\] menu: ", "m")
+        q.ask(r"Choice: ", "4")
+        q.ask(r"\[Enter\] when it is in: ", "")
+        q.ask(r"Disk number.*?: ", "")
+        q.ask(r"USB stick password: ", KS_PASS)
+        q.ask(r"Keystore password: ", PW)
+        out = q.ask(r"\[Enter\] back to the menu: ", "", 300)
+        check("backup: check a key USB passes", "Backup stick: 2 keys, 0 with problems" in out and "Check PASSED" in out)
+        q.ask(r"Choice: ", "6")
+        bring(q, stick=False)
+        q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
+        q.ask(r"\[Enter\] when it is in: ", "")
+        out = q.ask(r"No disk found.*?: ", "m")
+        check("backup: register keys does not take it", "it is a backup stick. It never signs" in out)
+        q.ask(r"\[Enter\] back to the menu: ", "")
+        q.ask(r"Choice: ", "p")
+        check("backup: powered off", q.wait_exit())
+    finally:
+        q.kill()
+    check("backup: the other files of the PUBLIC stick are unchanged",
+          all(stick_files("pub").get(f) == d for f, d in before.items()))
+
+
+def scenario_restore():
+    disk("ks2", 2 << 30)
+    q = Qemu("restore", disks=("bkold",))
+    try:
+        q.expect(r"\[Enter\] continue.*?: ", 300)
+        q.send("")
+        q.ask(r"Choice: ", "8")
+        q.ask(r"\[Enter\] when it is in: ", "")
+        q.ask(r"Disk number.*?: ", "")
+        q.ask(r"USB stick password: ", KS_PASS)
+        q.ask(r"Keystore password of this run: ", PW)
+        screen(q.ask(r"did one sign after the backup\? \[y/n\]: ", "n"), "restore")
+        q.expect(r"\[Enter\] when it is in   \[n\] I do not have it: ")
+        q.unplug("bkold")
+        q.plug("pub")
+        q.send("")
+        q.ask(r"Disk number.*?: ", "")
+        out = q.expect(r"\[Enter\] when it is in: ", 60)
+        screen(out, "restore")
+        check("restore: the registration after the backup is found", "1 registration files are newer" in out)
+        q.plug("ks2")
+        q.send("")
+        q.ask(r"Disk number.*?: ", "")
+        q.ask(r"Type ERASE to go on: ", "ERASE")
+        q.ask(r"USB stick password, \[Enter\] for that of the backup stick: ", "")
+        out = q.ask(r"\[Enter\] eject the USB disks: ", "", 300)
+        screen(out, "restored")
+        check("restore: 2 keys", "RESTORED: 2 keys on a new KEYSTORE stick" in out)
+        q.ask(r"\[Enter\] power off   \[m\] menu: ", "")
+        check("restore: powered off by itself", q.wait_exit())
+    finally:
+        q.kill()
+    ks_partition("ks2")
+    scenario_check("ks2")
+    q = Qemu("restore-register", disks=("ks2", "pub"))
+    try:
+        register_menu(q)
+        registered(q, "restore", "REGISTERED: 2 validators on Test Net (0 signed now, 2 signed before)")
+    finally:
+        q.kill()
+
+
 def scenario_full():
     disk("ks", 2 << 30)
     size = 48 << 20
@@ -747,10 +896,9 @@ def scenario_full():
         q.ask(r"Choice: ", "1")
         bring(q, stick=False)
         details(q, 2, 16)
-        out = q.expect(r"\[Enter\] when the words are written down: ", 60)
-        words = dict(re.findall(r"(\d+)\. ([a-z]+)", out.split("Nobody else may see this screen.")[-1]))
-        q.send("")
-        q.ask(r"Word +1 of 24: ", " ".join(words[str(i)] for i in range(1, 25)))
+        phrase = " ".join(shown_words(q))
+        q.ask(ALL_WORDS, "")
+        q.ask(r"Word +1 of 24: ", phrase)
         keystore_usb(q)
         q.ask(r"\[Enter\] when it is in: ", "", 60)
         q.ask(r"Disk number.*?: ", "")
@@ -800,6 +948,7 @@ def scenario_nvshell():
 
 {"boot": scenario_boot, "new": scenario_new, "check": scenario_check, "oldcheck": scenario_oldcheck,
  "resume": scenario_resume, "register": scenario_register, "later": scenario_later, "full": scenario_full,
+ "backup": scenario_backup, "restore": scenario_restore,
  "nvshell": scenario_nvshell}[scenario]()
 print("RESULT:", "FAIL " + ", ".join(failed) if failed else "PASS")
 sys.exit(1 if failed else 0)

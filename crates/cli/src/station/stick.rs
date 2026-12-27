@@ -11,7 +11,7 @@ use pqkeygen_core::output::{self, KeyEntry, MANIFEST, Manifest};
 use pqkeygen_core::protection::Interchange;
 use pqkeygen_core::validators::{self, File};
 
-use crate::register::Old;
+use crate::register::{Old, OldFile};
 
 /// The start of the name of the station's folder on a PUBLIC USB.
 pub const FOLDER: &str = "pqkeygen-";
@@ -114,7 +114,33 @@ pub fn read_runs(root: &FsPath) -> Result<Vec<Run>, String> {
     Ok(runs(root, &names(root)?))
 }
 
-/// The registration files in the folder of a run.
-pub fn registrations(root: &FsPath, run: &Run) -> Result<Old, String> {
-    Old::read(&root.join(&run.folder)).map_err(|e| printable(&e, 400))
+/// The registrations of `keys` in the folders of all runs, by file, oldest first. After a recover they are in another
+/// folder than the keys.
+pub fn registrations(root: &FsPath, runs: &[Run], keys: &[KeyEntry]) -> Result<Vec<OldFile>, String> {
+    let mut found = Vec::new();
+    for run in runs {
+        for mut f in Old::read(&root.join(&run.folder)).map_err(|e| printable(&e, 400))?.files {
+            let all = f.entries.len();
+            f.entries.retain(|e| {
+                let pubkey = pqkeygen_core::hex::encode(&e.registration.xmss_pubkey);
+                keys.iter().any(|k| k.pubkey == pubkey && k.account == e.index)
+            });
+            if f.entries.is_empty() {
+                continue;
+            }
+            if f.entries.len() < all {
+                f.bytes = pqkeygen_core::register::write_entries(&f.entries).into_bytes();
+            }
+            found.push(f);
+        }
+    }
+    found.sort_by_key(|f| f.time);
+    Ok(found)
+}
+
+/// The first name in the top folder that an operator puts there or that a run left: such a stick is no spare one.
+pub fn in_use(root: &FsPath) -> Option<String> {
+    let ours =
+        |n: &String| n == LIST_FILE || n == NETWORK_FILE || n.starts_with("deposit_data") || n.starts_with(FOLDER);
+    names(root).ok()?.into_iter().find(ours).map(|n| printable(&n, 60))
 }

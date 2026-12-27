@@ -12,7 +12,7 @@ use pqkeygen_core::{hex, protection};
 use super::host::{Disk, human_bytes};
 use super::state::State;
 use super::stick::{self, Contents, FOLDER, LIST_FILE, NETWORK_FILE, Run};
-use super::{CANCEL, Next, Station, grouped, of_this_run, read_manifest, write_synced};
+use super::{CANCEL, Next, Opened, Station, Want, grouped, of_this_run, read_manifest, write_synced};
 use crate::kill_point;
 use crate::register::{self, Job, Old, REG_DIR};
 
@@ -24,7 +24,7 @@ pub struct Brought {
     /// The network of `network.json` or of the validators.
     pub network: Option<Network>,
     pub file: Option<(String, File)>,
-    exports: Vec<(String, Interchange)>,
+    pub exports: Vec<(String, Interchange)>,
     pub runs: Vec<Run>,
 }
 
@@ -345,7 +345,7 @@ impl Station<'_> {
     /// the operator has to bring one through the menu.
     pub(super) fn register_after_build(
         &self,
-        ks: (&Disk, &FsPath),
+        ks: Opened,
         public: &Public,
         state: &mut State,
         password: &str,
@@ -355,7 +355,7 @@ impl Station<'_> {
         if self.yes_or_no(IN_SIGNER)? {
             return Err("put the signer's export on a stick and use 6 in the menu".into());
         }
-        self.contract(state, ks.1)?;
+        self.contract(state, &ks.root)?;
         self.register_keys(ks, public, state, list, &[], password)
     }
 
@@ -370,9 +370,10 @@ impl Station<'_> {
                 .into());
         }
         let exports = if in_signer { std::mem::take(&mut brought.exports) } else { Vec::new() };
-        let (ks_disk, ks_root, _) = self.open_keystore_usb(false)?;
-        let mut state = State::load(&ks_root)?.ok_or("no station run on this USB")?;
-        let net = self.contract(&mut state, &ks_root)?;
+        let ks = self.open_luks(Want::Keystore, false, None)?;
+        register::may_sign(&ks.root)?;
+        let mut state = State::load(&ks.root)?.ok_or("no station run on this USB")?;
+        let net = self.contract(&mut state, &ks.root)?;
         if let Some(n) = &brought.network
             && (n.chain_id, n.genesis_validators_root) != (net.chain_id, net.genesis_validators_root)
         {
@@ -392,24 +393,24 @@ impl Station<'_> {
                 .list()?
                 .ok_or(format!("no validators: put {LIST_FILE} or a deposit_data file on a stick and start again"))?,
         };
-        let manifest = read_manifest(&ks_root)?;
+        let manifest = read_manifest(&ks.root)?;
         let keystore = manifest.keys.iter().find_map(|k| k.keystore.as_ref()).ok_or("no finished keys on this USB")?;
-        let password = self.keystore_password(Some(&ks_root.join(KEYS_DIR).join(keystore)), None)?;
-        let public = self.public_usb(&ks_disk, &state, registration_need(&list), &brought, &|_| Ok(()))?;
-        self.register_keys((&ks_disk, &ks_root), &public, &mut state, list, &exports, &password)
+        let password = self.keystore_password(Some(&ks.root.join(KEYS_DIR).join(keystore)), None)?;
+        let public = self.public_usb(&ks.disk, &state, registration_need(&list), &brought, &|_| Ok(()))?;
+        self.register_keys(ks, &public, &mut state, list, &exports, &password)
     }
 
     /// Shows the list, signs what has not signed, and writes the registration file to both sticks.
     fn register_keys(
         &self,
-        ks: (&Disk, &FsPath),
+        ks: Opened,
         public: &Public,
         state: &mut State,
         list: List,
         exports: &[(String, Interchange)],
         password: &str,
     ) -> Result<Next, String> {
-        let (ks_disk, ks_root) = ks;
+        let ks_root = ks.root.as_path();
         let net = state.net()?;
         let job = Job {
             out: ks_root,
@@ -505,6 +506,11 @@ impl Station<'_> {
             }
         }
         state.validators = Some(List::new(net.chain_id, links)?.to_json());
+        // Before the first leaf is used, so that a cut does not hide that the backups are old.
+        let new_leaves = to_sign > 0 || !exports.is_empty();
+        if new_leaves {
+            state.backups.iter_mut().for_each(|b| b.old = true);
+        }
         state.save(ks_root)?;
 
         let mut load = |p: &pqkeygen_core::derive::Path| register::load_keystore(ks_root, p, password);
@@ -520,7 +526,7 @@ impl Station<'_> {
             self.say(&format!("\nWriting to the PUBLIC USB failed: {e}"));
             self.say("The registrations are safe on the KEYSTORE USB. Nothing has to be signed again.");
             self.ask("[Enter] take another PUBLIC stick: ")?;
-            other = Some(self.public_usb(ks_disk, state, need, &Brought::default(), &|_| Ok(()))?);
+            other = Some(self.public_usb(&ks.disk, state, need, &Brought::default(), &|_| Ok(()))?);
         }
         // An open lock file would keep the KEYSTORE USB from closing.
         drop(lock);
@@ -540,14 +546,26 @@ impl Station<'_> {
         self.say("\nNext, on your online computer: pqkeygen check-registration, then send each calldata from the");
         self.say("validator's withdrawal address. If a call fails, send the same calldata again. Import the keys into");
         self.say("your signer after that, with the signing_protection files as they are now on the KEYSTORE USB.");
-        self.ask("\n[Enter] eject the USB disks: ")?;
-        self.host.close_all()?;
-        self.say("Both USB disks are closed. Remove them and store them apart.");
-        match self.ask("[Enter] power off   [m] menu: ")?.as_str() {
-            "m" => Ok(Next::Menu),
-            _ => Ok(Next::PowerOff),
-        }
+        let what = match state.backups.iter().filter(|b| b.old).count() {
+            0 => "make a backup",
+            n => {
+                let since = if new_leaves { "" } else { ", unless you have updated them since" };
+                self.say(&format!("\nWARNING: {n} backup{} of these keys {} now out of date{since}.", s(n), are(n)));
+                self.say("An old backup does not know the leaves that were used. Update it now, or destroy it.");
+                "update the backups"
+            }
+        };
+        let a = self.ask(&format!("\n[b] {what}   [Enter] eject the USB disks: "))?;
+        self.end(ks, a == "b")
     }
+}
+
+fn s(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn are(n: usize) -> &'static str {
+    if n == 1 { "is" } else { "are" }
 }
 
 const IN_SIGNER: &str = "Is any of the keys already in a validator client or signer?";
@@ -558,8 +576,13 @@ fn registration_need(list: &List) -> u64 {
 
 /// Why the station never erases this disk.
 pub fn never_erased(d: &Disk) -> Option<&'static str> {
-    (d.luks.as_deref() == Some(super::KEYSTORE_LABEL))
-        .then_some("a KEYSTORE USB. It can have the only list of used leaves, so the station never erases it")
+    match d.luks.as_deref() {
+        Some(super::KEYSTORE_LABEL) => {
+            Some("a KEYSTORE USB. It can have the only list of used leaves, so the station never erases it")
+        }
+        Some(super::BACKUP_LABEL) => Some("a backup stick. The station never erases it"),
+        _ => None,
+    }
 }
 
 /// Problems of the registrations on the KEYSTORE USB, and on the PUBLIC USB in `public` if given: a file that does not
@@ -603,6 +626,8 @@ pub struct Earlier {
     pub keys: Vec<output::KeyEntry>,
     /// The registrations of those keys, by file.
     pub registrations: Vec<Vec<pqkeygen_core::register::Entry>>,
+    /// From a backup stick: the used-leaf files.
+    pub histories: Vec<Interchange>,
 }
 
 impl Station<'_> {
@@ -634,21 +659,7 @@ impl Station<'_> {
             }
         };
         let keys = with_keys[pick].1.clone();
-        // Every folder counts: the registrations after an earlier recover are in another one.
-        let mut registrations = Vec::new();
-        for run in &c.runs {
-            for f in stick::registrations(root, run)?.files {
-                let ours = |e: &pqkeygen_core::register::Entry| {
-                    let pubkey = hex::encode(&e.registration.xmss_pubkey);
-                    keys.iter().any(|k| k.pubkey == pubkey && k.account == e.index)
-                };
-                let entries: Vec<_> = f.entries.into_iter().filter(ours).collect();
-                if !entries.is_empty() {
-                    registrations.push((f.time, entries));
-                }
-            }
-        }
-        registrations.sort_by_key(|r| r.0);
+        let registrations = stick::registrations(root, &c.runs, &keys)?;
         let chain_id = keys[0].chain_id;
         let network = match (network::by_chain_id(chain_id), c.network) {
             (Some(n), _) => n,
@@ -660,7 +671,8 @@ impl Station<'_> {
                 ));
             }
         };
-        Ok(Earlier { network, keys, registrations: registrations.into_iter().map(|r| r.1).collect() })
+        let registrations = registrations.into_iter().map(|f| f.entries).collect();
+        Ok(Earlier { network, keys, registrations, histories: Vec::new() })
     }
 }
 
@@ -681,10 +693,12 @@ impl Earlier {
             let of_key = self.registrations.iter().flatten().filter(|e| e.registration.xmss_pubkey == pubkey);
             let used: std::collections::BTreeSet<_> =
                 of_key.map(|e| (e.registration.leaf, e.registration.leaf)).collect();
-            if used.is_empty() {
+            let known: Vec<_> = self.histories.iter().flat_map(|h| h.history(&pubkey)).collect();
+            if used.is_empty() && known.is_empty() {
                 continue;
             }
             leaves += used.len();
+            h.add_ranges(&pubkey, &known);
             h.add_ranges(&pubkey, &used.into_iter().collect::<Vec<_>>());
             let name = output::Names::new(&k.key_path().map_err(|e| e.to_string())?, time).signing_protection();
             protection::write(&keys_dir.join(name), &h).map_err(|e| e.to_string())?;

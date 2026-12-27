@@ -99,7 +99,7 @@ skip without them:
 ## The station
 
 `crates/cli/src/station/tests.rs` drives the whole menu on a fake machine, with directories for the USB sticks. A child
-process is killed at every step of a registration. `iso/test.sh ISO WORKDIR SCENARIO...` boots the ISO in QEMU:
+process is killed at every step of a registration, of a backup, of its update and of a restore. `iso/test.sh ISO WORKDIR SCENARIO...` boots the ISO in QEMU:
 
 | Scenario | What it does |
 |---|---|
@@ -107,6 +107,8 @@ process is killed at every step of a registration. `iso/test.sh ISO WORKDIR SCEN
 | `resume`, `check`, `oldcheck` | a power cut during a build; "check a key USB" |
 | `register` | a used FAT32 stick with other files as the PUBLIC stick, keys and registration in one visit |
 | `later` | a used exFAT stick, registration from the menu, a power cut after the first proof |
+| `backup` | the ISO stick pulled out after the self-check; a backup, a registration and an update of the backup, with the other sticks out |
+| `restore` | after `backup`: a new KEYSTORE stick from the first backup and the PUBLIC stick |
 | `full` | a PUBLIC stick without room |
 
 ## Fuzzing and memory checks

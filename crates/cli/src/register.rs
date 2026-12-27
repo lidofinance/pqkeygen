@@ -66,6 +66,8 @@ register options:
 
 /// The folder with the registration files, in the output directory and on the PUBLIC USB.
 pub const REG_DIR: &str = "pq_registrations";
+/// The station's run record.
+pub const STATE_FILE: &str = "station-state.json";
 const REG_FILE: &str = "pq_registration_data-";
 
 /// The network, with the contract that `--registration-contract` names for one from a file.
@@ -520,8 +522,33 @@ pub fn carry_out(
     Ok(Done { file, signed, sha256: output::sha256_hex(&bytes) })
 }
 
-/// Holds the lock of the registrations in `out`: a second run waits, and then sees what the first one registered.
+/// Fails if the station's run record says that `out` is a backup, which can lack leaves that the keys have used, or a
+/// restore that was cut.
+pub fn may_sign(out: &FsPath) -> Result<(), String> {
+    let record = match std::fs::read(out.join(STATE_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r.map_err(|e| format!("{STATE_FILE}: {e}"))?,
+    };
+    let v: serde_json::Value = serde_json::from_slice(&record).map_err(|e| format!("{STATE_FILE}: {e}"))?;
+    if !v["backup"].is_null() {
+        return Err(
+            "this is a backup. It may not know every leaf that the keys have used, so it never signs. Restore \
+                    it to a KEYSTORE stick first (8 in the station's menu). Nothing was signed"
+                .into(),
+        );
+    }
+    if v["restoring"] == true {
+        return Err(
+            "the restore of this stick was cut. Do it again (8 in the station's menu). Nothing was signed".into()
+        );
+    }
+    Ok(())
+}
+
+/// Holds the lock of the registrations in `out`: a second run waits, and then sees what the first one registered. Fails
+/// if `out` must not sign.
 pub fn lock(out: &FsPath) -> Result<protection::Lock, String> {
+    may_sign(out)?;
     ckpt::create_private_dir(out).map_err(|e| e.to_string())?;
     protection::Lock::acquire(&out.join(REG_DIR)).map_err(|e| e.to_string())
 }

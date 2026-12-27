@@ -13,7 +13,9 @@ const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon 
 const PW: &str = "correct horse battery";
 const LUKS: &str = "luks passphrase";
 
-/// sdx is for the KEYSTORE USB, sdy for the PUBLIC USB. sdz is there when its directory is: another FAT32 stick.
+/// sdx is for the KEYSTORE USB, sdy for the PUBLIC USB. sdz is there when its directory is: another FAT32 stick. sdb and
+/// sdc are there when their directory is: sticks for a backup and a second KEYSTORE USB, with the LUKS label and passphrase
+/// in a file beside the directory.
 struct Fake {
     root: PathBuf,
     /// The LUKS passphrase of sdx once formatted.
@@ -23,6 +25,8 @@ struct Fake {
     /// Free bytes on every stick.
     free: Mutex<u64>,
     powered_off: Mutex<bool>,
+    /// The sticks that are mounted.
+    open: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Fake {
@@ -40,8 +44,28 @@ impl Fake {
             public: Mutex::new(there("sdy").then_some(Fs::Fat32)),
             free: Mutex::new(8 << 30),
             powered_off: Mutex::new(false),
+            open: Mutex::default(),
             root,
         }
+    }
+    /// Plugs in an empty stick, sdb or sdc.
+    fn spare(&self, name: &str) -> PathBuf {
+        let d = self.root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    /// Pulls the KEYSTORE USB out, for good as far as the station knows.
+    fn lose_ks(&self) {
+        std::fs::write(self.root.join("sdx.out"), "").unwrap();
+    }
+    /// The label and the passphrase of sdb or sdc.
+    fn spare_luks(&self, name: &str) -> Option<(String, String)> {
+        let t = std::fs::read_to_string(self.root.join(format!("{name}.luks"))).ok()?;
+        t.split_once('\n').map(|(l, p)| (l.into(), p.into()))
+    }
+    fn opened(&self, name: &str) -> PathBuf {
+        self.open.lock().unwrap().insert(name.into());
+        self.root.join(name)
     }
     /// sdy with a file system and other people's files.
     fn used_public(&self, fs: Fs) {
@@ -70,7 +94,10 @@ impl Fake {
 impl Host for Fake {
     fn checks(&self) -> Checks {
         Checks {
-            iso: Ok(("ab".repeat(32), 1 << 20, "sr0".into())),
+            iso: match *self.free.lock().unwrap() {
+                0 => Err("gone".into()),
+                _ => Ok(("ab".repeat(32), 1 << 20, "sr0".into())),
+            },
             nics: Ok(vec![]),
             swaps: 0,
             root_fs: "rootfs".into(),
@@ -95,22 +122,40 @@ impl Host for Fake {
             fs,
         };
         let mut v = vec![disk("sdx", luks, None), disk("sdy", None, public)];
+        if self.root.join("sdx.out").exists() {
+            v.remove(0);
+        }
         if self.root.join("sdz").exists() {
             v.push(disk("sdz", None, Some(fs(Fs::Fat32, 3))));
         }
+        for n in ["sdb", "sdc"].iter().filter(|n| self.root.join(n).exists()) {
+            v.push(disk(n, self.spare_luks(n).map(|l| l.0), None));
+        }
         v
     }
-    fn format_keystore(&self, d: &Disk, passphrase: &str) -> Result<PathBuf, String> {
-        assert_eq!(d.name, "sdx");
+    fn format_keystore(&self, d: &Disk, label: &str, passphrase: &str) -> Result<PathBuf, String> {
+        let open = self.open.lock().unwrap().clone();
+        if ["sdb", "sdc"].contains(&d.name.as_str()) {
+            assert!(label != BACKUP_LABEL || open.is_empty(), "one port is enough for a backup: {open:?}");
+            assert_eq!(self.spare_luks(&d.name), None, "a KEYSTORE USB or a backup is never erased");
+            let _ = std::fs::remove_dir_all(self.root.join(&d.name));
+            self.spare(&d.name);
+            std::fs::write(self.root.join(format!("{}.luks", d.name)), format!("{label}\n{passphrase}")).unwrap();
+            return Ok(self.opened(&d.name));
+        }
+        assert_eq!((d.name.as_str(), label), ("sdx", KEYSTORE_LABEL));
         let _ = std::fs::remove_dir_all(self.ks());
         std::fs::create_dir_all(self.ks()).unwrap();
         *self.luks.lock().unwrap() = Some(passphrase.into());
-        Ok(self.ks())
+        Ok(self.opened("sdx"))
     }
     fn open_keystore(&self, d: &Disk, passphrase: &str, _ro: bool) -> Result<PathBuf, String> {
-        assert_eq!(d.name, "sdx");
-        match self.luks.lock().unwrap().as_deref() {
-            Some(p) if p == passphrase => Ok(self.ks()),
+        let luks = match d.name.as_str() {
+            "sdx" => self.luks.lock().unwrap().clone(),
+            n => self.spare_luks(n).map(|l| l.1),
+        };
+        match luks.as_deref() {
+            Some(p) if p == passphrase => Ok(self.opened(&d.name)),
             _ => Err("wrong passphrase".into()),
         }
     }
@@ -119,11 +164,11 @@ impl Host for Fake {
         let _ = std::fs::remove_dir_all(self.public_dir());
         std::fs::create_dir_all(self.public_dir()).unwrap();
         *self.public.lock().unwrap() = Some(Fs::Fat32);
-        Ok(self.public_dir())
+        Ok(self.opened("sdy"))
     }
     fn open_public(&self, d: &Disk, _ro: bool) -> Result<PathBuf, String> {
         assert_ne!(d.name, "sdx");
-        Ok(self.root.join(&d.name))
+        Ok(self.opened(&d.name))
     }
     fn free_bytes(&self, _dir: &std::path::Path) -> Result<u64, String> {
         Ok(*self.free.lock().unwrap())
@@ -132,10 +177,13 @@ impl Host for Fake {
     fn close_all(&self) -> Result<(), String> {
         let open =
             std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e| std::fs::read_link(e.unwrap().path()).ok());
-        let sticks = ["sdx", "sdy", "sdz"].map(|d| self.root.join(d));
+        let sticks = ["sdx", "sdy", "sdz", "sdb", "sdc"].map(|d| self.root.join(d));
         match open.into_iter().find(|f| sticks.iter().any(|s| f.starts_with(s))) {
             Some(f) => Err(format!("busy: {} is open", f.display())),
-            None => Ok(()),
+            None => {
+                self.open.lock().unwrap().clear();
+                Ok(())
+            }
         }
     }
     fn is_mounted(&self, _dir: &std::path::Path) -> bool {
@@ -569,8 +617,8 @@ fn blocks_with_a_network_interface() {
         fn disks(&self) -> Vec<Disk> {
             self.0.disks()
         }
-        fn format_keystore(&self, d: &Disk, p: &str) -> Result<PathBuf, String> {
-            self.0.format_keystore(d, p)
+        fn format_keystore(&self, d: &Disk, l: &str, p: &str) -> Result<PathBuf, String> {
+            self.0.format_keystore(d, l, p)
         }
         fn open_keystore(&self, d: &Disk, p: &str, ro: bool) -> Result<PathBuf, String> {
             self.0.open_keystore(d, p, ro)
@@ -624,16 +672,17 @@ fn compact_ranges() {
 
 #[test]
 fn partition_layout() {
-    use super::host::{KEYSTORE_TABLE, PUBLIC_TABLE, first_partition};
+    use super::host::{PUBLIC_TABLE, first_partition, luks_table};
     assert_eq!(first_partition("sdb"), "sdb1");
     assert_eq!(first_partition("vdc"), "vdc1");
     assert_eq!(first_partition("nvme0n1"), "nvme0n1p1");
     assert_eq!(first_partition("mmcblk0"), "mmcblk0p1");
     // GPT, Linux LUKS type, the label as partition name, hidden and no drive letter for Windows.
-    assert!(KEYSTORE_TABLE.starts_with("label: gpt\n"));
-    assert!(KEYSTORE_TABLE.contains("type=CA7D7CCB-63ED-4C53-861C-1742536059CC"));
-    assert!(KEYSTORE_TABLE.contains(&format!("name={KEYSTORE_LABEL},")));
-    assert!(KEYSTORE_TABLE.contains("attrs=\"GUID:62,63\""));
+    for label in [KEYSTORE_LABEL, BACKUP_LABEL] {
+        let table = luks_table(label);
+        assert!(table.starts_with("label: gpt\n") && table.contains("attrs=\"GUID:62,63\""));
+        assert!(table.contains(&format!("type=CA7D7CCB-63ED-4C53-861C-1742536059CC, name={label},")));
+    }
     assert_eq!(PUBLIC_TABLE, "label: dos\ntype=c\n");
 }
 
@@ -1154,7 +1203,7 @@ fn recover_keeps_the_leaves_of_registrations() {
     assert!(text.contains("2 validators on Test Net (chain id 31337), height 10, indices 0-1"), "{text}");
     assert!(text.contains("1 registrations of these keys. Their leaves are kept as used."), "{text}");
     assert!(text.contains("Not offered: sdy"), "{text}");
-    assert_eq!(text.matches("   matches the earlier PUBLIC USB").count(), 2, "{text}");
+    assert_eq!(text.matches("   matches the earlier public key").count(), 2, "{text}");
     assert_eq!(text.matches(RECOVER_WARNING).count(), 2, "at the start and at the end: {text}");
     assert_eq!(leaves(&host, 0), used);
     assert!(leaves(&host, 1).is_empty());
@@ -1206,6 +1255,570 @@ fn a_kill_while_registering() {
         }
         done_with(host);
     }
+}
+
+// Backups. sdb is the backup stick, sdc the new KEYSTORE USB of a restore. The numbers in the input count the disks that
+// a question offers.
+
+const OTHER: &str = "another passphrase";
+
+/// The name and bytes of every file under `dir`, without locks.
+fn tree(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(top: &std::path::Path, dir: &std::path::Path, v: &mut BTreeMap<String, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(top, &p, v);
+            } else if !p.to_str().unwrap().ends_with(".lock") {
+                v.insert(p.strip_prefix(top).unwrap().to_str().unwrap().into(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut v = BTreeMap::new();
+    walk(dir, dir, &mut v);
+    v
+}
+
+/// Gives `dir` the content that [`tree`] read.
+fn put_tree(dir: &std::path::Path, files: &BTreeMap<String, Vec<u8>>) {
+    std::fs::remove_dir_all(dir).unwrap();
+    for (n, b) in files {
+        let p = dir.join(n);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+    }
+}
+
+fn go(host: &Fake, input: &[&str]) -> String {
+    let term = Script::new(input);
+    run(&term, host).unwrap();
+    term.text()
+}
+
+/// Two keys, with the list, and an empty sdb. sdz is out.
+fn keys_and_sdb(name: &str) -> Fake {
+    let host = with_list(name, &[(1, Some(0), 0), (2, Some(1), 0)]);
+    std::fs::write(host.public_dir().join("network.json"), network_json()).unwrap();
+    std::fs::remove_dir_all(host.stick()).unwrap();
+    host.spare("sdb");
+    host
+}
+
+/// Menu 7 for the KEYSTORE USB, up to the backup stick.
+const MENU7: [&str; 5] = ["", "7", "", "1", LUKS];
+/// Menu 7, a first backup on sdb with the same passphrase.
+fn first_backup(host: &Fake) -> String {
+    let mut input = MENU7.to_vec();
+    input.extend(["", "", "2", "ERASE", "", "", "p"]);
+    go(host, &input)
+}
+
+/// Menu 6 without a stick, both validators, as far as the last screen.
+const MENU6: [&str; 14] = ["", "6", "", "n", "", "1", LUKS, "1", PW, "", "1", "", "", "yes"];
+fn sign(host: &Fake, more: &[&'static str]) -> String {
+    let mut input = MENU6.to_vec();
+    input.extend(more);
+    go(host, &input)
+}
+
+/// Menu 8 with sdb and sdy, as far as the new KEYSTORE USB, whose answers follow. `signed` is y or n.
+fn restore_input(signed: &'static str, more: &[&'static str]) -> Vec<&'static str> {
+    let mut v = vec!["", "8", "", "2", LUKS, PW, signed, "", "1", ""];
+    v.extend(more);
+    v
+}
+
+/// sdc for the new KEYSTORE USB, with the old one lost.
+const NEW_SDC: [&str; 7] = ["1", "ERASE", OTHER, OTHER, "", "m", "p"];
+
+fn leaves_in(dir: &std::path::Path, index: u32) -> Vec<(u32, u32)> {
+    let k = read_manifest(dir).unwrap().keys.into_iter().find(|k| k.account == index).unwrap();
+    let h = protection::read(&dir.join(KEYS_DIR).join(k.names().signing_protection()), &[0x21; 32]).unwrap().unwrap();
+    h.history(&pqkeygen_core::hex::decode_array(&k.pubkey).unwrap())
+}
+
+#[test]
+fn a_backup_has_the_private_files_only() {
+    let host = keys_and_sdb("backup");
+    let ks = tree(&host.ks());
+    let text = first_backup(&host);
+    assert!(text.contains("BACKUP WRITTEN: backup 1 of its run, made 20"), "{text}");
+    assert_eq!(host.spare_luks("sdb"), Some((BACKUP_LABEL.into(), LUKS.into())));
+    let sdb = host.root.join("sdb");
+    assert_eq!(files(&sdb), ["backup"]);
+    let mut got = tree(&sdb.join("backup"));
+    let state = State::load(&sdb.join("backup")).unwrap().unwrap();
+    let mark = state.backup.unwrap();
+    assert!(mark.number == 1 && mark.made_unix > 0 && !mark.old);
+    // The KEYSTORE USB notes it.
+    let now = State::load(&host.ks()).unwrap().unwrap();
+    assert_eq!((now.backups.as_slice(), now.backup), ([mark].as_slice(), None));
+    got.remove("station-state.json");
+    let secret = |n: &String| {
+        !["cache", "checkpoint.key", "station-state.json"].iter().any(|x| n.ends_with(x))
+            && !n.starts_with("checkpoints")
+    };
+    let want: BTreeMap<_, _> = ks.into_iter().filter(|(n, _)| secret(n)).collect();
+    assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>());
+    assert!(got == want && got.len() == 5, "manifest, two keystores and two used-leaf files, byte for byte");
+    for s in [MNEMONIC, PW, LUKS] {
+        assert!(!grep(&sdb, s.as_bytes()));
+    }
+
+    // Check a key USB takes it.
+    let text = go(&host, &["", "4", "", "3", LUKS, PW, "", "p"]);
+    assert!(text.contains("This is backup 1 of its run") && text.contains("Backup stick: 2 keys, 0 with"), "{text}");
+    assert!(text.contains("Check PASSED") && !text.contains("Compare with the PUBLIC USB"), "{text}");
+    let k = read_manifest(&sdb.join("backup")).unwrap().keys;
+    let file = |i: usize| sdb.join("backup").join(KEYS_DIR).join(k[i].keystore.as_ref().unwrap());
+    let good = std::fs::read(file(0)).unwrap();
+    std::fs::copy(file(1), file(0)).unwrap();
+    let text = go(&host, &["", "4", "", "3", LUKS, PW, "", "p"]);
+    assert!(text.contains("keystore pubkey differs") && text.contains("Check FAILED"), "{text}");
+    std::fs::write(file(0), good).unwrap();
+    done_with(host);
+}
+
+/// The backup stick is asked for with every other stick closed (the fake checks that), and what is no spare stick is not
+/// erased.
+#[test]
+fn sticks_that_never_become_a_backup() {
+    let host = keys_and_sdb("backup-refused");
+    bring(&host, &[(1, Some(0), 0)]); // sdz: disk 2 of sdy, sdz, sdb
+    let mut input = MENU7.to_vec();
+    input.extend(["10", "2", "", "1", "", "", "r", "2", "ERASE", PW, "elevenchars", OTHER, LUKS, OTHER, OTHER]);
+    input.extend(["", "", "m", "", "p"]);
+    let text = go(&host, &input);
+    assert!(text.contains("NO BACKUP: sdy has network.json"), "{text}");
+    assert!(text.contains("Not offered: sdx") && !text.contains("ALL DATA ON sdy"), "{text}");
+    assert!(text.contains("Not offered: sdz") && text.contains("it is the stick with the validators"), "{text}");
+    assert!(text.contains("This is the keystore password.") && text.contains("Too short"), "{text}");
+    assert!(text.contains("The two entries differ."), "{text}");
+    assert_eq!(host.spare_luks("sdb").unwrap().1, OTHER);
+    // The KEYSTORE USB has both backups noted, although the second was not made. sdb is not offered to erase again.
+    assert!(text.contains("1 more to make."), "{text}");
+    assert!(text.contains("Not offered: sdb") && text.contains("a backup stick already"), "{text}");
+    let numbers: Vec<_> = State::load(&host.ks()).unwrap().unwrap().backups.iter().map(|b| b.number).collect();
+    assert_eq!(numbers, [1, 2]);
+    let disk = host.disks().into_iter().find(|d| d.name == "sdb").unwrap();
+    let term = Script::new(&["ERASE"]);
+    assert!(station(&term, &host).confirm_erase(&disk).unwrap_err().contains("never erases it"));
+
+    // A run that has not finished, and files with problems.
+    let state = State::load(&host.ks()).unwrap().unwrap();
+    State { finished: false, ..state.clone() }.save(&host.ks()).unwrap();
+    let mut input = MENU7.to_vec();
+    input.extend(["", "p"]);
+    assert!(go(&host, &input).contains("STOPPED: the run on this USB has not finished"));
+    state.save(&host.ks()).unwrap();
+    let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
+    std::fs::remove_file(host.ks().join(KEYS_DIR).join(k.signing_protection.unwrap())).unwrap();
+    assert!(go(&host, &input).contains("It lists the leaves this key has used"));
+    done_with(host);
+}
+
+#[test]
+fn a_backup_never_signs() {
+    let host = keys_and_sdb("backup-signs");
+    first_backup(&host);
+    let before = tree(&host.root.join("sdb"));
+    // Not offered for register, resume and backup.
+    for start in [vec!["", "6", "", "n"], vec!["", "5"], vec!["", "7"]] {
+        let mut input = start;
+        input.extend(["", "m", "", "p"]);
+        let text = go(&host, &input);
+        assert!(text.contains("Not offered: sdb") && text.contains("It never signs"), "{text}");
+        assert!(!text.contains("  3  sdb"), "{text}");
+    }
+    // Its content on a stick with the other label is refused too, also by the command line.
+    let ks = host.ks();
+    std::fs::remove_dir_all(&ks).unwrap();
+    std::fs::rename(host.root.join("sdb/backup"), &ks).unwrap();
+    for start in [vec!["", "6", "", "n"], vec!["", "5"], vec!["", "7"]] {
+        let mut input = start;
+        input.extend(["", "1", LUKS, "", "p"]);
+        let text = go(&host, &input);
+        assert!(text.contains("STOPPED: this is a backup.") && text.contains("Nothing was signed"), "{text}");
+    }
+    assert!(crate::register::lock(&ks).err().unwrap().contains("this is a backup"));
+    assert_eq!(tree(&ks).len(), before.len());
+    done_with(host);
+}
+
+#[test]
+fn new_leaves_make_a_backup_old_until_its_update() {
+    let host = keys_and_sdb("backup-update");
+    first_backup(&host);
+    let dir = host.root.join("sdb/backup");
+    let old = tree(&dir);
+    // Register, and update from the last screen: b, u, the stick is in, disk 1 is the only backup.
+    let text = sign(&host, &["b", "u", "", "", "", "m", "p"]);
+    assert!(
+        text.contains("(2 signed now") && text.contains("WARNING: 1 backup of these keys is now out of date."),
+        "{text}"
+    );
+    assert!(text.contains("made before the last signatures"), "{text}");
+    assert!(text.contains("BACKUP UPDATED: backup 1 of its run"), "{text}");
+    assert_ne!(tree(&dir), old);
+    for i in [0, 1] {
+        assert!(leaves(&host, i).len() == 1 && leaves_in(&dir, i) == leaves(&host, i));
+    }
+    assert_eq!(registered(&dir).1, registered(&host.ks()).1);
+    assert_eq!(files(&host.root.join("sdb")), ["backup"]);
+    // Nothing signs again, but the KEYSTORE USB cannot know about the update.
+    let text = sign(&host, &["", "m", "p"]);
+    assert!(text.contains("is now out of date, unless you have updated them since."), "{text}");
+
+    // A KEYSTORE USB that is an old copy does not overwrite the leaves of a newer backup.
+    let newer = tree(&dir);
+    let k = read_manifest(&host.ks()).unwrap().keys[0].clone();
+    let sp = host.ks().join(KEYS_DIR).join(k.names().signing_protection());
+    let regs = host.ks().join("pq_registrations");
+    let (sp_now, away) = (std::fs::read(&sp).unwrap(), host.root.join("regs-away"));
+    std::fs::rename(&regs, &away).unwrap();
+    let update = || {
+        let mut input = MENU7.to_vec();
+        input.extend(["u", "", "", "m", "", "p"]);
+        go(&host, &input)
+    };
+    let text = update();
+    assert!(text.contains("NO BACKUP: the backup has pq_registrations/pq_reg"), "{text}");
+    let mut forgot = protection::Interchange::new([0x21; 32]);
+    forgot.add_key(&pqkeygen_core::hex::decode_array(&k.pubkey).unwrap());
+    protection::write(&sp, &forgot).unwrap();
+    let text = update();
+    assert!(text.contains("NO BACKUP: the backup knows leaves of the key with index 0"), "{text}");
+    std::fs::rename(&away, &regs).unwrap();
+    std::fs::write(&sp, sp_now).unwrap();
+    // A backup of another run, and of another mnemonic with the same time.
+    let state = State::load(&dir).unwrap().unwrap();
+    for other in [
+        State { started_unix: state.started_unix + 1, ..state.clone() },
+        State { fingerprint: "00".repeat(32), ..state.clone() },
+    ] {
+        other.save(&dir).unwrap();
+        let text = update();
+        assert!(text.contains("NO BACKUP: this is a backup of another run"), "{text}");
+        assert_eq!(State::load(&dir).unwrap().unwrap(), other);
+    }
+    state.save(&dir).unwrap();
+    assert_eq!(tree(&dir), newer);
+    done_with(host);
+}
+
+#[test]
+fn a_backup_from_the_last_screen_of_a_run() {
+    let host = Fake::new("backup-done");
+    host.spare("sdb");
+    let mut input = details_input();
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    // sdb is in from the start, so the PUBLIC USB is disk 1 of two.
+    input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "f", "ERASE", ""]);
+    // The PUBLIC USB of this run is not taken, although it has no files of the operator.
+    input.extend(["b", "", "", "1", "", "", "2", "ERASE", "", "", ""]);
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    let text = term.text();
+    assert!(text.contains("NO BACKUP: sdy has pqkeygen-hoodi-"), "{text}");
+    assert!(text.contains("BACKUP WRITTEN: backup 1"), "{text}");
+    done_with(host);
+}
+
+/// The KEYSTORE USB is asked for once. The second backup has its own number and the same content.
+#[test]
+fn two_backups_in_a_row() {
+    let host = keys_and_sdb("backup-two");
+    host.spare("sdc");
+    let mut input = MENU7.to_vec();
+    input.extend(["2", "", "2", "ERASE", "", "", "", "2", "ERASE", "", "", "p"]);
+    let text = go(&host, &input);
+    assert_eq!(text.matches("Insert the KEYSTORE USB stick.").count(), 1, "{text}");
+    assert!(text.contains("BACKUP WRITTEN: backup 1") && text.contains("BACKUP WRITTEN: backup 2"), "{text}");
+    let [mut a, mut b] = ["sdb", "sdc"].map(|d| tree(&host.root.join(d).join("backup")));
+    assert_ne!(a.remove(state::STATE_FILE), b.remove(state::STATE_FILE));
+    assert_eq!(a, b);
+    let noted: Vec<_> = State::load(&host.ks()).unwrap().unwrap().backups.iter().map(|b| b.number).collect();
+    assert_eq!(noted, [1, 2]);
+    done_with(host);
+}
+
+#[test]
+fn restore_gives_the_keystore_usb_back() {
+    let host = keys_and_sdb("restore");
+    first_backup(&host);
+    // Signed after the backup, which is not updated.
+    sign(&host, &["", "m", "p"]);
+    let (want, used) = (tree(&host.ks()), [leaves(&host, 0), leaves(&host, 1)]);
+    assert!(leaves_in(&host.root.join("sdb/backup"), 0).is_empty());
+    let sdc = host.spare("sdc");
+    host.lose_ks();
+    let text = go(&host, &restore_input("n", &NEW_SDC));
+    assert!(text.contains("All caches are there. 1 registration files are newer than the backup."), "{text}");
+    assert!(text.contains("RESTORED: 2 keys on a new KEYSTORE stick"), "{text}");
+    assert_eq!(host.spare_luks("sdc"), Some((KEYSTORE_LABEL.into(), OTHER.into())));
+    let got = tree(&sdc);
+    for (n, b) in &want {
+        if !n.starts_with("checkpoint") && n != "station-state.json" {
+            assert_eq!(got.get(n), Some(b), "{n}");
+        }
+    }
+    assert_eq!([leaves_in(&sdc, 0), leaves_in(&sdc, 1)], used, "a registration after the backup is not forgotten");
+    let state = State::load(&sdc).unwrap().unwrap();
+    assert!(state.finished && !state.restoring && state.backup.is_none());
+    assert!(state.backups.len() == 1 && state.backups[0].old, "the backup does not know the new leaves");
+
+    // The restored stick in the place of the old one passes the check, and nothing signs again.
+    std::fs::remove_dir_all(host.ks()).unwrap();
+    std::fs::rename(&sdc, host.ks()).unwrap();
+    std::fs::remove_file(host.root.join("sdc.luks")).unwrap();
+    std::fs::remove_file(host.root.join("sdx.out")).unwrap();
+    let text = go(&host, &["", "4", "", "1", LUKS, PW, "", "", "1", "", "p"]);
+    assert!(text.contains("Check PASSED"), "{text}");
+    let text = sign(&host, &["", "m", "p"]);
+    assert!(text.contains("(0 signed now, 2 signed before)"), "{text}");
+    assert_eq!([leaves(&host, 0), leaves(&host, 1)], used);
+    done_with(host);
+}
+
+#[test]
+fn restore_needs_the_export_of_a_signer() {
+    let host = keys_and_sdb("restore-export");
+    first_backup(&host);
+    host.lose_ks();
+    let sdc = host.spare("sdc");
+    let stop = restore_input("y", &["p"]);
+    let text = go(&host, &stop);
+    assert!(text.contains("STOPPED: the top folder of the PUBLIC stick has no EIP-8559 export"), "{text}");
+    let keys = read_manifest(&host.ks()).unwrap().keys;
+    let pk = |i: usize| -> [u8; 40] { pqkeygen_core::hex::decode_array(&keys[i].pubkey).unwrap() };
+    // One of another chain does not count.
+    let export = |root: [u8; 32]| {
+        let mut e = protection::Interchange::new(root);
+        e.record(&pk(0), 5 << 20);
+        std::fs::write(host.public_dir().join("export.json"), e.to_json()).unwrap();
+    };
+    export([1; 32]);
+    let text = go(&host, &stop);
+    assert!(text.contains("has no EIP-8559 export with these keys"), "{text}");
+    // One key is missing in it: the operator has to say that it signed nothing.
+    export([0x21; 32]);
+    let mut input = restore_input("y", &[]);
+    input.pop();
+    let mut no = input.clone();
+    no.extend(["n", "", "p"]);
+    let text = go(&host, &no);
+    assert!(text.contains("The export does not have the keys with index 1."), "{text}");
+    assert!(
+        text.contains("STOPPED: export the used leaves of every signer") && host.spare_luks("sdc").is_none(),
+        "{text}"
+    );
+    input.extend(["y", ""]);
+    input.extend(NEW_SDC);
+    let text = go(&host, &input);
+    assert!(text.contains("RESTORED"), "{text}");
+    assert_eq!((leaves_in(&sdc, 0), leaves_in(&sdc, 1)), (vec![(5 << 20, 5 << 20)], vec![]));
+    done_with(host);
+}
+
+#[test]
+fn restore_refuses_other_sticks_and_damaged_files() {
+    let host = keys_and_sdb("restore-refused");
+    first_backup(&host);
+    sign(&host, &["", "m", "p"]);
+    host.spare("sdc");
+    // The old KEYSTORE USB is in: disk 1. It is a stick in use.
+    let old = tree(&host.ks());
+    let text = go(&host, &restore_input("n", &["1", "", "p"]));
+    assert!(text.contains("STOPPED: sdx is a KEYSTORE stick in use. The station never erases it"), "{text}");
+    assert_eq!(tree(&host.ks()), old);
+    host.lose_ks();
+    // No PUBLIC USB.
+    let text = go(&host, &["", "8", "", "2", LUKS, PW, "n", "n", "", "p"]);
+    assert!(text.contains("use 3 (recover) with your mnemonic"), "{text}");
+    // Damaged on the PUBLIC USB: the caches, the registration, the manifest.
+    let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
+    let reg = registered(&host.folder()).0;
+    let cache = host.folder().join(KEYS_DIR).join(&k.nodes().file);
+    let bytes = std::fs::read(&cache).unwrap();
+    std::fs::write(&cache, vec![7; bytes.len()]).unwrap();
+    let mut input = restore_input("n", &NEW_SDC[..4]);
+    input.extend(["", "p"]);
+    let text = go(&host, &input);
+    assert!(text.contains("does not match the manifest") && text.contains("The restore is not complete"), "{text}");
+    // That stick signs nothing.
+    let sdc = host.root.join("sdc");
+    assert!(crate::register::lock(&sdc).err().unwrap().contains("the restore of this stick was cut"));
+    let text = go(&host, &["", "6", "", "n", "", "2", OTHER, "", "p"]);
+    assert!(text.contains("the restore of this stick was cut") && text.contains("Nothing was signed"), "{text}");
+    assert!(go(&host, &["", "4", "", "3", OTHER, "", "p"]).contains("the restore of this stick was cut. Use 8"));
+    std::fs::write(&cache, bytes).unwrap();
+    // The same stick again, with its own passphrase: no ERASE.
+    let text = go(&host, &restore_input("n", &["1", OTHER, "", "m", "p"]));
+    assert!(text.contains("RESTORED") && !text.contains("ALL DATA"), "{text}");
+
+    let file = host.folder().join("pq_registrations").join(&reg);
+    let whole = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    let text = go(&host, &restore_input("n", &["p"]));
+    assert!(text.contains("STOPPED: ") && text.contains("has to know every registration"), "{text}");
+    // Another file under the name of one that the backup has.
+    std::fs::write(&file, &whole).unwrap();
+    std::fs::remove_file(host.root.join("sdx.out")).unwrap();
+    let mut update = MENU7.to_vec();
+    update.extend(["u", "", "", "", "p"]);
+    assert!(go(&host, &update).contains("BACKUP UPDATED"));
+    host.lose_ks();
+    let dir = host.root.join("sdb/backup/pq_registrations");
+    std::fs::write(dir.join(&reg), [whole.as_slice(), b" "].concat()).unwrap();
+    let text = go(&host, &restore_input("n", &["p"]));
+    assert!(text.contains("differs from the file of that name in the backup"), "{text}");
+    std::fs::remove_file(host.folder().join(MANIFEST)).unwrap();
+    let text = go(&host, &restore_input("n", &["p"]));
+    assert!(text.contains("STOPPED: this PUBLIC stick has no caches for index 0-1"), "{text}");
+    done_with(host);
+}
+
+/// Without the PUBLIC USB: recover takes the keys and the used leaves from the backup.
+#[test]
+fn recover_from_a_backup_keeps_its_leaves() {
+    let host = keys_and_sdb("recover-backup");
+    sign(&host, &["", "m", "p"]);
+    // A leaf that no registration shows.
+    let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
+    let sp = host.ks().join(KEYS_DIR).join(k.names().signing_protection());
+    let mut h = protection::read(&sp, &[0x21; 32]).unwrap().unwrap();
+    h.record(&pqkeygen_core::hex::decode_array(&k.pubkey).unwrap(), 77);
+    protection::write(&sp, &h).unwrap();
+    first_backup(&host);
+    let used = [leaves(&host, 0), leaves(&host, 1)];
+    let reg = registered(&host.ks());
+    *host.luks.lock().unwrap() = None; // lost
+    let input =
+        ["", "3", "", "3", LUKS, "", "", "", PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", "", ""];
+    let text = go(&host, &input);
+    assert!(text.contains("The used leaves that the backup knows are kept too."), "{text}");
+    assert!(text.contains("Every rebuilt key matches the earlier one."), "{text}");
+    let sorted = |mut v: Vec<(u32, u32)>| {
+        v.sort();
+        v
+    };
+    assert_eq!([leaves(&host, 0), leaves(&host, 1)].map(sorted), used.map(sorted));
+    assert_eq!(registered(&host.ks()).2.len(), reg.2.len());
+    done_with(host);
+}
+
+/// Runs only inside [`kills_while_a_backup_is_written_or_restored`]: the input is in PQKEYGEN_STATION_INPUT, by lines.
+#[test]
+#[ignore = "needs the directories of kills_while_a_backup_is_written_or_restored"]
+fn backup_child() {
+    let host = Fake::at(PathBuf::from(std::env::var("PQKEYGEN_STATION_ROOT").unwrap()));
+    let input = std::env::var("PQKEYGEN_STATION_INPUT").unwrap();
+    let _ = run(&Script::new(&input.split('\n').collect::<Vec<_>>()), &host);
+}
+
+fn killed_at(host: &Fake, step: &str, input: &[&str]) {
+    use std::os::unix::process::ExitStatusExt;
+    let o = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "station::tests::backup_child"])
+        .env("PQKEYGEN_STATION_ROOT", &host.root)
+        .env("PQKEYGEN_STATION_INPUT", input.join("\n"))
+        .env("PQKEYGEN_ALLOW_TEST_SEEDS", "1")
+        .env("PQKEYGEN_KILL_AT", step)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{step}: {}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+fn kills_while_a_backup_is_written_or_restored() {
+    let host = keys_and_sdb("backup-kill");
+    let (sdb, dir) = (host.root.join("sdb"), host.root.join("sdb/backup"));
+    let mut new = MENU7.to_vec();
+    new.extend(["", "", "2", "ERASE", "", "", "p"]);
+    let mut update = MENU7.to_vec();
+    update.extend(["u", "", "", "", "p"]);
+    let steps = ["backup file written", "backup complete", "backup swapped"];
+    for (i, step) in steps.iter().enumerate() {
+        let _ = std::fs::remove_dir_all(&sdb);
+        let _ = std::fs::remove_file(host.root.join("sdb.luks"));
+        host.spare("sdb");
+        // The backups of the rounds before are noted, so there is a question more.
+        let mut input = new.clone();
+        if i > 0 {
+            input.insert(5, "n");
+        }
+        killed_at(&host, step, &input);
+        assert_eq!(dir.exists(), i == 2, "{step}: nothing half written under the real name");
+        assert_eq!(State::load(&host.ks()).unwrap().unwrap().backups.len(), i + 1, "{step}: noted before");
+        if i < 2 {
+            assert!(go(&host, &["", "4", "", "3", LUKS, "", "p"]).contains("was cut before it was complete"));
+        }
+        // It is never erased, so the update completes it.
+        assert!(go(&host, &update).contains("BACKUP UPDATED"), "{step}");
+        assert_eq!(files(&sdb), ["backup"], "{step}");
+        assert!(go(&host, &["", "4", "", "3", LUKS, PW, "", "p"]).contains("Check PASSED"), "{step}");
+    }
+
+    // An update that is cut has the old content or the new one, also in the used leaves.
+    let old = tree(&dir);
+    let ks = tree(&host.ks());
+    killed_at(&host, "leaf recorded", &MENU6);
+    let all_old = State::load(&host.ks()).unwrap().unwrap().backups.iter().all(|b| b.old);
+    assert!(all_old, "a leaf is used, so the KEYSTORE USB says that the backups are old");
+    put_tree(&host.ks(), &ks);
+    sign(&host, &["", "m", "p"]);
+    let used = [leaves(&host, 0), leaves(&host, 1)];
+    for (i, step) in steps.iter().enumerate() {
+        killed_at(&host, step, &update);
+        if i < 2 {
+            assert_eq!(tree(&dir), old, "{step}");
+        } else {
+            assert_eq!([leaves_in(&dir, 0), leaves_in(&dir, 1)], used, "{step}");
+            assert_eq!(registered(&dir).1, registered(&host.ks()).1, "{step}");
+        }
+        assert!(go(&host, &["", "4", "", "3", LUKS, PW, "", "p"]).contains("Check PASSED"), "{step}");
+    }
+
+    // A restore from the old content, so that the leaves come from the PUBLIC USB.
+    put_tree(&dir, &old);
+    assert!(leaves_in(&dir, 0).is_empty());
+    let ks = tree(&host.ks());
+    host.lose_ks();
+    for step in ["restore started", "restore leaves", "restore caches", "restore checked"] {
+        let _ = std::fs::remove_dir_all(host.root.join("sdc"));
+        let _ = std::fs::remove_file(host.root.join("sdc.luks"));
+        let sdc = host.spare("sdc");
+        killed_at(&host, step, &restore_input("n", &NEW_SDC));
+        assert!(State::load(&sdc).unwrap().unwrap().restoring, "{step}");
+        assert!(crate::register::lock(&sdc).is_err(), "{step}: it does not sign");
+        let text = go(&host, &restore_input("n", &["1", OTHER, "", "m", "p"]));
+        assert!(text.contains("RESTORED") && !text.contains("ALL DATA"), "{step}: {text}");
+        assert_eq!([leaves_in(&sdc, 0), leaves_in(&sdc, 1)], used, "{step}");
+        let same = |t: BTreeMap<String, Vec<u8>>| -> BTreeMap<_, _> {
+            t.into_iter().filter(|(n, _)| !n.starts_with("checkpoint") && n != "station-state.json").collect()
+        };
+        assert_eq!(same(tree(&sdc)), same(ks.clone()), "{step}");
+    }
+    done_with(host);
+}
+
+/// The ISO stick is out when the operator checks again: the station says so and keeps the hash.
+#[test]
+fn check_again_without_the_iso_stick() {
+    let host = Fake::new("iso-out");
+    let term = Script::new(&["r", "p"]);
+    let mut st = station(&term, &host);
+    st.self_check().unwrap();
+    assert!(term.text().contains("you can remove the ISO stick now"), "{}", term.text());
+    *host.free.lock().unwrap() = 0; // the fake's sign for a boot medium that is out
+    let term = Script::new(&["p"]);
+    st.term = &term;
+    st.self_check().unwrap();
+    let text = term.text();
+    assert!(text.contains("not computed: gone") && text.contains("The ISO stick is out"), "{text}");
+    assert!(!text.contains("you can remove") && text.contains(&grouped(&"ab".repeat(32))), "{text}");
+    assert_eq!(st.iso_hash(), Some("ab".repeat(32)));
+    done_with(host);
 }
 
 #[test]
