@@ -39,9 +39,6 @@ fuzz_target!(|s: &str| {
         assert_eq!(words::resolve(&r, &lists).as_ref(), Some(&r));
         full.push(r.to_string());
     }
-    if !full.is_empty() {
-        let _ = words::grid(&full.join(" "));
-    }
     if let Ok(m) = &typed {
         assert_eq!(words::parse_typed(&full.join(" ")).expect("the same words").languages(), m.languages());
     }

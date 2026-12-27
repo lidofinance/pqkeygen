@@ -452,26 +452,45 @@ fn grep(dir: &std::path::Path, needle: &[u8]) -> bool {
     })
 }
 
+/// While words are typed or compared, a screen has one of them.
+fn one_word_a_screen(text: &str) {
+    for screen in text.split("[clear]") {
+        let prompts = (1..=24).filter(|i| screen.contains(&format!("Word {i:>2} of "))).count();
+        assert!(prompts <= 1, "{screen}");
+    }
+}
+
 #[test]
 fn new_mnemonic_shown_then_retyped() {
     let host = Fake::new("new");
     let zero = format!("{} art", ["abandon"; 23].join(" "));
     let mut input = vec!["", "1", "", "2", "0", "1", "", "10", "", PW, PW];
-    // Shown, Enter. Word 1: a wrong word, a word in no list, then right by four letters. One word too far back and
-    // again. Then the words are asked for, shown a second time and typed.
-    input.extend(["", "ability", "abandn", "aban", "aban", "<", "s"]);
+    // 24 times Enter, all words for 5 seconds, twice. Word 1: a wrong word, a word in no list, then right by four letters. Then the words are asked for,
+    // shown a second time and typed.
+    input.extend([""; 24]);
+    input.extend(["a", "a", "", "ability", "abandn", "aban", "aban", "s"]);
     // Three words that do not match show them a third time. Then all in one line.
-    input.extend(["", "zoo", "zoo", "zoo", "", "", zero.as_str()]);
+    input.extend([""; 25]);
+    input.extend(["zoo", "zoo", "zoo", ""]);
+    input.extend([""; 25]);
+    input.push(zero.as_str());
     input.extend(usb_input());
     input.extend(["", ""]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert!(text.contains(" 1. abandon") && text.contains("24. art"), "{text}");
+    assert!(text.contains("Word  1 of 24: abandon") && text.contains("Word 24 of 24: art"), "{text}");
     assert!(text.contains("Word 1 does not match."), "{text}");
-    assert!(text.contains("Word 1 is not in the word list,"), "{text}");
-    assert_eq!(text.matches("Your new mnemonic. Write the 24 words").count(), 3, "{text}");
-    assert_eq!(text.matches("Word  2 of 24: ").count(), 2, "after one word, and again after going back: {text}");
+    assert!(text.contains("abandn is not in the word list,"), "{text}");
+    assert_eq!(text.matches("Word 24 of 24: art").count(), 3, "{text}");
+    assert_eq!(text.matches("Word  2 of 24: <").count(), 1, "{text}");
+    let all: Vec<&str> = text.split("[clear]").filter(|s| s.contains("24. art")).collect();
+    assert_eq!(all.len(), 2, "{text}");
+    assert!(
+        all.iter().all(|s| s.trim_end().ends_with("[5 s]")),
+        "nothing comes between the words and the clearing: {text}"
+    );
+    one_word_a_screen(&text);
     assert!(text.contains("The mnemonic matches"), "{text}");
     let state = State::load(&host.ks()).unwrap().unwrap();
     assert_eq!(state.mode, Mode::New);
@@ -512,24 +531,30 @@ fn existing_mnemonic_word_by_word() {
     let mut input = details_input();
     input.extend([PW, PW, "13", "12"]);
     // Eleven words, one a line, some by four letters; a word of another list is refused. The last is wrong, so the
-    // checksum is; word 12 is corrected, first by four letters that also begin a French word.
+    // checksum is; the words come one by one, and word 12 is corrected, first by four letters that also begin a French
+    // word. The answer n compares them once more.
     input.extend(["abandon", "aban", "abaco", "ABANDON", "abandon", "abandon", "abandon"]);
     input.extend(["abandon", "abandon", "abandon", "abandon", "abandon", "zoo"]);
-    input.extend(["12", "abou", "", "12", "about", "", ""]);
+    input.extend([""; 12]);
+    input.extend(["abou", "about", "n"]);
+    input.extend([""; 12]);
+    input.extend(["", ""]);
     input.extend(usb_input());
     input.extend(["", ""]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert!(text.contains("Word 3 is not in the english or french word list,"), "{text}");
+    assert!(text.contains("abaco is not in the english or french word list,"), "{text}");
     assert!(text.contains("one is wrong or two are swapped"), "{text}");
-    assert!(text.contains("12. zoo"), "{text}");
+    assert!(text.contains("Word 12 of 12: zoo"), "{text}");
+    assert_eq!(text.matches("Word 12 of 12: about").count(), 1, "the second comparison: {text}");
+    one_word_a_screen(&text);
     assert!(text.contains("Mnemonic accepted: language english"), "{text}");
     let state = State::load(&host.ks()).unwrap().unwrap();
     let seed = Mnemonic::parse(MNEMONIC, None).unwrap().to_seed("");
     assert_eq!(state.fingerprint, state::fingerprint(&seed[..]), "the same seed as from the whole phrase");
     // The words leave the screen before the next question.
-    let after = &text[text.rfind("Word 12: ").unwrap()..];
+    let after = &text[text.rfind("Word 12 of 12: ").unwrap()..];
     assert!(after.find("[clear]").unwrap() < after.find("Mnemonic accepted").unwrap(), "{text}");
     let _ = std::fs::remove_dir_all(&host.root);
 }

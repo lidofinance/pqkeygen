@@ -48,7 +48,7 @@ first:
    Without ECC memory the station suggests 3. For a rehearsal, pick a key height below 32, which builds a small trial key.
 6. Choose the keystore password.
 7. Write a new mnemonic on paper. The station then asks for all of it again, one word at a time. The first four letters
-   of a word are enough, `<` goes back one word and `s` shows the new mnemonic again. An existing mnemonic can be in any
+   of a word are enough, and `s` shows the new mnemonic again. An existing mnemonic can be in any
    BIP-39 word list, you may leave out accents, and it can have a mnemonic passphrase (BIP-39). A new one has none.
 8. Insert the KEYSTORE stick, type `ERASE` and choose the USB stick password.
 9. Insert the PUBLIC stick. The station shows the free space and the folder it will add. It offers to format the stick
