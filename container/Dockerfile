@@ -227,15 +227,11 @@ COPY --from=cuda-sdk /licenses/ /licenses/
 FROM licenses-cpu AS licenses-rocm
 COPY --from=rocm-sdk /licenses/ /licenses/
 
-# The DPC++ release has no licence files. UMF v1.2.0 is the version that unified-runtime/source/common/CMakeLists.txt
-# names at intel/llvm v7.2.1.
+# The DPC++ release has no licence files, so the texts are in this repo, copied from the sources of the same version:
+# sycl/ and unified-runtime/ of intel/llvm v7.2.1, and unified-memory-framework v1.2.0, the version that
+# unified-runtime/source/common/CMakeLists.txt names there. A new DPC++ version needs a new directory.
 FROM licenses-cpu AS licenses-sycl
-ARG L=raw.githubusercontent.com/intel/llvm/v7.2.1
-ARG U=raw.githubusercontent.com/oneapi-src/unified-memory-framework/v1.2.0
-ADD --checksum=sha256:410f3a23b4bbacbd246310d8c014a20af18cfc8c0d740ddf0f673ea20894da9c https://$L/sycl/LICENSE.TXT /licenses/libsycl-LICENSE.TXT
-ADD --checksum=sha256:2241695d3d8deda2fb15d6ed6f7fede38c027f9e1bde1e9490c229be4f13bc51 https://$L/unified-runtime/LICENSE.TXT /licenses/unified-runtime-LICENSE.TXT
-ADD --checksum=sha256:8e10a337d86f516fb49730c26995cf0215ebb39340b82c65e0246441a82da64b https://$U/LICENSE.TXT /licenses/umf-LICENSE.TXT
-ADD --checksum=sha256:06666bca406e03627c81c1287678880801f717aa867ecb71cc39afd787a06e64 https://$U/licensing/third-party-programs.txt /licenses/umf-third-party-programs.txt
+COPY container/licenses/dpcpp-7.2.1/ /licenses/
 
 # The Rust project's notices for the standard library, from the rustc package of the version the base image has (the
 # image leaves them out). Its path names the version, so notices.sh fails if the two differ.
