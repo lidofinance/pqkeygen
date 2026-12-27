@@ -5,7 +5,7 @@ contains, for releases ([release.md](release.md)) and for anyone who wants to pa
 
 `container/build.sh --notices` writes the licence texts of a binary to `THIRD-PARTY-NOTICES.txt`, and `iso/build.sh`
 those of an ISO to `pqkeygen-<variant>.notices.txt`. Both fail if a text is missing. A crate that ships no licence file
-needs one in `container/licenses/<name>-<version>.txt`.
+needs one in `container/licenses/<name>-<version>.txt`. The texts for DPC++ are in `container/licenses/dpcpp-<version>/`.
 
 ## In the source tree
 

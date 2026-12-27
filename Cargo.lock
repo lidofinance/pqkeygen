@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "pqkeygen"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "getrandom",
  "lean_vrf",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "pqkeygen-backend"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "ash",
  "dispatch2",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "pqkeygen-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "aes",
  "bip39",
