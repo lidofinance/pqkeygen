@@ -75,13 +75,16 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 pub const KEYSTORE_LABEL: &str = "PQKEYSTORE";
+/// A backup of a KEYSTORE USB has a label of its own, so that nobody takes it for the original.
+pub const BACKUP_LABEL: &str = "PQBACKUP";
 pub const PUBLIC_LABEL: &str = "PQPUBLIC";
 
-/// The KEYSTORE USB's partition table, as an sfdisk script: GPT, one partition over the disk, of type Linux LUKS,
-/// named PQKEYSTORE, with GPT attribute bits 62 (hidden) and 63 (no drive letter). Windows gives no drive letter to
-/// a partition type it does not know, so it does not offer to format the stick.
-pub const KEYSTORE_TABLE: &str =
-    "label: gpt\ntype=CA7D7CCB-63ED-4C53-861C-1742536059CC, name=PQKEYSTORE, attrs=\"GUID:62,63\"\n";
+/// The partition table of a KEYSTORE USB or a backup, as an sfdisk script: GPT, one partition over the disk, of type
+/// Linux LUKS, named `label`, with GPT attribute bits 62 (hidden) and 63 (no drive letter). Windows gives no drive
+/// letter to a partition type it does not know, so it does not offer to format the stick.
+pub fn luks_table(label: &str) -> String {
+    format!("label: gpt\ntype=CA7D7CCB-63ED-4C53-861C-1742536059CC, name={label}, attrs=\"GUID:62,63\"\n")
+}
 /// The PUBLIC USB's partition table: MBR, one FAT32 (LBA) partition over the disk, as Windows and macOS format a
 /// stick.
 pub const PUBLIC_TABLE: &str = "label: dos\ntype=c\n";
@@ -95,9 +98,9 @@ pub trait Host: Sync {
     fn checks(&self) -> Checks;
     /// Disks the station may use: whole disks, not the boot medium, none of them mounted.
     fn disks(&self) -> Vec<Disk>;
-    /// Erases `disk`, writes [`KEYSTORE_TABLE`], puts LUKS2 on the partition with `passphrase` and an ext4 file
-    /// system inside, and mounts it.
-    fn format_keystore(&self, disk: &Disk, passphrase: &str) -> Result<PathBuf, String>;
+    /// Erases `disk`, writes [`luks_table`], puts LUKS2 with `label` on the partition with `passphrase` and an ext4 file
+    /// system inside, and mounts it. One LUKS stick is open at a time: this closes the one before.
+    fn format_keystore(&self, disk: &Disk, label: &str, passphrase: &str) -> Result<PathBuf, String>;
     fn open_keystore(&self, disk: &Disk, passphrase: &str, read_only: bool) -> Result<PathBuf, String>;
     /// Erases `disk`, writes [`PUBLIC_TABLE`] and a FAT32 file system on the partition, and mounts it.
     fn format_public(&self, disk: &Disk) -> Result<PathBuf, String>;
@@ -419,13 +422,13 @@ impl Host for Linux {
             .collect()
     }
 
-    fn format_keystore(&self, disk: &Disk, passphrase: &str) -> Result<PathBuf, String> {
+    fn format_keystore(&self, disk: &Disk, label: &str, passphrase: &str) -> Result<PathBuf, String> {
         self.close_keystore()?;
         self.erase(disk)?;
-        let d = self.partition(disk, KEYSTORE_TABLE)?;
+        let d = self.partition(disk, &luks_table(label))?;
         run(
             "cryptsetup",
-            &["luksFormat", "--type", "luks2", "--batch-mode", "--label", KEYSTORE_LABEL, "--key-file", "-", &d],
+            &["luksFormat", "--type", "luks2", "--batch-mode", "--label", label, "--key-file", "-", &d],
             Some(passphrase.as_bytes()),
         )?;
         run("cryptsetup", &["open", "--key-file", "-", &d, KEYSTORE_MAP], Some(passphrase.as_bytes()))?;

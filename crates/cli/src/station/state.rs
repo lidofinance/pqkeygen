@@ -8,7 +8,7 @@ use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::validators::{File, List};
 use sha2::{Digest, Sha256};
 
-pub const STATE_FILE: &str = "station-state.json";
+pub use crate::register::STATE_FILE;
 pub const CKPT_DIR: &str = "checkpoints";
 pub const CKPT_KEY: &str = "checkpoint.key";
 pub const SUMS_FILE: &str = "SHA256SUMS";
@@ -58,6 +58,25 @@ pub struct State {
     /// The validators of the keys, in the format of validators.json, with every index.
     #[serde(default)]
     pub validators: Option<serde_json::Value>,
+    /// The backups made of this KEYSTORE USB. A backup is noted before it is written, so none is missing here.
+    #[serde(default)]
+    pub backups: Vec<Backup>,
+    /// Set only on a backup stick: which backup it is.
+    #[serde(default)]
+    pub backup: Option<Backup>,
+    /// A restore onto this KEYSTORE USB has not come to its end.
+    #[serde(default)]
+    pub restoring: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Backup {
+    pub number: u32,
+    pub made_unix: u64,
+    /// Keys have signed since, so the backup lacks leaves, unless it was updated: the update does not show here, because
+    /// the KEYSTORE USB can be out by then.
+    #[serde(default)]
+    pub old: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -134,9 +153,19 @@ impl State {
         }
     }
 
-    /// Writes the record (temporary file, fsync, rename).
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("serializes")
+    }
+
+    /// Writes the record (temporary file, fsync, rename, fsync of the directory).
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).expect("serializes");
-        pqkeygen_core::ckpt::write_private(&path(root), json.as_bytes()).map_err(|e| e.to_string())
+        pqkeygen_core::ckpt::write_private(&path(root), self.to_json().as_bytes()).map_err(|e| e.to_string())?;
+        pqkeygen_core::output::sync_dir(root).map_err(|e| e.to_string())
+    }
+
+    /// Both records are of one run: the same start and the same mnemonic.
+    pub fn same_run(&self, other: &State) -> bool {
+        (self.started_unix, self.chain_id, &self.fingerprint)
+            == (other.started_unix, other.chain_id, &other.fingerprint)
     }
 }

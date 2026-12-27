@@ -2,7 +2,8 @@
 //! the operator types no commands.
 //!
 //! 1. Self-check: ISO hash, offline, no swap, Secure Boot, lockdown, GPU, ECC, RAM.
-//! 2. Menu: new keys (new mnemonic), keys from my mnemonic, recover, check a key USB, resume a cut run, register keys.
+//! 2. Menu: new keys (new mnemonic), keys from my mnemonic, recover, check a key USB, resume a cut run, register keys,
+//!    make or update a backup stick, restore one (backup.rs).
 //! 3. The stick from the online computer, read-only: the validators and a network (stick.rs).
 //! 4. Details: network, first validator index, count, passes, keystore password; a time estimate.
 //! 5. Mnemonic: typed word by word. A new one is shown and retyped in full; an existing one is in any BIP-39 list.
@@ -14,6 +15,7 @@
 //! Secrets stay in memory: the mnemonic, the BIP-39 passphrase, the LUKS passphrase and the keystore password are
 //! never written anywhere. Only the encrypted keystore USB holds key material (the ERC-8519 keystores).
 
+mod backup;
 mod bootsector;
 mod host;
 mod progress;
@@ -42,7 +44,7 @@ use pqkeygen_core::validators::List;
 use pqkeygen_core::{ecc, protection};
 use zeroize::Zeroizing;
 
-use host::{Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
+use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use progress::{Progress, hms};
 use registration::{Brought, Public, check_older, never_erased, registration_problems};
 use state::{CKPT_DIR, CKPT_KEY, Mode, NetworkRecord, SUMMARY_FILE, SUMS_FILE, State};
@@ -153,6 +155,22 @@ enum Next {
     PowerOff,
 }
 
+/// An open KEYSTORE USB or backup stick.
+struct Opened {
+    disk: Disk,
+    root: PathBuf,
+    /// The USB stick password.
+    luks: Zeroizing<String>,
+}
+
+/// The stick that [`Station::open_luks`] asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Keystore,
+    Backup,
+    Either,
+}
+
 pub struct Station<'a> {
     term: &'a dyn Term,
     host: &'a dyn Host,
@@ -176,7 +194,8 @@ const ALL_WORDS: std::time::Duration = std::time::Duration::from_secs(5);
 const RECOVER_WARNING: &str = "\
 WARNING: a recovered key does not know which leaves it has used. Its new
 signing_protection file in validator_keys lists only the registrations that
-are on the earlier PUBLIC USB. If a key signed anything else, copy your latest
+are on the earlier PUBLIC USB, or the leaves that a backup stick has. If a key
+signed anything else, copy your latest
 old file over the new one before the key signs again. Keep the name of the new
 file: its number is that of the new keystore. Never leave two files for one
 key. Signing two messages at one leaf can let others forge signatures.";
@@ -259,7 +278,7 @@ impl<'a> Station<'a> {
         loop {
             self.screen("self-check");
             self.say("Checking (the ISO hash reads the whole boot medium)...");
-            let c = self.host.checks();
+            let mut c = self.host.checks();
             self.screen("self-check");
             let mut blocked = Vec::new();
             self.say(&format!(
@@ -277,6 +296,13 @@ impl<'a> Station<'a> {
                     self.say(&grouped(h));
                 }
                 Err(e) => self.say(&format!("ISO sha256     not computed: {e}")),
+            }
+            if let (Err(_), Some(h)) = (&c.iso, self.iso_hash()) {
+                self.say("               The ISO stick is out, so this check could not read it again. Earlier it had:");
+                self.say(&grouped(&h));
+                c.iso = self.checks.take().expect("it has the hash").iso;
+            } else if c.iso.is_ok() {
+                self.say("               The system runs from RAM: you can remove the ISO stick now.");
             }
             match &c.nics {
                 Ok(n) if n.is_empty() => self.say("Network        OK: no network interfaces, loopback only"),
@@ -377,6 +403,8 @@ impl<'a> Station<'a> {
         self.say("4  check a key USB");
         self.say("5  resume a run that was cut off (power loss)");
         self.say("6  register keys (EIP-8483)");
+        self.say("7  make a backup of a KEYSTORE USB, or update one");
+        self.say("8  restore a KEYSTORE USB from a backup stick");
         self.say("p  power off\n");
         match self.ask("Choice: ")?.as_str() {
             "1" => self.create(Mode::New),
@@ -385,6 +413,8 @@ impl<'a> Station<'a> {
             "4" => self.check_usb(),
             "5" => self.resume(),
             "6" => self.register_menu(),
+            "7" => self.backup_menu(),
+            "8" => self.restore(),
             "p" => Ok(Next::PowerOff),
             _ => Ok(Next::Menu),
         }
@@ -826,7 +856,11 @@ impl<'a> Station<'a> {
         hide: &dyn Fn(&Disk) -> Option<&'static str>,
         before: &[String],
     ) -> Result<Disk, String> {
-        let usb = if what.is_empty() { "USB stick".to_string() } else { format!("{what} USB") };
+        let usb = match what {
+            "" => "USB stick".to_string(),
+            "backup" => "backup stick".to_string(),
+            _ => format!("{what} USB"),
+        };
         loop {
             let (hidden, disks): (Vec<Disk>, Vec<Disk>) =
                 self.host.disks().into_iter().partition(|d| hide(d).is_some());
@@ -896,12 +930,7 @@ impl<'a> Station<'a> {
 
     /// Screen 6, keystore USB: picked, erased, LUKS2 with a new passphrase other than the keystore password, mounted.
     /// `need` is the room for the run.
-    fn new_keystore_usb(
-        &self,
-        keystore_password: &str,
-        need: u64,
-        brought: &Brought,
-    ) -> Result<(Disk, PathBuf), String> {
+    fn new_keystore_usb(&self, keystore_password: &str, need: u64, brought: &Brought) -> Result<Opened, String> {
         self.screen("KEYSTORE USB");
         let before = self.disk_names();
         self.say("Insert the KEYSTORE USB stick. It will be erased and encrypted (LUKS2). It holds the keystores,");
@@ -915,16 +944,35 @@ impl<'a> Station<'a> {
         if d.bytes < need {
             return Err(format!("{} has {}, but this run needs {}", d.name, human_bytes(d.bytes), human_bytes(need)));
         }
+        let is_keystore_password = |p: &str| encode_password(p) == encode_password(keystore_password);
+        self.format_luks(d, KEYSTORE_LABEL, &is_keystore_password, None)
+    }
+
+    /// Erases `d` and makes a KEYSTORE USB or a backup stick of it, as `label` says. Enter alone takes the password of
+    /// `other`, a stick by name.
+    fn format_luks(
+        &self,
+        d: Disk,
+        label: &str,
+        is_keystore_password: &dyn Fn(&str) -> bool,
+        other: Option<(&str, &str)>,
+    ) -> Result<Opened, String> {
         self.confirm_erase(&d)?;
-        let pass = loop {
+        let luks = loop {
             self.say("\nThe USB stick password (LUKS) opens this stick. Keep it apart from the stick. It must differ from the");
             self.say("keystore password. It does not change the keys.");
-            let a = self.hidden("USB stick password: ")?;
+            let same = other.map_or(String::new(), |o| format!(", [Enter] for that of the {}", o.0));
+            let a = self.hidden(&format!("USB stick password{same}: "))?;
+            if a.is_empty()
+                && let Some((_, p)) = other
+            {
+                break Zeroizing::new(p.to_string());
+            }
             if a.chars().filter(|c| !c.is_control()).count() < MIN_PASSWORD {
                 self.say(&format!("Too short: at least {MIN_PASSWORD} characters."));
                 continue;
             }
-            if encode_password(&a) == encode_password(keystore_password) {
+            if is_keystore_password(&a) {
                 self.say("This is the keystore password. Choose another one.");
                 continue;
             }
@@ -934,24 +982,44 @@ impl<'a> Station<'a> {
             self.say("The two entries differ.");
         };
         self.say("Erasing and encrypting (the key derivation takes a few seconds)...");
-        let root = self.host.format_keystore(&d, &pass)?;
-        self.say(&format!("KEYSTORE USB ready: {} (LUKS2, label {KEYSTORE_LABEL}).", d.name));
-        Ok((d, root))
+        let root = self.host.format_keystore(&d, label, &luks)?;
+        let what = if label == BACKUP_LABEL { "Backup stick" } else { "KEYSTORE USB" };
+        self.say(&format!("{what} ready: {} (LUKS2, label {label}).", d.name));
+        Ok(Opened { disk: d, root, luks })
     }
 
-    fn open_keystore_usb(&self, read_only: bool) -> Result<(Disk, PathBuf, Zeroizing<String>), String> {
-        self.screen("KEYSTORE USB");
+    /// Asks for a KEYSTORE USB or a backup stick and opens it. `known` is a password to try before asking.
+    fn open_luks(&self, want: Want, read_only: bool, known: Option<&str>) -> Result<Opened, String> {
+        self.screen(if want == Want::Backup { "backup stick" } else { "KEYSTORE USB" });
         let before = self.disk_names();
-        self.say("Insert the KEYSTORE USB stick.");
+        self.say(match want {
+            Want::Keystore => "Insert the KEYSTORE USB stick.",
+            Want::Backup => "Insert the backup stick.",
+            Want::Either => "Insert the KEYSTORE USB stick, or a backup stick.",
+        });
         self.ask("[Enter] when it is in: ")?;
-        let d = self.pick_disk("KEYSTORE", &|_| None, &before)?;
+        let hide = |d: &Disk| match (want, d.luks.as_deref()) {
+            (Want::Keystore, Some(BACKUP_LABEL)) => Some("a backup stick. It never signs. Use 8 to restore it"),
+            (Want::Backup, Some(KEYSTORE_LABEL)) => Some("a KEYSTORE USB, not a backup"),
+            _ => None,
+        };
+        let d = self.pick_disk(if want == Want::Backup { "backup" } else { "KEYSTORE" }, &hide, &before)?;
+        self.unlock(d, read_only, known)
+    }
+
+    fn unlock(&self, d: Disk, read_only: bool, known: Option<&str>) -> Result<Opened, String> {
         if d.luks.is_none() {
-            return Err(format!("{} has no LUKS header: not a KEYSTORE USB", d.name));
+            return Err(format!("{} has no LUKS header: not a KEYSTORE USB or backup stick", d.name));
+        }
+        if let Some(p) = known
+            && let Ok(root) = self.host.open_keystore(&d, p, read_only)
+        {
+            return Ok(Opened { disk: d, root, luks: Zeroizing::new(p.to_string()) });
         }
         for _ in 0..3 {
             let pass = self.hidden("USB stick password: ")?;
             match self.host.open_keystore(&d, &pass, read_only) {
-                Ok(root) => return Ok((d, root, pass)),
+                Ok(root) => return Ok(Opened { disk: d, root, luks: pass }),
                 Err(e) => self.say(&format!("Cannot open it: {e}")),
             }
         }
@@ -982,6 +1050,9 @@ impl<'a> Station<'a> {
             registration_contract: None,
             list_stick: brought.stick,
             validators: p.list.as_ref().map(List::to_json),
+            backups: Vec::new(),
+            backup: None,
+            restoring: false,
         }
     }
 
@@ -1006,12 +1077,12 @@ impl<'a> Station<'a> {
         };
         check_older(&brought.runs, p.network.chain_id, &p.accounts, &secret.seed[..])?;
         let n = p.accounts.len();
-        let (ks_disk, ks_root) = self.new_keystore_usb(&password, keystore_need(p.b, n), &brought)?;
+        let ks = self.new_keystore_usb(&password, keystore_need(p.b, n), &brought)?;
         let state = self.state(mode, &p, &secret, &brought);
         // Before the PUBLIC USB: a run that stops there can be resumed.
-        state.save(&ks_root)?;
-        let public = self.public_for_build(&ks_disk, &state, &secret, &brought)?;
-        self.build(state, (&ks_disk, &ks_root), Some(&public), &secret, &password)
+        state.save(&ks.root)?;
+        let public = self.public_for_build(&ks.disk, &state, &secret, &brought)?;
+        self.build(state, ks, Some(&public), &secret, &password)
     }
 
     /// The PUBLIC USB of a run, whose older folders have no key of this mnemonic at an index of this run.
@@ -1035,11 +1106,14 @@ impl<'a> Station<'a> {
         self.screen("recover");
         self.say(&format!("{RECOVER_WARNING}\n"));
         let before = self.disk_names();
-        self.say("Insert the earlier PUBLIC USB (it is only read).");
+        self.say("Insert the earlier PUBLIC USB, or a backup stick of the keys (it is only read).");
         self.ask("[Enter] when it is in: ")?;
         let d = self.pick_disk("earlier PUBLIC", &|_| None, &before)?;
-        let root = self.host.open_public(&d, true)?;
-        let earlier = self.earlier(&root)?;
+        let earlier = if d.luks.as_deref() == Some(BACKUP_LABEL) {
+            backup::earlier(&self.unlock(d.clone(), true, None)?.root)?
+        } else {
+            self.earlier(&self.host.open_public(&d, true)?)?
+        };
         self.host.close_all()?;
         let first = &earlier.keys[0];
         let (chain_id, b) = (first.chain_id, first.b);
@@ -1056,6 +1130,9 @@ impl<'a> Station<'a> {
         ));
         let registrations: usize = earlier.registrations.iter().map(Vec::len).sum();
         self.say(&format!("{registrations} registrations of these keys. Their leaves are kept as used."));
+        if !earlier.histories.is_empty() {
+            self.say("The used leaves that the backup knows are kept too.");
+        }
         self.ask("[Enter] go on: ")?;
         let fixed = Params { network: earlier.network.clone(), accounts, b, passes: 2, list: None };
         let p = self.details(Some(fixed), Mode::Recover, &Brought::default())?;
@@ -1076,18 +1153,19 @@ impl<'a> Station<'a> {
         // The PUBLIC USB can still be in: it has a registration that the new stick needs, and is never erased here.
         let source = Brought::from_stick(&d);
         let need = keystore_need(b, p.accounts.len());
-        let (ks_disk, ks_root) = self.new_keystore_usb(&password, need, &source)?;
+        let ks = self.new_keystore_usb(&password, need, &source)?;
         let state = State { expected, ..self.state(Mode::Recover, &p, &secret, &source) };
         // The leaves first: a resumed run has them.
-        earlier.store(&ks_root, state.started_unix)?;
-        state.save(&ks_root)?;
-        self.build(state, (&ks_disk, &ks_root), None, &secret, &password)
+        earlier.store(&ks.root, state.started_unix)?;
+        state.save(&ks.root)?;
+        self.build(state, ks, None, &secret, &password)
     }
 
     fn resume(&mut self) -> Result<Next, String> {
-        let (ks_disk, ks_root, luks) = self.open_keystore_usb(false)?;
-        let manifest = read_manifest(&ks_root)?;
-        let state = State::load(&ks_root)?.ok_or("no station run on this USB")?;
+        let ks = self.open_luks(Want::Keystore, false, None)?;
+        crate::register::may_sign(&ks.root)?;
+        let manifest = read_manifest(&ks.root)?;
+        let state = State::load(&ks.root)?.ok_or("no station run on this USB")?;
         if state.finished {
             return Err("the run on this USB has finished; use 4 (check a key USB)".into());
         }
@@ -1120,13 +1198,13 @@ impl<'a> Station<'a> {
             }
             self.say("This mnemonic, or its passphrase, is not the one this run started with.");
         };
-        let existing = entries.iter().find_map(|e| e.keystore.as_ref()).map(|n| ks_root.join(KEYS_DIR).join(n));
-        let password = self.keystore_password(existing.as_deref(), Some(&luks))?;
+        let existing = entries.iter().find_map(|e| e.keystore.as_ref()).map(|n| ks.root.join(KEYS_DIR).join(n));
+        let password = self.keystore_password(existing.as_deref(), Some(&ks.luks))?;
         let pub_root = match state.mode {
             Mode::Recover => None,
-            _ => Some(self.public_for_build(&ks_disk, &state, &secret, &Brought::default())?),
+            _ => Some(self.public_for_build(&ks.disk, &state, &secret, &Brought::default())?),
         };
-        self.build(state, (&ks_disk, &ks_root), pub_root.as_ref(), &secret, &password)
+        self.build(state, ks, pub_root.as_ref(), &secret, &password)
     }
 
     /// The last screen before the build: time, room on the sticks, and what the operator should have by now.
@@ -1161,12 +1239,12 @@ impl<'a> Station<'a> {
     fn build(
         &mut self,
         mut state: State,
-        ks: (&Disk, &FsPath),
+        ks: Opened,
         public: Option<&Public>,
         secret: &Secret,
         password: &str,
     ) -> Result<Next, String> {
-        let ks_root = ks.1;
+        let ks_root = ks.root.as_path();
         let pub_root = public.map(|p| p.dir.as_path());
         let speed = self.speed()?;
         self.ready(&state, ks_root, public, speed.key_secs(state.b, state.passes))?;
@@ -1236,12 +1314,12 @@ impl<'a> Station<'a> {
             if let Some(want) = expected.get(&a) {
                 if *want != m.pubkey {
                     return Err(format!(
-                        "{path}: the rebuilt public key {} differs from the earlier PUBLIC USB's {want}. Check the \
-                         mnemonic and passphrase; the keys of that USB do not come from them",
+                        "{path}: the rebuilt public key {} differs from the earlier one, {want}. Check the mnemonic \
+                         and passphrase; the earlier keys do not come from them",
                         m.pubkey
                     ));
                 }
-                self.say("   matches the earlier PUBLIC USB");
+                self.say("   matches the earlier public key");
             }
             if let Some(pr) = pub_root {
                 copied.put(m.clone());
@@ -1275,8 +1353,17 @@ impl<'a> Station<'a> {
             self.host.close_all()?;
             return self.register_menu();
         }
-        self.host.close_all()?;
-        self.say("Both USB disks are closed. Remove them and store them apart.");
+        self.end(ks, answer == "b")
+    }
+
+    /// After the last screen: a backup if the operator wants one, then the sticks are closed.
+    fn end(&self, ks: Opened, backup: bool) -> Result<Next, String> {
+        if backup {
+            self.back_up(ks)?;
+        } else {
+            self.host.close_all()?;
+        }
+        self.say("All USB disks are closed. Remove them and store them apart.");
         match self.ask("[Enter] power off   [m] menu: ")?.as_str() {
             "m" => Ok(Next::Menu),
             _ => Ok(Next::PowerOff),
@@ -1333,24 +1420,31 @@ impl<'a> Station<'a> {
                 self.say(&grouped(h));
             }
             None => {
-                self.say("\nEvery rebuilt key matches the earlier PUBLIC USB.");
+                self.say("\nEvery rebuilt key matches the earlier one.");
                 self.say(&format!("\n{RECOVER_WARNING}"));
             }
         }
         match can_register {
-            Some(Ok(())) => self.ask("\n[r] register these keys now   [Enter] eject the USB disks: "),
+            Some(Ok(())) => {
+                self.say("\nA backup is better after the registration, because registering uses a leaf of each key.");
+                self.ask("[r] register these keys now   [b] make a backup   [Enter] eject the USB disks: ")
+            }
             Some(Err(why)) => {
                 self.say(&format!("\nRegistration: {why}."));
-                self.ask("\n[Enter] eject the USB disks: ")
+                self.ask("\n[b] make a backup   [Enter] eject the USB disks: ")
             }
-            None => self.ask("\n[Enter] eject the USB disks: "),
+            None => self.ask("\n[b] make a backup   [Enter] eject the USB disks: "),
         }
     }
 
-    /// Menu 4: opens the KEYSTORE USB read-only and checks every key; then, if given, the PUBLIC USB.
+    /// Menu 4: opens the KEYSTORE USB or a backup stick read-only and checks every key; then, if given, the PUBLIC USB.
     fn check_usb(&mut self) -> Result<Next, String> {
-        let (ks_disk, ks_root, _) = self.open_keystore_usb(true)?;
-        let out = ks_root;
+        let Opened { disk: ks_disk, root, .. } = self.open_luks(Want::Either, true, None)?;
+        let is_backup = ks_disk.luks.as_deref() == Some(BACKUP_LABEL);
+        let out = if is_backup { backup::folder(&root)? } else { root };
+        if State::load(&out).is_ok_and(|s| s.is_some_and(|s| s.restoring)) {
+            return Err("the restore of this stick was cut. Use 8 to do it again".into());
+        }
         let manifest = read_manifest(&out)?;
         if manifest.keys.is_empty() {
             return Err("no keys on this USB".into());
@@ -1362,6 +1456,9 @@ impl<'a> Station<'a> {
                 s.network,
                 if s.finished { "finished" } else { "NOT finished (use 5 to resume)" }
             ));
+            if let Some(b) = &s.backup {
+                self.say(&format!("This is {}. A backup has no caches.", backup::describe(b)));
+            }
         }
         let state = State::load(&out)?;
         let with_keystore = manifest.keys.iter().any(|m| m.keystore.is_some());
@@ -1369,7 +1466,8 @@ impl<'a> Station<'a> {
         let gvr = state.as_ref().and_then(|s| s.net().ok()).map(|n| n.genesis_validators_root);
         let mut bad = 0;
         for m in &manifest.keys {
-            let problems = key_problems(&out, &manifest, m, password.as_ref().map(|p| p.as_str()), gvr.as_ref());
+            let problems =
+                key_problems(&out, &manifest, m, password.as_ref().map(|p| p.as_str()), gvr.as_ref(), !is_backup);
             if problems.is_empty() {
                 self.say(&format!("  OK    {}  {}...", m.path, &m.pubkey[..16]));
             } else {
@@ -1385,8 +1483,9 @@ impl<'a> Station<'a> {
             bad += 1;
             self.say(&format!("  FAIL  {why}"));
         }
-        self.say(&format!("\nKEYSTORE USB: {} keys, {} with problems.", manifest.keys.len(), bad));
-        if self.ask("\nCompare with the PUBLIC USB too? [Enter] yes   [s] skip: ")? != "s" {
+        let what = if is_backup { "Backup stick" } else { "KEYSTORE USB" };
+        self.say(&format!("\n{what}: {} keys, {} with problems.", manifest.keys.len(), bad));
+        if !is_backup && self.ask("\nCompare with the PUBLIC USB too? [Enter] yes   [s] skip: ")? != "s" {
             let before = self.disk_names();
             self.say("Insert the PUBLIC USB (it is only read); leave the KEYSTORE USB in.");
             self.ask("[Enter] when it is in: ")?;
@@ -1443,14 +1542,16 @@ fn read_manifest(root: &FsPath) -> Result<Manifest, String> {
     output::read_manifest(root).map_err(|e| e.to_string())
 }
 
-/// What is wrong with one key of the KEYSTORE USB: its files against the manifest, the keystore under `password`, the
-/// caches under the keystore's seed, and the used-leaf file.
+/// What is wrong with one key of the KEYSTORE USB: its files against the manifest, the keystore under `password` if given,
+/// the caches under the keystore's seed, and the used-leaf file. Without `caches` (a backup), the seed is checked against
+/// the first half of the public key.
 fn key_problems(
     out: &FsPath,
     manifest: &Manifest,
     m: &KeyEntry,
     password: Option<&str>,
     gvr: Option<&[u8; 32]>,
+    caches: bool,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut check = |r: Result<(), String>| problems.extend(r.err());
@@ -1466,8 +1567,10 @@ fn key_problems(
             Err(e) => Err(e.to_string()),
         });
     }
-    check(output::check_caches(out, m).map_err(text));
-    let (Some(name), Some(pw)) = (&m.keystore, password) else {
+    if caches {
+        check(output::check_caches(out, m).map_err(text));
+    }
+    let Some(name) = &m.keystore else {
         check(Err("no keystore".into()));
         return problems;
     };
@@ -1476,10 +1579,15 @@ fn key_problems(
         .and_then(|j| Keystore::from_json(&j).map_err(|e| e.to_string()));
     match ks {
         Ok(ks) if ks.pubkey != m.pubkey => check(Err("keystore pubkey differs from the manifest".into())),
-        Ok(ks) => match (ks.decrypt(pw), pqkeygen_core::hex::decode_array::<40>(&ks.pubkey)) {
-            (Ok(seed), Some(pubkey)) => {
+        Ok(ks) => match (password.map(|p| ks.decrypt(p)), pqkeygen_core::hex::decode_array::<40>(&ks.pubkey)) {
+            (None, Some(_)) => {}
+            (Some(Ok(seed)), Some(pubkey)) => {
                 let seeds = KeySeeds::from_account_seed(&seed);
-                check(output::load_key(out, m, &seeds, &pubkey).map(|_| ()).map_err(text));
+                if caches {
+                    check(output::load_key(out, m, &seeds, &pubkey).map(|_| ()).map_err(text));
+                } else if XmssJob::new(&seeds.xmss, m.b).is_none_or(|j| !pubkey.starts_with(j.public_param())) {
+                    check(Err("the keystore's seed is of another key".into()));
+                }
             }
             _ => check(Err("the password does not open the keystore".into())),
         },

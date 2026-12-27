@@ -116,4 +116,6 @@ Register first, then import the keys into your signer.
   one.
 - The keystores and their password, if you do not want to rebuild the keys from the mnemonic.
 
+The offline station writes all but the mnemonic to a [backup stick](station.md#backup).
+
 The caches and the manifest are not secret, but keep them with the keys. `register` needs them to use the keystore.
