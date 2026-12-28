@@ -104,7 +104,7 @@ process is killed at every step of a registration, of a backup, of its update an
 | Scenario | What it does |
 |---|---|
 | `boot`, `new` | the self-check; a new mnemonic and two keys. CI runs these two and `register` |
-| `resume`, `check`, `oldcheck` | a power cut during a build; "check a key USB" |
+| `resume`, `check` | a power cut during a build; "check a key USB" |
 | `register` | a used FAT32 stick with other files as the PUBLIC stick, keys and registration in one visit |
 | `later` | a used exFAT stick, registration from the menu, a power cut after the first proof |
 | `backup` | the ISO stick pulled out after the self-check; a backup, a registration and an update of the backup, with the other sticks out |

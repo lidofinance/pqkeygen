@@ -179,8 +179,21 @@ pub fn check_offline(up: Result<Vec<String>, String>, allow_network: bool) -> Re
     }
 }
 
+pub fn is_tty(fd: i32) -> bool {
+    unsafe { libc::isatty(fd) == 1 }
+}
+
 pub fn stdin_is_tty() -> bool {
-    unsafe { libc::isatty(0) == 1 }
+    is_tty(0)
+}
+
+/// Rows and columns of the terminal on `fd`, 0 if it does not say.
+pub fn terminal_size(fd: i32) -> (u16, u16) {
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } != 0 {
+        return (0, 0);
+    }
+    (size.ws_row, size.ws_col)
 }
 
 /// Reads one line from the controlling terminal with echo off. The trailing newline is removed.
@@ -226,15 +239,20 @@ pub fn strip_newline(s: &mut String) {
     }
 }
 
-/// A secret from a file (or /dev/fd/N): its contents without one trailing newline. Warns if others can read it.
-pub fn read_secret_file(path: &std::path::Path) -> Result<Zeroizing<String>, String> {
+/// Warns if others than the owner can read or change a file with a secret.
+pub fn warn_if_shared(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path)
         && meta.is_file()
         && meta.permissions().mode() & 0o077 != 0
     {
-        eprintln!("warning: {} is readable by group or others", path.display());
+        eprintln!("warning: {} is open to group or others. Use chmod 600", path.display());
     }
+}
+
+/// A secret from a file (or /dev/fd/N): its contents without one trailing newline. Warns if others can read it.
+pub fn read_secret_file(path: &std::path::Path) -> Result<Zeroizing<String>, String> {
+    warn_if_shared(path);
     let bytes = Zeroizing::new(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
     let mut s =
         Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|_| format!("{}: not UTF-8", path.display()))?);

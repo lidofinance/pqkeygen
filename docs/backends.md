@@ -137,6 +137,8 @@ Performance, level-10 nodes only. The RTX 5060 Ti, the UHD 770 and the i7-13700 
 with 8 threads. From `crates/backend/examples/bench.rs` (best of 2-3 runs; device open and SYCL's first-use compile not
 counted):
 
+WSL can slow the UHD 770 down. It has not been timed on plain Linux.
+
 | Backend | Device, path | 2^20 leaves | 2^24 leaves |
 |---|---|---|---|
 | `cuda` | RTX 5060 Ti | 0.19 s | 3.11 s |

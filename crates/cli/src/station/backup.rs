@@ -22,10 +22,12 @@ use pqkeygen_core::protection::Interchange;
 use zeroize::Zeroizing;
 
 use super::host::{BACKUP_LABEL, Disk, KEYSTORE_LABEL, human_bytes};
-use super::registration::{Brought, Earlier, all_read, never_erased, registration_problems, root_problems};
-use super::state::{Backup, STATE_FILE, State};
+use super::registration::{
+    Brought, Earlier, IN_SIGNER, Others, UsedLeaves, never_erased, registration_problems, root_problems,
+};
+use super::state::{Backup, RUN_RECORD, State};
 use super::stick;
-use super::{CANCEL, Next, Opened, Station, Want, key_bytes, key_problems, now, read_manifest};
+use super::{CANCEL, Next, Opened, Station, Want, copies_text, key_bytes, key_problems, now, read_manifest};
 use crate::kill_point;
 use crate::register::{self, Old, REG_DIR};
 
@@ -36,7 +38,7 @@ const NEW_DIR: &str = "backup.new";
 const MAX_BYTES: u64 = 256 << 20;
 
 /// `2026-12-27 12:43 UTC`.
-fn date(unix: u64) -> String {
+pub fn date(unix: u64) -> String {
     // Days to a date, with years that start in March.
     let z = (unix / 86400) as i64 + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
@@ -126,7 +128,7 @@ impl Files {
         for d in &folders {
             create_private_dir(d).map_err(|e| e.to_string())?;
         }
-        let record = (STATE_FILE.to_string(), state.to_json().into_bytes());
+        let record = (RUN_RECORD.to_string(), state.to_json().into_bytes());
         for (name, bytes) in self.0.iter().chain([&record]) {
             let p = new.join(name);
             let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p).map_err(|e| io(&p, e))?;
@@ -203,8 +205,9 @@ fn content(root: &FsPath) -> Result<(State, Backup, Manifest, Files), String> {
 pub fn earlier(root: &FsPath) -> Result<Earlier, String> {
     let (state, _, manifest, files) = content(root)?;
     let histories = manifest.keys.iter().map(|k| files.history(k, &state)).collect::<Result<_, _>>()?;
-    let registrations = Old::read(&folder(root)?)?.files.into_iter().map(|f| f.entries).collect();
-    Ok(Earlier { network: state.net()?, keys: manifest.keys, registrations, histories })
+    let registrations = Old::read(&folder(root)?)?.files;
+    let (exports, unread, not_used) = (Vec::new(), Vec::new(), Vec::new());
+    Ok(Earlier { network: state.net()?, keys: manifest.keys, registrations, histories, exports, unread, not_used })
 }
 
 /// Fails if the backup stick at `root` is of another run, or knows a leaf or a registration that `files` lacks: the
@@ -256,6 +259,7 @@ impl Station<'_> {
             "A backup has the keystores, the used leaves, the registrations and the run record. It has no caches.",
         );
         self.say("It opens with the same keystore password. Make a new one, or update it, after every registration.");
+        copies_text(&manifest).iter().for_each(|t| self.say(&format!("\n{t}")));
         let mut update = false;
         if !state.backups.is_empty() {
             self.say("\nBackups made of these keys:");
@@ -263,14 +267,7 @@ impl Station<'_> {
                 let old = if b.old { "   made before the last signatures" } else { "" };
                 self.say(&format!("  {}   {}{old}", b.number, date(b.made_unix)));
             }
-            update = loop {
-                match self.ask("\n[u] update a backup stick   [n] make a new one   [m] menu: ")?.as_str() {
-                    "u" => break true,
-                    "n" => break false,
-                    "m" => return Err(CANCEL.into()),
-                    _ => {}
-                }
-            };
+            update = self.ask_or_menu("\n[u] update a backup stick   [n] make a new one")? == "u";
         }
         let made_unix = now();
         let last = state.backups.iter().map(|b| b.number).max().unwrap_or(0);
@@ -294,7 +291,7 @@ impl Station<'_> {
             state.backup = Some(Backup { number, made_unix, old: false });
             match self.one_backup(&files, &state, &ks.luks, update, out) {
                 Ok(()) if update => {
-                    if self.ask("[b] update one more backup   [Enter] go on: ")? != "b" {
+                    if self.choose("[b] update one more backup   [Enter] go on")? != "b" {
                         return Ok(());
                     }
                 }
@@ -310,9 +307,7 @@ impl Station<'_> {
                 Err(e) => {
                     self.host.close_all()?;
                     self.say(&format!("\nNO BACKUP: {e}"));
-                    if self.ask("[Enter] take another stick   [m] menu: ")? == "m" {
-                        return Err(CANCEL.into());
-                    }
+                    self.ask_or_menu("[Enter] take another stick")?;
                 }
             }
             out = "Remove that stick and insert the next backup stick.";
@@ -328,7 +323,7 @@ impl Station<'_> {
         if !update {
             self.say("The stick will be erased and encrypted (LUKS2).");
         }
-        self.ask("[Enter] when it is in: ")?;
+        self.ask_or_menu("[Enter] when it is in")?;
         let list = Brought { stick: state.list_stick, ..Brought::default() };
         let is_backup = |d: &Disk| d.luks.as_deref() == Some(BACKUP_LABEL);
         let hide = |d: &Disk| match update {
@@ -347,14 +342,8 @@ impl Station<'_> {
             b
         } else {
             // The PUBLIC USB may still be in, and it looks like any other stick.
-            if d.fs.as_ref().is_some_and(|f| f.kind.usable())
-                && let Ok(root) = self.host.open_public(&d, true)
-            {
-                let used = stick::in_use(&root);
-                self.host.close_all()?;
-                if let Some(n) = used {
-                    return Err(format!("{} has {n}. It is a PUBLIC stick or the one with your files", d.name));
-                }
+            if let Some(n) = self.in_use(&d) {
+                return Err(format!("{} has {n}. It is a PUBLIC stick or the one with your files", d.name));
             }
             if d.bytes < need {
                 return Err(format!("{} has {}, but {} are needed", d.name, human_bytes(d.bytes), human_bytes(need)));
@@ -386,7 +375,7 @@ impl Station<'_> {
     /// two ports are enough.
     pub(super) fn restore(&self) -> Result<Next, String> {
         let backup = self.open_luks(Want::Backup, true, None)?;
-        let (state, mark, manifest, files) = content(&backup.root)?;
+        let (mut state, mark, manifest, files) = content(&backup.root)?;
         let keystore = manifest.keys[0].keystore.as_ref().ok_or("no keystore on this stick")?;
         let password = self.keystore_password(Some(&folder(&backup.root)?.join(KEYS_DIR).join(keystore)), None)?;
         self.host.close_all()?;
@@ -396,10 +385,16 @@ impl Station<'_> {
         self.say(
             "\nWARNING: this backup does not know the leaves that the keys used after that time. The station finds",
         );
-        self.say("the registrations on the PUBLIC stick. A key that was in a signer has used leaves that only the");
-        self.say("signer's own export (EIP-8559) lists. A key that signs twice at one leaf can be forged.\n");
-        let signed =
-            self.yes_or_no("Was any of these keys imported into a signer, or did one sign after the backup?")?;
+        self.say("the registrations on your PUBLIC sticks. A key that was in a signer has used leaves that only the");
+        self.say("signer's own export (EIP-8559) lists. A key that signs twice at one leaf can be forged.");
+        self.say("If the power went during a registration, that one can be on the lost KEYSTORE");
+        self.say("stick only, and the station cannot see it. Then make new keys instead.\n");
+        let signed = self.yes_or_no(IN_SIGNER)?;
+        self.screen("restore");
+        self.say("Remove the backup stick. First the station reads the sticks that have only");
+        self.say("registrations or a signer's export, then the PUBLIC stick with the caches of");
+        self.say("these keys.");
+        let others = self.other_sticks(&manifest.keys, Vec::new())?;
         self.screen("restore");
         if signed {
             self.say(
@@ -408,9 +403,9 @@ impl Station<'_> {
         }
         let before = self.disk_names();
         self.say(
-            "Remove the backup stick. Insert the PUBLIC stick of these keys (it is only read). It has the caches.",
+            "Insert the PUBLIC stick with the caches of these keys (it is only read). It can have registrations too.",
         );
-        if self.ask("[Enter] when it is in   [n] I do not have it: ")? == "n" {
+        if self.ask_or_menu("[Enter] when it is in   [n] I do not have it")? == "n" {
             self.say(
                 "\nThen build the keys again: use 3 (recover) with your mnemonic and give it this backup stick in",
             );
@@ -420,26 +415,34 @@ impl Station<'_> {
         }
         let public = self.pick_disk("PUBLIC", &|d| d.luks.is_some().then_some(""), &before)?;
         let from = self.host.open_public(&public, true)?;
-        let found = self.newer(&from, &state, &manifest, &files, signed)?;
+        let mut found = self.newer(&from, &state, &manifest, &files, signed, others)?;
 
         self.screen("restore");
         self.say(&format!("All caches are there. {} registration files are newer than the backup.", found.files.len()));
-        found.unread.iter().for_each(|w| self.say(w));
+        found.notes.iter().for_each(|w| self.say(w));
         let ks = self.stick_to_restore(&state, &manifest, &backup.luks, &public, &password)?;
-        let wrong = self.write_restored(&ks, state, &manifest, &files, &found, &from, &password)?;
+        if keep_cut_restore(&ks.root, &state, &manifest, &files, &mut found)? {
+            self.say("\nThis stick has used leaves from the restore that was cut. They are kept.");
+        }
+        let wrong = self.write_restored(&ks, &mut state, &manifest, &files, &found, &from, &password)?;
 
         self.screen("restored");
         self.say(&format!("RESTORED: {} keys on a new KEYSTORE stick, every key checked.", manifest.keys.len()));
-        found.unread.iter().chain(&wrong).for_each(|w| self.say(&format!("\n{w}")));
+        let warnings = found.notes.iter().filter(|n| n.starts_with("WARNING"));
+        warnings.chain(&wrong).for_each(|w| self.say(&format!("\n{w}")));
+        copies_text(&manifest).iter().for_each(|t| self.say(&format!("\n{t}")));
         self.say(
             "\nIf the old KEYSTORE stick turns up, destroy it. Two sticks that sign with the same keys can use one",
         );
         self.say("leaf twice. If a key signed anywhere else, get that signer's export before the key signs again.");
-        let a = self.ask("\n[b] update the backup, or make a new one   [Enter] eject the USB disks: ")?;
-        self.end(ks, a == "b")
+        let a = self.choose("\n[b] update the backup, or make a new one   [Enter] eject the USB disks")?;
+        let next = "Next: destroy the old KEYSTORE stick if it turns up. Use only the new one.";
+        self.end(ks, a == "b", &state, next)
     }
 
     /// Reads the PUBLIC USB at `from` for a restore: where the caches are, and what it knows that the backup does not.
+    /// `others` is from the other sticks.
+    #[allow(clippy::too_many_arguments)]
     fn newer(
         &self,
         from: &FsPath,
@@ -447,8 +450,12 @@ impl Station<'_> {
         manifest: &Manifest,
         files: &Files,
         signed: bool,
+        others: Others,
     ) -> Result<Newer, String> {
-        let c = stick::read(from)?;
+        let mut c = stick::read(from, &self.export_room)?.without_lists();
+        let not_used = c.not_used();
+        c.exports.extend(others.exports);
+        c.unread.extend(others.unread);
         let mut caches = Vec::new();
         let mut none = Vec::new();
         for m in &manifest.keys {
@@ -471,29 +478,12 @@ impl Station<'_> {
                 state.folder()
             ));
         }
-        let gvr = state.net()?.genesis_validators_root;
-        let exports: Vec<Interchange> =
-            c.exports.into_iter().map(|e| e.1).filter(|e| e.check_chain(&gvr).is_ok()).collect();
-        let unread = c.unread.iter().map(|(name, why)| format!("WARNING: {name} was not read: {why}")).collect();
-        if signed {
-            all_read(&c.unread)?;
-            let listed = |m: &&KeyEntry| exports.iter().any(|e| e.pubkeys().iter().any(|p| hex::encode(p) == m.pubkey));
-            let missing: Vec<u32> = manifest.keys.iter().filter(|m| !listed(m)).map(|m| m.account).collect();
-            if missing.len() == manifest.keys.len() {
-                return Err(
-                    "the top folder of the PUBLIC stick has no EIP-8559 export with these keys. Export the used \
-                            leaves from the signer, put the file there and start again. Nothing was erased"
-                        .into(),
-                );
-            }
-            if !missing.is_empty() {
-                self.say(&format!("The export does not have the keys with index {}.", output::ranges(&missing)));
-                if !self.yes_or_no("Are these keys in no signer, and did they sign nothing after the backup?")? {
-                    return Err("export the used leaves of every signer that has these keys. Nothing was erased".into());
-                }
-            }
-        }
-        let registrations = stick::registrations(from, &c.runs, &manifest.keys)?;
+        let UsedLeaves { exports, mut notes } =
+            self.used_leaves("PUBLIC stick", c.exports, &c.unread, &manifest.keys, &state.net()?, signed)?;
+        notes.extend(not_used);
+        let mut registrations = stick::registrations(from, &c.runs, &manifest.keys)?;
+        registrations.extend(others.registrations);
+        registrations.sort_by_key(|f| f.time);
         let mut newer: Vec<(String, Vec<u8>)> = Vec::new();
         for f in &registrations {
             let name = format!("{REG_DIR}/{}", f.name);
@@ -502,7 +492,7 @@ impl Station<'_> {
                 Some(b) if b == f.bytes => {}
                 Some(_) => {
                     return Err(format!(
-                        "{} on the PUBLIC stick differs from the file of that name in the backup or in another folder. \
+                        "{} on a PUBLIC stick differs from the file of that name in the backup or on another stick. \
                          One of them is damaged. Nothing was erased",
                         f.name
                     ));
@@ -520,7 +510,7 @@ impl Station<'_> {
             exports.iter().for_each(|e| h.merge(&pubkey, e));
             histories.push(h);
         }
-        Ok(Newer { caches, files: newer, histories, unread })
+        Ok(Newer { caches, files: newer, histories, notes })
     }
 
     /// The new KEYSTORE USB of a restore, or the one on which this restore was cut.
@@ -537,7 +527,7 @@ impl Station<'_> {
             "\nLeave the PUBLIC stick in. Insert the new KEYSTORE stick. It will be erased and encrypted (LUKS2).",
         );
         self.say("If this restore was cut before, insert the same KEYSTORE stick again.");
-        self.ask("[Enter] when it is in: ")?;
+        self.ask_or_menu("[Enter] when it is in")?;
         let lists = [Brought::from_stick(public), Brought { stick: state.list_stick, ..Brought::default() }];
         let hide = |d: &Disk| match d.luks.as_deref() {
             Some(KEYSTORE_LABEL) => None,
@@ -555,6 +545,14 @@ impl Station<'_> {
                 _ => Err(format!("{name} is a KEYSTORE stick in use. The station never erases it")),
             };
         }
+        let used = self.in_use(&d);
+        self.host.open_public(public, true)?;
+        if let Some(n) = used {
+            return Err(format!(
+                "{} has {n}. It is a PUBLIC stick or the one with your files. Nothing was erased",
+                d.name
+            ));
+        }
         let need = key_bytes(state.b, manifest.keys.len()) + (64 << 20);
         if d.bytes < need {
             return Err(format!("{} has {}, but {} are needed", d.name, human_bytes(d.bytes), human_bytes(need)));
@@ -569,7 +567,7 @@ impl Station<'_> {
     fn write_restored(
         &self,
         ks: &Opened,
-        mut state: State,
+        state: &mut State,
         manifest: &Manifest,
         files: &Files,
         found: &Newer,
@@ -586,27 +584,41 @@ impl Station<'_> {
         state.backup = None;
         state.restoring = true;
         state.save(root)?;
-        // What a cut restore left.
+        // What a cut restore left. Its used leaves are in `found`, and each file with them is replaced in one step, so
+        // another cut does not lose them. Nothing else on the stick goes before they are all written.
         let _ = std::fs::remove_file(root.join(MANIFEST));
-        for d in [KEYS_DIR, REG_DIR].map(|d| root.join(d)) {
-            if d.exists() {
-                std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            }
-            create_private_dir(&d).map_err(text)?;
+        let dir = root.join(KEYS_DIR);
+        for d in [&dir, &root.join(REG_DIR)] {
+            create_private_dir(d).map_err(text)?;
         }
         kill_point("restore started");
-        for (name, bytes) in files.0.iter().chain(&found.files).filter(|f| f.0 != MANIFEST) {
-            write_private(&root.join(name), bytes).map_err(text)?;
-            output::drop_from_memory(&root.join(name));
-        }
-        let gvr = state.net()?.genesis_validators_root;
-        for ((m, h), caches) in manifest.keys.iter().zip(&found.histories).zip(&found.caches) {
-            mounted()?;
-            let dir = root.join(KEYS_DIR);
+        let mut names = std::collections::BTreeSet::new();
+        for (m, h) in manifest.keys.iter().zip(&found.histories) {
             let name = m.signing_protection.as_ref().expect("Files::read has it");
             pqkeygen_core::protection::write(&dir.join(name), h).map_err(|e| e.to_string())?;
             output::drop_from_memory(&dir.join(name));
+            names.insert(format!("{KEYS_DIR}/{name}"));
             kill_point("restore leaves");
+        }
+        for (name, bytes) in files.0.iter().chain(&found.files).filter(|f| f.0 != MANIFEST) {
+            // The used-leaf files are there, with more than the backup knows.
+            if names.insert(name.clone()) {
+                write_private(&root.join(name), bytes).map_err(text)?;
+                output::drop_from_memory(&root.join(name));
+            }
+        }
+        for d in [KEYS_DIR, REG_DIR] {
+            let io = |e: std::io::Error| format!("{}: {e}", root.join(d).display());
+            for e in std::fs::read_dir(root.join(d)).map_err(io)? {
+                let e = e.map_err(io)?;
+                if !names.contains(&format!("{d}/{}", e.file_name().to_string_lossy())) {
+                    std::fs::remove_file(e.path()).map_err(io)?;
+                }
+            }
+        }
+        let gvr = state.net()?.genesis_validators_root;
+        for (m, caches) in manifest.keys.iter().zip(&found.caches) {
+            mounted()?;
             for (src, f) in caches.iter().zip(m.caches()) {
                 let bytes = output::read_untrusted(src, f.bytes).map_err(|e| e.to_string())?;
                 write_private(&dir.join(&f.file), &bytes).map_err(text)?;
@@ -631,7 +643,7 @@ impl Station<'_> {
         kill_point("restore checked");
         let more = |(m, h): (&KeyEntry, &Interchange)| -> Result<bool, String> {
             let pubkey = hex::decode_array::<40>(&m.pubkey).ok_or("pubkey")?;
-            Ok(!has_all(&files.history(m, &state)?.history(&pubkey), &h.history(&pubkey)))
+            Ok(!has_all(&files.history(m, state)?.history(&pubkey), &h.history(&pubkey)))
         };
         let mut newer = !found.files.is_empty();
         for k in manifest.keys.iter().zip(&found.histories) {
@@ -646,6 +658,53 @@ impl Station<'_> {
     }
 }
 
+/// Adds to `found` the used leaves and the registrations that an earlier, cut try of this restore left on the KEYSTORE USB:
+/// the operator can have given it a stick or an export that he does not give this time. Fails if they cannot be read. True
+/// if they have something that `found` lacks.
+fn keep_cut_restore(
+    root: &FsPath,
+    state: &State,
+    manifest: &Manifest,
+    files: &Files,
+    found: &mut Newer,
+) -> Result<bool, String> {
+    let bad = |why: String| {
+        format!(
+            "a file from the restore that was cut is damaged on this KEYSTORE stick: {why}. It can list used leaves that \
+             no other file has. Nothing was changed. Take a new stick for the restore, and give the station every PUBLIC \
+             stick and every export again"
+        )
+    };
+    let mut more = false;
+    let old = Old::read(root).map_err(bad)?;
+    for f in &old.files {
+        let name = format!("{REG_DIR}/{}", f.name);
+        let known = files.get(&name).or(found.files.iter().find(|n| n.0 == name).map(|n| n.1.as_slice()));
+        match known {
+            Some(b) if b == f.bytes => {}
+            Some(_) => return Err(bad(format!("{} differs from the file of that name on another stick", f.name))),
+            None => {
+                found.files.push((name, f.bytes.clone()));
+                more = true;
+            }
+        }
+    }
+    let gvr = state.net()?.genesis_validators_root;
+    for (m, h) in manifest.keys.iter().zip(&mut found.histories) {
+        let pubkey = hex::decode_array::<40>(&m.pubkey).ok_or("pubkey")?;
+        let before = h.clone();
+        let used = old.entries().map(|e| &e.registration).filter(|r| r.xmss_pubkey == pubkey);
+        h.add_ranges(&pubkey, &used.map(|r| (r.leaf, r.leaf)).collect::<Vec<_>>());
+        let name = m.signing_protection.as_ref().ok_or("no signing_protection file")?;
+        let there = pqkeygen_core::protection::read(&root.join(KEYS_DIR).join(name), &gvr);
+        if let Some(there) = there.map_err(|e| bad(e.to_string()))? {
+            h.merge(&pubkey, &there);
+        }
+        more |= *h != before;
+    }
+    Ok(more)
+}
+
 /// What a restore takes from the PUBLIC USB.
 struct Newer {
     /// The two cache files of each key of the manifest.
@@ -654,8 +713,8 @@ struct Newer {
     files: Vec<(String, Vec<u8>)>,
     /// The used leaves of each key of the manifest: of the backup, the registrations and the exports.
     histories: Vec<Interchange>,
-    /// Files that could be exports and cannot be read, as warnings.
-    unread: Vec<String>,
+    /// What happened to each file that is or could be a signer's export.
+    notes: Vec<String>,
 }
 
 #[cfg(test)]

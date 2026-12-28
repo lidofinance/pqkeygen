@@ -37,6 +37,7 @@ of the tag:
     for v in cpu cuda rocm sycl vulkan; do release/package.sh binary $v out/$v dist; done
     iso/build.sh -v cpu && release/package.sh iso cpu out/iso dist
     iso/build.sh -v nvidia && release/package.sh iso nvidia out/iso dist
+    iso/build.sh -v vulkan && release/package.sh iso vulkan out/iso dist
     release/compare.sh dist DOWNLOADED sums      # DOWNLOADED: the draft's files without SHA256SUMS
 
 ## What an admin sets up

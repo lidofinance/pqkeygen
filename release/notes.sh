@@ -28,6 +28,13 @@ The \`nvidia\` ISO contains NVIDIA's driver libraries and firmware, unmodified a
 \`.iso.notices.txt\`. It is for NVIDIA GPUs only. That licence does not allow GeForce and Titan cards in data centers.
 NOTES
 fi
+if [ -n "$(find "$dist" -name '*vulkan.iso')" ]; then
+    cat <<NOTES
+
+The \`vulkan\` ISO is for AMD and Intel GPUs, also those inside a processor. It contains their firmware, unmodified, with
+the licences in \`.iso.notices.txt\`.
+NOTES
+fi
 if [ -n "$(find "$dist" -name '*.iso')" ]; then
     cat <<NOTES
 

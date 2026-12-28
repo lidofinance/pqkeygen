@@ -12,6 +12,61 @@ Do not use a mnemonic that also controls mainnet keys or funds.
 **The easiest way is the [offline station](docs/station.md).** It is a bootable ISO without network that asks for
 everything step by step. You type no commands, and it can make a new mnemonic for you.
 
+### Write the ISO to a USB stick
+
+Download the ISO and `SHA256SUMS` from the [releases](https://github.com/lidofinance/pqkeygen/releases): `nvidia` for a
+computer with an NVIDIA GPU, `vulkan` for an AMD or Intel GPU, also one inside the processor, and `cpu` for any other.
+Open a terminal in the folder with the two files. **Writing erases the whole stick**, so be sure that you pick the right
+disk.
+
+**Windows**, in PowerShell. It prints the line of your ISO if the hash is right, and nothing if it is wrong:
+
+```powershell
+Select-String -Path SHA256SUMS -Pattern (Get-FileHash pqkeygen-*.iso).Hash
+```
+
+Then write the ISO with [Rufus](https://rufus.ie): pick the stick and the ISO, press START, and choose "DD Image" if it
+asks. If Windows offers to format the stick afterwards, say no.
+
+**macOS**. The first two commands check the hash (it must say `OK`) and show the stick, for example `disk4`:
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS
+diskutil list external
+```
+
+Change `diskX` in the first line to the name of your stick:
+
+```sh
+DISK=diskX
+diskutil unmountDisk /dev/$DISK && sudo dd if="$(ls pqkeygen-*.iso)" of=/dev/r$DISK bs=4m && diskutil eject /dev/$DISK
+```
+
+If macOS says that it cannot read the disk, click "Ignore".
+
+**Linux**. The first two commands check the hash (it must say `OK`) and show the stick, for example `sdb`:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+lsblk -d -o NAME,SIZE,MODEL,TRAN
+```
+
+Change `sdX` in the first line to the name of your stick:
+
+```sh
+DISK=sdX
+sudo umount /dev/$DISK?*
+test -b /dev/$DISK && sudo dd if="$(ls pqkeygen-*.iso)" of=/dev/$DISK bs=4M conv=fsync status=progress
+```
+
+`umount` may say that nothing is mounted. That is fine.
+
+Then start the computer from the stick. Most computers show a boot menu if you press F12, F11, F8 or Esc right after
+power on. The station shows the hash of the ISO on its first screen too, but a changed ISO could show any hash there. The
+check on your other computer is the one that counts.
+
+### Or use the command line
+
 The steps below use the command line, on Linux with an NVIDIA GPU, for two validators on Hoodi.
 
 ### 1. Build the tool
@@ -153,8 +208,9 @@ which cards have run the tool and has all measurements.
 - [Building](docs/building.md), [architecture](docs/architecture.md) and [testing](docs/testing.md)
 - [Releases](docs/release.md) and [third-party licences](docs/licensing.md)
 
-[SECURITY.md](SECURITY.md) says how to report a vulnerability. [CONTRIBUTING.md](CONTRIBUTING.md) covers pull requests,
-and [AGENTS.md](AGENTS.md) the rule for any code that signs.
+Something does not work? [Open a problem report](https://github.com/lidofinance/pqkeygen/issues/new?template=bug.yml).
+Never post a mnemonic, a password or a key file. [SECURITY.md](SECURITY.md) says how to report a vulnerability.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers pull requests, and [AGENTS.md](AGENTS.md) the rule for any code that signs.
 
 ## License
 

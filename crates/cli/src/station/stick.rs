@@ -3,6 +3,7 @@
 //! link is followed, only the top folder and the station's own folders are read, and text goes to the screen as printable
 //! ASCII.
 
+use std::cell::Cell;
 use std::path::Path as FsPath;
 
 use pqkeygen_core::json::printable;
@@ -17,11 +18,14 @@ use crate::register::{MAX_TIME_BROUGHT, Old, OldFile, REG_DIR};
 pub const FOLDER: &str = "pqkeygen-";
 pub const LIST_FILE: &str = "validators.json";
 pub const NETWORK_FILE: &str = "network.json";
-/// The most bytes of a manifest and of an EIP-8559 export.
+/// The most bytes of a manifest.
 const MAX_FILE: u64 = 32 << 20;
+/// The most bytes of all EIP-8559 exports that one task reads, from every stick. In memory they take up to about 60 times
+/// as much. An export of 1,000 keys with 100 ranges, 10 blocks and 10 attestations each has 12 MiB if it is indented.
+pub const MAX_EXPORTS: u64 = 16 << 20;
 /// The most entries of the top folder that the station looks at.
 const MAX_NAMES: usize = 1000;
-/// The most `.json` files it opens when there is no validators.json.
+/// The most files it opens that could be an export or a list.
 const MAX_CANDIDATES: usize = 50;
 
 /// The top folder of a stick.
@@ -36,6 +40,38 @@ pub struct Contents {
     pub unread: Vec<(String, String)>,
     /// The folders of earlier runs.
     pub runs: Vec<Run>,
+    /// Every other file: it is no export and no list.
+    pub others: Vec<String>,
+}
+
+/// The most names in [`Contents::not_used`].
+const MAX_SHOWN: usize = 12;
+
+impl Contents {
+    /// For a stick whose lists nobody uses: they count as other files.
+    pub fn without_lists(mut self) -> Self {
+        self.others.extend(self.lists.drain(..).map(|l| l.0));
+        self.others.sort();
+        self
+    }
+
+    /// Text for the screen that names the other files, if there are any, in lines of 80 columns. An operator sees there
+    /// that the station did not take a file for what it should be.
+    pub fn not_used(&self) -> Vec<String> {
+        let mut words: Vec<String> = self.others.iter().take(MAX_SHOWN).cloned().collect();
+        if self.others.len() > MAX_SHOWN {
+            words.push(format!("and {} more", self.others.len() - MAX_SHOWN));
+        }
+        let mut lines: Vec<String> = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            let w = format!("{w}{}", if i + 1 < words.len() { "," } else { "" });
+            match lines.last_mut() {
+                Some(l) if l.len() + 1 + w.len() <= 80 => *l = format!("{l} {w}"),
+                _ => lines.push(format!("{:<12} {w}", if i == 0 { "Not used" } else { "" })),
+            }
+        }
+        lines
+    }
 }
 
 /// A folder `pqkeygen-<network>-<time>` of an earlier run.
@@ -82,7 +118,7 @@ fn damaged_export(bytes: &[u8], error: &str) -> Option<String> {
 
 /// Reads the top folder of the stick mounted at `root`. A `network.json` or `validators.json` that is wrong is an error.
 /// Other files count only if they have a format the station knows.
-pub fn read(root: &FsPath) -> Result<Contents, String> {
+pub fn read(root: &FsPath, room: &Cell<u64>) -> Result<Contents, String> {
     let names = names(root)?;
     let get = |name: &str, max: u64| {
         output::read_untrusted(&root.join(name), max).map_err(|e| printable(&e.to_string(), 200))
@@ -92,20 +128,82 @@ pub fn read(root: &FsPath) -> Result<Contents, String> {
         let bytes = get(NETWORK_FILE, network::MAX_FILE)?;
         c.network = Some(Network::from_file(&bytes).map_err(|e| format!("{NETWORK_FILE}: {e}"))?);
     }
-    let named = names.iter().any(|n| n == LIST_FILE);
-    if named {
+    if names.iter().any(|n| n == LIST_FILE) {
         let file = File::parse(&get(LIST_FILE, validators::MAX_FILE)?).map_err(|e| format!("{LIST_FILE}: {e}"))?;
         c.lists.push((LIST_FILE.into(), file));
     }
+    other_files(root, &names, &[LIST_FILE, NETWORK_FILE], room, &mut c);
+    c.runs = runs(root, &names);
+    Ok(c)
+}
+
+/// What a second PUBLIC stick or one with a signer's export adds: the exports and the folders of earlier runs. Its
+/// network and validators are not used, so they can be wrong, but an export with one of those names counts.
+pub fn read_extra(root: &FsPath, room: &Cell<u64>) -> Result<Contents, String> {
+    let names = names(root)?;
+    let mut c = Contents::default();
+    other_files(root, &names, &[], room, &mut c);
+    c.runs = runs(root, &names);
+    Ok(c.without_lists())
+}
+
+/// Whether a file starts as a JSON object does. Windows hides the ending of a name, so `export.json.txt` or `export` can be
+/// an export. PowerShell writes UTF-16 with a byte order mark, which counts too.
+fn starts_as_json(path: &FsPath) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut head = Vec::new();
+    f.take(512).read_to_end(&mut head)?;
+    let text = [&b"\xef\xbb\xbf"[..], b"\xff\xfe", b"\xfe\xff"].iter().find_map(|mark| head.strip_prefix(*mark));
+    let mut text = text.unwrap_or(&head).iter().filter(|b| **b != 0 && !b.is_ascii_whitespace());
+    Ok(text.next() == Some(&b'{') && matches!(text.next(), None | Some(b'"' | b'}')))
+}
+
+/// The files in the top folder other than `skip`: the exports, those that could be one and cannot be read, without a
+/// [`LIST_FILE`] every `.json` file that could be the list, and the names of the rest. The exports use up `room`.
+fn other_files(root: &FsPath, names: &[String], skip: &[&str], room: &Cell<u64>, c: &mut Contents) {
+    let named = names.iter().any(|n| n == LIST_FILE);
+    let mut opened = 0;
     // macOS leaves a "._" file beside every file.
-    let json = names.iter().filter(|n| n.to_ascii_lowercase().ends_with(".json") && !n.starts_with("._"));
-    for (i, n) in json.filter(|n| ![LIST_FILE, NETWORK_FILE].contains(&n.as_str())).enumerate() {
+    for n in names.iter().filter(|n| !skip.contains(&n.as_str()) && !n.starts_with("._")) {
         let shown = printable(n, 60);
-        if i >= MAX_CANDIDATES {
-            c.unread.push((shown, format!("the station opens only {MAX_CANDIDATES} .json files")));
+        let json = n.to_ascii_lowercase().ends_with(".json");
+        if !json {
+            if root.join(n).is_dir() {
+                continue;
+            }
+            match starts_as_json(&root.join(n)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if !super::of_a_desktop(n) {
+                        c.others.push(shown);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    c.unread.push((shown, e.to_string()));
+                    continue;
+                }
+            }
+        }
+        if opened == MAX_CANDIDATES {
+            c.unread.push((shown, format!("the station opens only {MAX_CANDIDATES} such files")));
             continue;
         }
-        let bytes = match get(n, MAX_FILE) {
+        opened += 1;
+        if root.join(n).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > room.get()) {
+            let most = MAX_EXPORTS >> 20;
+            c.unread
+                .push((shown, format!("it is too large. The station reads at most {most} MiB of such files in all")));
+            continue;
+        }
+        let read = output::read_untrusted(&root.join(n), room.get()).map_err(|e| printable(&e.to_string(), 200));
+        let bytes = match read {
             Ok(b) => b,
             Err(why) => {
                 c.unread.push((shown, why));
@@ -114,6 +212,7 @@ pub fn read(root: &FsPath) -> Result<Contents, String> {
         };
         let why = match Interchange::parse_any(&bytes) {
             Ok(i) => {
+                room.set(room.get().saturating_sub(bytes.len() as u64));
                 c.exports.push((shown, i));
                 continue;
             }
@@ -121,15 +220,16 @@ pub fn read(root: &FsPath) -> Result<Contents, String> {
         };
         if let Some(why) = why {
             c.unread.push((shown, why));
-        } else if !named
+        } else if json
+            && !named
             && bytes.len() as u64 <= validators::MAX_FILE
             && let Ok(f) = File::parse(&bytes)
         {
             c.lists.push((shown, f));
+        } else {
+            c.others.push(shown);
         }
     }
-    c.runs = runs(root, &names);
-    Ok(c)
 }
 
 fn runs(root: &FsPath, names: &[String]) -> Vec<Run> {
@@ -173,8 +273,8 @@ pub fn registrations(root: &FsPath, runs: &[Run], keys: &[KeyEntry]) -> Result<V
 }
 
 /// The first name in the top folder that an operator puts there or that a run left: such a stick is no spare one.
-pub fn in_use(root: &FsPath) -> Option<String> {
+pub fn in_use(root: &FsPath) -> Result<Option<String>, String> {
     let ours =
         |n: &String| n == LIST_FILE || n == NETWORK_FILE || n.starts_with("deposit_data") || n.starts_with(FOLDER);
-    names(root).ok()?.into_iter().find(ours).map(|n| printable(&n, 60))
+    Ok(names(root)?.into_iter().find(ours).map(|n| printable(&n, 60)))
 }

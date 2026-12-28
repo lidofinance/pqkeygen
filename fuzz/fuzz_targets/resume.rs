@@ -76,6 +76,7 @@ fuzz_target!(|i: Input| {
             passes,
             samples: 0,
             threads: 1,
+            progress: &Default::default(),
         };
         let calls = Cell::new(0u32);
         let mut compute = |first: u64, len: u64, out: &mut [[u8; 20]]| {

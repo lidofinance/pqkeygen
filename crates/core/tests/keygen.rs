@@ -57,12 +57,18 @@ fn resume_reuses_units_and_rebuilds_tampered_ones() {
     let _ = std::fs::remove_file(&key_path);
     let key = CkptKey::create_file(&key_path).unwrap();
     let mut backend = Cpu::new(0);
-    let first = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &opts(), &|_| {}).unwrap();
+    let o = opts();
+    let first = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &o, &|_| {}).unwrap();
+    assert_eq!(o.progress.xmss.read(), (1024, 1024, 0));
+    let (vrf_nodes, done, reused) = o.progress.vrf.read();
+    assert!(vrf_nodes > 0 && done == vrf_nodes && reused == 0);
     assert_eq!(first.report.xmss_built, 4, "1024 nodes in units of 256");
 
     // Same key file: everything is reused.
     let key = CkptKey::from_file(&key_path).unwrap();
-    let again = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &opts(), &|_| {}).unwrap();
+    let again = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &o, &|_| {}).unwrap();
+    assert_eq!(o.progress.xmss.read(), (1024, 1024, 1024));
+    assert_eq!(o.progress.vrf.read(), (vrf_nodes, vrf_nodes, vrf_nodes));
     assert_eq!((again.report.xmss_reused, again.report.xmss_built), (4, 0));
     assert_eq!(again.report.vrf_built, 0);
     assert_eq!(again.pubkey, first.pubkey);
@@ -72,7 +78,8 @@ fn resume_reuses_units_and_rebuilds_tampered_ones() {
     let mut bytes = std::fs::read(&unit).unwrap();
     bytes[100] ^= 0x40;
     std::fs::write(&unit, &bytes).unwrap();
-    let fixed = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &opts(), &|_| {}).unwrap();
+    let fixed = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &o, &|_| {}).unwrap();
+    assert_eq!(o.progress.xmss.read(), (1024, 1024, 768));
     assert_eq!(fixed.report.xmss_rejected.len(), 1, "{:?}", fixed.report.xmss_rejected);
     assert_eq!(fixed.report.xmss_built, 1);
     assert_eq!(fixed.pubkey, first.pubkey);

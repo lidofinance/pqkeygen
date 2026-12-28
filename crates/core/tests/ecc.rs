@@ -1,6 +1,7 @@
 //! ECC memory as Linux EDAC reports it, over a fake sysfs tree.
 
 use pqkeygen_core::ecc::{self, Status};
+use pqkeygen_core::output::single_pass_warning;
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("pqkeygen-ecc-{name}-{}", std::process::id()));
@@ -41,6 +42,17 @@ fn edac_states() {
     assert_eq!(e.status.to_string(), "present");
     assert_eq!(e.controllers, ["mc0", "mc1"]);
     assert_eq!((e.corrected, e.uncorrected), (Some(4), Some(2)));
+
+    // The controller of an Intel client chip with in-band ECC, which can cover a part of the memory only.
+    std::fs::write(root.join("mc/mc0/mc_name"), "Intel_client_SoC MC#0\n").unwrap();
+    let e = ecc::read_in(&root);
+    assert_eq!((e.status, e.status.to_string().as_str(), e.shown()), (Status::InBand, "in-band", true));
+    assert_eq!((e.corrected, e.uncorrected), (Some(4), Some(2)));
+    let part = "The firmware may protect only a part of the memory.";
+    assert!(single_pass_warning(&e).contains(part));
+    std::fs::write(root.join("mc/mc0/mc_name"), "ie31200\n").unwrap();
+    let e = ecc::read_in(&root);
+    assert!(e.status == Status::Present && !single_pass_warning(&e).contains(part));
 
     // An unreadable counter leaves the sum unknown, not zero.
     std::fs::remove_file(root.join("mc").join("mc1").join("ue_count")).unwrap();

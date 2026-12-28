@@ -70,7 +70,8 @@ register options:
 /// The folder with the registration files, in the output directory and on the PUBLIC USB.
 pub const REG_DIR: &str = "pq_registrations";
 /// The station's run record.
-pub const STATE_FILE: &str = "station-state.json";
+pub const RUN_RECORD: &str = "run-record.json";
+pub const RUN_RECORD_VERSION: u32 = 2;
 const REG_FILE: &str = "pq_registration_data-";
 
 /// The network, with the contract that `--registration-contract` names for one from a file.
@@ -261,6 +262,13 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
     let mut plan = Vec::new();
     for link in list.links() {
         let path = Path::validator(chain_id, link.index).map_err(|e| e.to_string())?;
+        if let Some(older) = manifest.get(&path).and_then(|k| k.second_copy_of.as_ref()) {
+            return Err(format!(
+                "index {}: this key is a second copy of the one in {}, and only the older one can have the used leaves. \
+                 Register with the older one, or rebuild it with the station's recover. Nothing was signed",
+                link.index, older.folder
+            ));
+        }
         let mut p = Planned { path, link: *link, old: None, changes: Vec::new(), leaves: Vec::new() };
         for e in old.entries().filter(|e| e.registration.request.chain_id == chain_id && e.index == link.index) {
             let r = &e.registration;
@@ -594,14 +602,25 @@ pub fn carry_out(
     Ok(Done { file, signed, sha256: output::sha256_hex(&bytes) })
 }
 
+/// Why a run record of another version is not read.
+pub fn other_record(version: &str) -> String {
+    format!(
+        "{RUN_RECORD} has version {version}, and this pqkeygen reads only {RUN_RECORD_VERSION}. Another version of \
+         pqkeygen made this stick. Use that version for it. Nothing was changed"
+    )
+}
+
 /// Fails if the station's run record says that `out` is a backup, which can lack leaves that the keys have used, or a
 /// restore that was cut.
 pub fn may_sign(out: &FsPath) -> Result<(), String> {
-    let record = match std::fs::read(out.join(STATE_FILE)) {
+    let record = match std::fs::read(out.join(RUN_RECORD)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        r => r.map_err(|e| format!("{STATE_FILE}: {e}"))?,
+        r => r.map_err(|e| format!("{RUN_RECORD}: {e}"))?,
     };
-    let v: serde_json::Value = serde_json::from_slice(&record).map_err(|e| format!("{STATE_FILE}: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&record).map_err(|e| format!("{RUN_RECORD}: {e}"))?;
+    if v["version"] != RUN_RECORD_VERSION {
+        return Err(other_record(&v["version"].to_string()));
+    }
     if !v["backup"].is_null() {
         return Err(
             "this is a backup. It may not know every leaf that the keys have used, so it never signs. Restore \

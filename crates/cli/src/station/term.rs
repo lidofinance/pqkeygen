@@ -21,8 +21,17 @@ pub trait Term: Sync {
     fn word(&self, prompt: &str, rest: &Rest) -> io::Result<Zeroizing<String>>;
     /// One line with echo off, without the newline.
     fn hidden(&self, prompt: &str) -> io::Result<Zeroizing<String>>;
+    /// The terminal is the screen of this computer. Another one, such as a serial line, can keep a log of what it shows.
+    fn is_own_screen(&self) -> bool;
     /// Waits, and drops what was typed meanwhile.
     fn pause(&self, time: std::time::Duration);
+    /// Rows and columns, 0 if the terminal does not say.
+    fn size(&self) -> (u16, u16);
+}
+
+/// `/dev/tty1` and the like are the virtual consoles of the kernel. `/dev/ttyS0` is a serial line, `/dev/pts/0` anything.
+fn is_virtual_console(name: &[u8]) -> bool {
+    name.strip_prefix(b"/dev/tty").is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
 }
 
 /// The process's own terminal on fd 0 and fd 1 (systemd hands the station its tty there).
@@ -204,9 +213,21 @@ impl Term for Tty {
         r
     }
 
+    fn is_own_screen(&self) -> bool {
+        let mut name: [libc::c_char; 64] = [0; 64];
+        [0, 1].iter().all(|&fd| {
+            let found = unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } == 0;
+            found && is_virtual_console(unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_bytes())
+        })
+    }
+
     fn pause(&self, time: std::time::Duration) {
         std::thread::sleep(time);
         unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+    }
+
+    fn size(&self) -> (u16, u16) {
+        crate::sys::terminal_size(1)
     }
 }
 
@@ -215,6 +236,7 @@ impl Term for Tty {
 pub struct Script {
     input: std::sync::Mutex<std::collections::VecDeque<String>>,
     pub output: std::sync::Mutex<String>,
+    pub own_screen: bool,
 }
 
 #[cfg(test)]
@@ -223,6 +245,7 @@ impl Script {
         Self {
             input: std::sync::Mutex::new(lines.iter().map(|s| s.to_string()).collect()),
             output: std::sync::Mutex::new(String::new()),
+            own_screen: true,
         }
     }
 
@@ -265,8 +288,16 @@ impl Term for Script {
         self.shown(prompt)
     }
 
+    fn is_own_screen(&self) -> bool {
+        self.own_screen
+    }
+
     fn pause(&self, time: std::time::Duration) {
         self.out(&format!("[{} s]\n", time.as_secs()));
+    }
+
+    fn size(&self) -> (u16, u16) {
+        (0, 0)
     }
 }
 
@@ -276,6 +307,16 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    #[test]
+    fn a_serial_line_is_not_the_own_screen() {
+        for name in ["/dev/tty1", "/dev/tty12"] {
+            assert!(is_virtual_console(name.as_bytes()), "{name}");
+        }
+        for name in ["/dev/ttyS0", "/dev/ttyUSB0", "/dev/tty", "/dev/pts/1", "/dev/console", ""] {
+            assert!(!is_virtual_console(name.as_bytes()), "{name}");
+        }
+    }
 
     /// Types `keys`; returns the line and what a screen shows, with the rest of the word in brackets.
     fn typed(keys: &[u8]) -> (String, String) {
@@ -310,7 +351,49 @@ mod tests {
         let secret = Tty.hidden("HIDDEN? ").unwrap();
         let word = Tty.word("WORD? ", &|s| (s == "saus").then(|| Zeroizing::new("age".into()))).unwrap();
         let after = Tty.line("AFTER? ").unwrap();
+        assert!(!Tty.is_own_screen(), "a pseudo-terminal");
         println!("lengths {} {} {} {}", long.len(), secret.len(), word.len(), after.len());
+    }
+
+    /// Runs only inside [`the_progress_view_on_a_pseudo_terminal`].
+    #[test]
+    #[ignore = "needs the pseudo-terminal of the_progress_view_on_a_pseudo_terminal"]
+    fn view_child() {
+        use crate::progress::{Screen, View};
+        let screen = Screen {
+            out: Box::new(|s| Tty.out(s)),
+            size: Box::new(|| Tty.size()),
+            gpu_temp: Box::new(|| Some("71 C".into())),
+            head: vec!["HEAD".into(), String::new()],
+        };
+        let counters = std::sync::Arc::<pqkeygen_core::keygen::Progress>::default();
+        let view = View::new(screen, counters.clone(), 2, Some(7200.0), vec![true, false, false]);
+        Tty.clear();
+        view.watch(|| {
+            view.start_key(1);
+            counters.xmss.start(1000, 0);
+            for _ in 0..4 {
+                counters.xmss.add(100);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            view.line("xmss: rejected checkpoint: the test", "");
+        });
+        println!("STOPPED: the test");
+    }
+
+    #[test]
+    fn the_progress_view_on_a_pseudo_terminal() {
+        let exe = std::env::current_exe().unwrap();
+        let child = format!("'{}' --ignored --exact --nocapture station::term::tests::view_child", exe.display());
+        let Ok(out) = Command::new("script").args(["-qec", &child, "/dev/null"]).stdin(Stdio::null()).output() else {
+            eprintln!("SKIP: no util-linux script here");
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("key 2 of 3") && text.contains(" 39%") && text.contains("71 C"), "{text}");
+        let end = text.rsplit_once("\x1b[H").unwrap().1;
+        assert!(end.contains("rejected checkpoint: the test\x1b[K\r\n\x1b[JSTOPPED: the test"), "{text}");
     }
 
     /// Echoed and hidden lines on a real terminal, from util-linux `script`: the hidden one never shows.

@@ -61,7 +61,11 @@ licence. That licence does not allow modified files, so `iso/build.sh` checks th
 the image as Canonical packaged it. The licence texts are in the ISO, under `/usr/share/doc/<package>/copyright` and in
 `/usr/share/pqkeygen/THIRD-PARTY-NOTICES.txt`.
 
-Section 1.1 d of that licence allows its distribution for open source kernels, if the files are unmodified and every
+The `vulkan` variant adds Mesa's Vulkan drivers, which are open source, and the firmware of AMD and Intel GPUs. The
+firmware is proprietary and may be passed on unmodified with its licence. The licence texts are in the ISO in the same two
+places.
+
+Section 1.1 d of NVIDIA's licence allows its distribution for open source kernels, if the files are unmodified and every
 recipient gets the licence. Section 2.8 does not license GeForce and Titan software for data centers.
 
 The GPL asks for the source of the packages under it. The ISOs have Ubuntu's packages unmodified, and the release notes

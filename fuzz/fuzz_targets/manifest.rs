@@ -1,6 +1,6 @@
 //! The manifest.json of an output directory, from disk. For every manifest `from_json` accepts:
 //! - every file name it gives is one name inside `validator_keys`, with the path and time of its key;
-//! - the public keys are hex and no path is there twice;
+//! - the public keys are hex, no path is there twice, and the folder of a second copy can go to a terminal;
 //! - writing and parsing gives the same manifest.
 #![no_main]
 
@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
             let rest = n.strip_prefix("keystore").or_else(|| n.strip_prefix("signing_protection")).expect("a key file");
             assert!(rest.starts_with(&end), "{n}");
         }
+        assert!(k.second_copy_of.iter().all(|o| o.folder.bytes().all(|b| (b' '..=b'~').contains(&b))));
         assert!([&k.pubkey, &k.vrf_root].iter().all(|h| hex::decode_array::<40>(h).is_some()));
         assert!(!paths.contains(&path), "{path} twice");
         paths.push(path);

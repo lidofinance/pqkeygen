@@ -22,7 +22,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lean_vrf::{VrfKey, verify_vrf_proof};
@@ -38,7 +38,7 @@ use crate::hex;
 use crate::passes::{self, TreeCounts, TreeJob};
 use crate::xmss_ref::{Upper, XmssRef};
 
-pub use crate::passes::MAX_PASSES;
+pub use crate::passes::{MAX_PASSES, Progress, TreeProgress};
 
 /// Cached nodes per checkpoint unit: 5 KiB of leanXMSS nodes, 10 KiB of leanVRF nodes. Fixed, so any backend can
 /// resume another's units.
@@ -144,6 +144,8 @@ pub struct Options {
     pub chunk_units: u64,
     /// The EDAC sysfs directory whose error counters are read before and after each key.
     pub edac_dir: PathBuf,
+    /// Where the build says how far it is. A clone of the options has the same counters.
+    pub progress: Arc<Progress>,
 }
 
 impl Default for Options {
@@ -158,6 +160,7 @@ impl Default for Options {
             passes: None,
             chunk_units: passes::CHUNK_UNITS,
             edac_dir: PathBuf::from(ecc::EDAC_DIR),
+            progress: Arc::default(),
         }
     }
 }
@@ -371,6 +374,7 @@ fn build_and_verify(
         passes: n_passes,
         samples: opts.xmss_samples,
         threads,
+        progress: &opts.progress.xmss,
     };
     let vjob = |call_units: u64| TreeJob {
         what: "vrf",
@@ -384,6 +388,7 @@ fn build_and_verify(
         passes: n_passes,
         samples: opts.vrf_samples,
         threads,
+        progress: &opts.progress.vrf,
     };
 
     let cpu_vrf = |log: Log| -> Result<TreeCounts, Error> {

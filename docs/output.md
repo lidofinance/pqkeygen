@@ -31,12 +31,28 @@ are empty and you can leave them behind when you copy the keys. `register` also 
 
 ## The manifest
 
-`manifest.json` has `manifest_version` (2), `tool` and `keys`, one entry per finished key: path, chain id, role, index,
+`manifest.json` has `manifest_version` (3), `tool` and `keys`, one entry per finished key: path, chain id, role, index,
 `time`, public key, VRF root, the names of the keystore and the `signing_protection` file, the caches with their size
 and SHA-256, leanVM describe and commit, backend, `vrf_choice` (`--vrf` as given) and `vrf_backend` (where the VRF ran),
 `mnemonic_language` (the BIP-39 word list, `none` for `build-test-seed`; [Mnemonic](usage.md#mnemonic) for one valid in
 several lists), checks done, the passes and ECC ([below](#manifest-fields-for-the-passes-and-ecc)), timings. The
 `signing_protection` file has no hash there, because every signature changes it.
+
+What is true about a key and its safety is here, and it goes along to the station's PUBLIC and backup sticks. pqkeygen
+reads no manifest of another `manifest_version`: it says so and changes nothing.
+
+### Second copies
+
+The same mnemonic and index always give the same key. If two runs made it, only the older copy may sign, because the other
+one does not know the leaves that the older one has used. The entry of such a second copy has one field more:
+
+    "second_copy_of": { "folder": "pqkeygen-hoodi-1798300000", "time": 1798300000 }
+
+`folder` is the station's folder on the PUBLIC stick that has the older key, and `time` is the time in the names of its
+files. Entries without the field are no known second copies. `register` and the station refuse to sign with a second copy,
+and `generate`, the station's screens and `station-summary.txt` name it. The files of the key stay. The station writes the
+note to the KEYSTORE stick when it [resumes a run](station.md#a-key-that-was-made-twice). The PUBLIC stick gets it when
+that run has finished. `--force`, a backup, a restore and a recover keep it.
 
 A key enters the manifest after all its files are written, synced and read back. The new manifest is written to another
 file, synced and renamed over the old one, and then the directory is synced. So after a power cut the manifest is the
@@ -51,7 +67,7 @@ old one or the new one, and every key in it is complete.
 | `passes.mismatches` | one entry per node where the builds of its unit differed: `tree` (`xmss` or `vrf`), `unit` (its first node), `node`, `builds` (builds made when the vote ended), `kept` (the value kept, hex), `outvoted` (each build that disagreed: `build`, counted from 1, where build 1 is the checkpoint file; `value`, hex; `bits`, how many bits differ from the kept value) |
 | `passes.extra_builds` | builds beyond N, over every unit a vote settled |
 | `passes.warning`, `single_pass_accepted_by` | with one pass: the risk warning as printed, and `prompt` (answered yes) or `flag` (`--i-accept-single-pass`) |
-| `ecc`, `ecc_corrected`, `ecc_uncorrected` | EDAC's answer when the key was written: `present` or `unknown`, and its error counts since boot |
+| `ecc`, `ecc_corrected`, `ecc_uncorrected` | EDAC's answer when the key was written: `present`, `in-band` (an Intel client chip, perhaps for a part of the memory) or `unknown`, and its error counts since boot |
 | `ecc_warning` | the machine showed no ECC memory and the run warned about it |
 | `ecc_corrected_during`, `ecc_uncorrected_during` | how far EDAC's counts rose while this key was built |
 
@@ -87,12 +103,12 @@ it is written, to check the password and the secret.
 
 pqkeygen never guesses about files it cannot explain. It changes nothing and says what it found when:
 
+- `manifest.json` has another `manifest_version`. Use the version of pqkeygen that made the keys.
 - `manifest.json` does not parse, or is missing while key files are there. Put back a good copy. The station's PUBLIC
   stick has one.
 - `validator_keys` has files of a key that the manifest does not list, for example keys of another tool.
 - A key has a second `signing_protection` file or keystore, or one with another time in its name.
 - The manifest names a `signing_protection` file that is gone. An empty new one would forget used leaves.
-- The directory has the structure from before `validator_keys` (`m_5326_3600_...` folders). There is no conversion.
 
 `manifest.json.writing` exists only while a key is written and after a cut. It names that key, so that the next run can
 tell the files of a cut run from files whose manifest was lost. Do not delete it.

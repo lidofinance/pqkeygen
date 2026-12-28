@@ -3,6 +3,8 @@
 //! An EDAC memory controller (`mcN`) registers when the platform driver finds ECC enabled, and then counts
 //! corrected (`ce_count`) and uncorrected (`ue_count`) errors. The answer is a hint, not proof:
 //! - `present`: at least one controller is registered.
+//! - `in-band`: the controller is that of an Intel client chip, which keeps the check bits in normal memory. The firmware
+//!   can protect all of the memory or a part of it, and the kernel does not say which.
 //! - `unknown`: no controller is registered, or there is no EDAC directory at all (WSL, VMs, kernels without
 //!   EDAC). On most desktop chipsets this means no ECC; an ECC machine whose EDAC driver is missing reads the same.
 //!
@@ -17,6 +19,7 @@ pub const EDAC_DIR: &str = "/sys/devices/system/edac";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Present,
+    InBand,
     Unknown,
 }
 
@@ -24,6 +27,7 @@ impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Status::Present => "present",
+            Status::InBand => "in-band",
             Status::Unknown => "unknown",
         })
     }
@@ -41,6 +45,11 @@ pub struct Ecc {
 }
 
 impl Ecc {
+    /// The kernel counts memory errors here. With [`Status::InBand`] perhaps not those of all the memory.
+    pub fn shown(&self) -> bool {
+        self.status != Status::Unknown
+    }
+
     /// How far each counter went up from `before` to `self`: (corrected, uncorrected). `None` where either reading
     /// lacks the counter.
     pub fn increase_since(&self, before: &Ecc) -> (Option<u64>, Option<u64>) {
@@ -85,5 +94,11 @@ pub fn read_in(root: &Path) -> Ecc {
         })
     };
     let (corrected, uncorrected) = (sum("ce_count"), sum("ue_count"));
-    Ecc { status: Status::Present, controllers, corrected, uncorrected }
+    // The name that the kernel's igen6_edac gives its controllers.
+    let in_band = controllers.iter().any(|mc| {
+        let name = std::fs::read_to_string(root.join("mc").join(mc).join("mc_name"));
+        name.is_ok_and(|n| n.starts_with("Intel_client_SoC"))
+    });
+    let status = if in_band { Status::InBand } else { Status::Present };
+    Ecc { status, controllers, corrected, uncorrected }
 }

@@ -63,11 +63,12 @@ error on it goes uncorrected and unreported, and with a single pass no second bu
             "Fix: run with --passes 2 (or 3), on a machine with ECC memory if you can. Otherwise back up the
 .treecache file (.xmsscache for a pruned key) together with the mnemonic.",
         ),
-        Status::Present => (
+        Status::Present | Status::InBand => (
             format!(
                 "WARNING: SINGLE PASS. ECC memory: {} (EDAC reports ECC memory, which lowers the risk but does not
-remove it).",
-                ecc.status
+remove it).{}",
+                ecc.status,
+                if ecc.status == Status::InBand { " The firmware may protect only a part of the memory." } else { "" }
             ),
             "Fix: run with --passes 2, or back up the .treecache file (.xmsscache for a pruned key) together with the
 mnemonic.",
@@ -97,7 +98,8 @@ that repeats in every pass would not be caught. For important keys, consider {co
 
 pub const LEANVM_DESCRIBE: &str = env!("PQKEYGEN_LEANVM_DESCRIBE");
 pub const LEANVM_COMMIT: &str = env!("PQKEYGEN_LEANVM_COMMIT");
-pub const MANIFEST_VERSION: u32 = 2;
+/// 3: a key entry can have `second_copy_of`.
+pub const MANIFEST_VERSION: u32 = 3;
 pub const MANIFEST: &str = "manifest.json";
 /// The folder of the key files, EthStaker's name.
 pub const KEYS_DIR: &str = "validator_keys";
@@ -136,6 +138,16 @@ pub struct Manifest {
     pub keys: Vec<KeyEntry>,
 }
 
+/// The older one of two keys with the same public key.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OlderKey {
+    /// The folder on a PUBLIC USB that has it.
+    pub folder: String,
+    /// The `<time>` in the names of its files.
+    pub time: u64,
+}
+
 /// One finished key. File names are relative to `validator_keys`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeyEntry {
@@ -155,8 +167,7 @@ pub struct KeyEntry {
     pub vrf_slots: [u32; 2],
     /// `None` with `--no-keystore`.
     pub keystore: Option<String>,
-    /// The EIP-8559 file. `None` for a key from raw test seeds, and for a key that an older pqkeygen made on a chain it
-    /// did not know, until `register` writes one. No hash, because the file changes with every signature.
+    /// The EIP-8559 file. `None` for a key from raw test seeds, until `register` writes one. No hash, because the file changes with every signature.
     pub signing_protection: Option<String>,
     /// The leanXMSS nodes, in exactly one of two formats: `treecache` for full keys, `xmss_cache` for pruned ones.
     pub treecache: Option<FileInfo>,
@@ -188,6 +199,10 @@ pub struct KeyEntry {
     pub verification: VerificationRecord,
     pub report: ReportRecord,
     pub created_unix: u64,
+    /// This key is a second copy of an older one, which another run made from the same mnemonic. The older one can have
+    /// used leaves that this one does not know, so nothing signs with this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_copy_of: Option<OlderKey>,
 }
 
 /// The passes, as stored.
@@ -270,6 +285,16 @@ impl KeyEntry {
         [self.nodes(), &self.vrf_cache]
     }
 
+    /// The two entries are of one build of one key: every file hash and build time is the same. What happened to the key
+    /// after the build does not count.
+    pub fn same_build(&self, other: &Self) -> bool {
+        let build = |e: &Self| {
+            let e = Self { second_copy_of: None, signing_protection: None, ..e.clone() };
+            serde_json::to_value(e).expect("an entry serializes")
+        };
+        self.pubkey == other.pubkey && build(self) == build(other)
+    }
+
     /// Checks what the rest of the tool takes for granted, above all that every file name is the one the path and time
     /// give: a manifest must not send a read or a write to another file.
     fn check(&self) -> Result<(), String> {
@@ -296,8 +321,28 @@ impl KeyEntry {
                 return Err(format!("{}: {what} is not 40 bytes of hex", self.path));
             }
         }
+        // It goes to the screen.
+        let shown = |f: &str| (1..=100).contains(&f.len()) && f.bytes().all(|b| (b' '..=b'~').contains(&b));
+        if self.second_copy_of.as_ref().is_some_and(|o| !shown(&o.folder)) {
+            return Err(format!("{}: second_copy_of has no folder name", self.path));
+        }
         Ok(())
     }
+}
+
+/// Says so if a manifest is of another version. Its fields can mean something else, so nothing else of it is read.
+fn other_version(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        manifest_version: u32,
+    }
+    let v = serde_json::from_slice::<Version>(bytes).ok()?.manifest_version;
+    (v != MANIFEST_VERSION).then(|| {
+        format!(
+            "manifest_version {v}, and this pqkeygen reads only {MANIFEST_VERSION}. Another version of pqkeygen made \
+             these keys. Use that version for them"
+        )
+    })
 }
 
 impl Default for Manifest {
@@ -308,10 +353,10 @@ impl Default for Manifest {
 
 impl Manifest {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        let m: Manifest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if m.manifest_version != MANIFEST_VERSION {
-            return Err(format!("manifest_version {}, want {MANIFEST_VERSION}", m.manifest_version));
+        if let Some(why) = other_version(bytes) {
+            return Err(why);
         }
+        let m: Manifest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut seen = std::collections::BTreeSet::new();
         for k in &m.keys {
             k.check()?;
@@ -329,6 +374,11 @@ impl Manifest {
     pub fn get(&self, path: &Path) -> Option<&KeyEntry> {
         let p = path.to_string();
         self.keys.iter().find(|k| k.path == p)
+    }
+
+    /// The keys that are second copies, with the older key of each.
+    pub fn second_copies(&self) -> impl Iterator<Item = (&KeyEntry, &OlderKey)> {
+        self.keys.iter().filter_map(|k| Some((k, k.second_copy_of.as_ref()?)))
     }
 
     /// Adds the entry, or replaces the one of the same path.
@@ -500,21 +550,6 @@ fn key_files(out: &FsPath, key: Option<&str>) -> Result<Vec<String>, Error> {
     Ok(v)
 }
 
-/// Refuses a directory with the structure pqkeygen had before `validator_keys`.
-pub fn check_layout(out: &FsPath) -> Result<(), Error> {
-    // The station's sticks had the key folders under keys/.
-    for dir in [out.to_path_buf(), out.join("keys")] {
-        if let Some(n) = names_in(&dir)?.iter().find(|n| n.starts_with("m_5326_3600_")) {
-            return Err(Error::Folder(format!(
-                "{} is a key folder of an older pqkeygen, which this version does not read. Nothing was changed. Use \
-                 another directory or USB stick",
-                dir.join(n).display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Drops a file that is written and synced from the kernel's memory, so that the next read shows what the disk has. It may
 /// stay there if the kernel is not done with it. macOS has no such call.
 pub fn drop_from_memory(path: &FsPath) {
@@ -536,25 +571,43 @@ struct Writing {
     time: u64,
 }
 
-fn read_writing(out: &FsPath) -> Result<Option<Writing>, Error> {
+/// The keys that were being written. There can be several: a run can be cut and the next one can be for another key.
+fn read_writing(out: &FsPath) -> Result<Vec<Writing>, Error> {
     let file = out.join(WRITING);
     match fs::read(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(io(&file)(e)),
         Ok(b) => serde_json::from_slice(&b)
-            .map(Some)
             .map_err(|e| Error::Folder(format!("{} is damaged: {e}. Nothing was changed", file.display()))),
     }
+}
+
+fn write_writing(out: &FsPath, notes: &[Writing]) -> Result<(), Error> {
+    let file = out.join(WRITING);
+    if notes.is_empty() {
+        fs::remove_file(&file).map_err(io(&file))?;
+    } else {
+        write_private(&file, &serde_json::to_vec(notes).expect("serializes"))?;
+    }
+    sync_dir(out)
+}
+
+/// The names of the files that cut runs can have left.
+fn cut_files(out: &FsPath) -> Result<Vec<String>, Error> {
+    let notes = read_writing(out)?.into_iter();
+    Ok(notes.flat_map(|w| Names { key: w.path.replace('/', "_"), time: w.time }.all()).collect())
 }
 
 /// Reads the manifest. No manifest is an empty one in a directory without keys. If key files are there, it was lost,
 /// and that is an error, as is a manifest that does not parse. Used-leaf files alone are no error: `register
 /// --from-mnemonic` writes them without a key, and an operator can put one there before a rebuild.
 pub fn read_manifest(out: &FsPath) -> Result<Manifest, Error> {
-    check_layout(out)?;
     let file = out.join(MANIFEST);
     match fs::read(&file) {
         Ok(b) => Manifest::from_json(&b).map_err(|e| {
+            if other_version(&b).is_some() {
+                return Error::Folder(format!("{}: {e}. Nothing was changed", file.display()));
+            }
             Error::Folder(format!(
                 "{} is damaged: {e}. It says which keys are finished, so nothing was changed. Put back a good copy \
                  (the station's PUBLIC USB has one), or use another directory",
@@ -562,9 +615,9 @@ pub fn read_manifest(out: &FsPath) -> Result<Manifest, Error> {
             ))
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let cut = read_writing(out)?.map(|w| Names { key: w.path.replace('/', "_"), time: w.time }.all());
+            let cut = cut_files(out)?;
             let mut lost = key_files(out, None)?;
-            lost.retain(|n| n.starts_with("keystore-") && !cut.as_ref().is_some_and(|c| c.contains(n)));
+            lost.retain(|n| n.starts_with("keystore-") && !cut.contains(n));
             match lost.first() {
                 None => Ok(Manifest::default()),
                 Some(n) => Err(Error::Folder(format!(
@@ -648,7 +701,7 @@ pub fn find(out: &FsPath, manifest: &Manifest, path: &Path) -> Result<Found, Err
         extra(e.time)?;
         return Ok(Found::Done(Box::new(e.clone())));
     }
-    if let Some(w) = read_writing(out)?.filter(|w| w.path == path.to_string()) {
+    if let Some(w) = read_writing(out)?.into_iter().find(|w| w.path == path.to_string()) {
         extra(w.time)?;
         return Ok(Found::Cut(w.time));
     }
@@ -688,9 +741,7 @@ pub fn check_history(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
 /// The key files in `validator_keys` that the manifest does not list, without those of a cut run.
 pub fn unlisted(out: &FsPath, manifest: &Manifest) -> Result<Vec<String>, Error> {
     let mut known: std::collections::BTreeSet<String> = manifest.keys.iter().flat_map(|k| k.names().all()).collect();
-    if let Some(w) = read_writing(out)? {
-        known.extend(Names { key: w.path.replace('/', "_"), time: w.time }.all());
-    }
+    known.extend(cut_files(out)?);
     let mut v = key_files(out, None)?;
     v.retain(|n| !known.contains(n));
     Ok(v)
@@ -731,7 +782,6 @@ fn one_mnemonic(out: &FsPath, manifest: &Manifest, seed: &[u8]) -> Result<(), Er
 /// (mnemonic and passphrase), and that each keystore has the public key the manifest gives it. [`write_key`] checks the
 /// seed again.
 pub fn check_mnemonic(out: &FsPath, seed: &[u8]) -> Result<(), Error> {
-    check_layout(out)?;
     if !exists(out)? {
         return Ok(());
     }
@@ -768,7 +818,6 @@ pub fn before_build(
     gvr: Option<&[u8; 32]>,
     p: Option<&[u8; 20]>,
 ) -> Result<Option<KeyEntry>, Error> {
-    check_layout(out)?;
     if !exists(out)? {
         return Ok(None);
     }
@@ -857,6 +906,8 @@ pub struct NewKey<'a> {
     pub force: bool,
     /// The BIP-39 seed, which every other key in the directory must come from too. `None` for raw test seeds.
     pub seed: Option<&'a [u8]>,
+    /// The key is known to be a second copy. A key that is built again keeps its note.
+    pub second_copy_of: Option<OlderKey>,
 }
 
 pub enum Written {
@@ -927,9 +978,10 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         Found::Nothing => {}
     }
     if old.is_none() {
-        let note = Writing { path: path.to_string(), time };
-        write_private(&out.join(WRITING), &serde_json::to_vec(&note).expect("serializes"))?;
-        sync_dir(out)?;
+        let mut notes = read_writing(out)?;
+        notes.retain(|w| w.path != path.to_string());
+        notes.push(Writing { path: path.to_string(), time });
+        write_writing(out, &notes)?;
         step("note");
     }
 
@@ -1033,12 +1085,13 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         ecc: run.ecc.status.to_string(),
         ecc_corrected: run.ecc.corrected,
         ecc_uncorrected: run.ecc.uncorrected,
-        ecc_warning: run.ecc.status != Status::Present,
+        ecc_warning: !run.ecc.shown(),
         ecc_corrected_during: key.report.ecc_corrected_during,
         ecc_uncorrected_during: key.report.ecc_uncorrected_during,
         verification: (&key.verification).into(),
         report: (&key.report).into(),
         created_unix: unix_now(),
+        second_copy_of: new.second_copy_of.clone().or_else(|| old.as_ref()?.second_copy_of.clone()),
     };
     manifest.put(entry.clone());
     write_manifest(out, &manifest, step)?;
@@ -1049,12 +1102,10 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
 /// Removes the note of a key that the manifest has. A cut just before that would leave it, and with the manifest lost
 /// later, it would make a finished key look like a cut one.
 fn remove_note(out: &FsPath, manifest: &Manifest) -> Result<(), Error> {
-    let note = out.join(WRITING);
-    if read_writing(out)?.is_some_and(|w| manifest.keys.iter().any(|k| k.path == w.path)) {
-        fs::remove_file(&note).map_err(io(&note))?;
-        sync_dir(out)?;
-    }
-    Ok(())
+    let mut notes = read_writing(out)?;
+    let before = notes.len();
+    notes.retain(|w| !manifest.keys.iter().any(|k| k.path == w.path));
+    if notes.len() < before { write_writing(out, &notes) } else { Ok(()) }
 }
 
 /// Records in the manifest that the key has a used-leaf file, so that a loss of the file is noticed. The caller holds
@@ -1069,6 +1120,17 @@ pub fn record_history(out: &FsPath, path: &Path) -> Result<(), Error> {
         write_manifest(out, &m, &|_| {})?;
     }
     Ok(())
+}
+
+/// Notes in the manifest that finished keys are second copies of older ones, all in one step.
+pub fn note_second_copies(out: &FsPath, copies: &[(Path, OlderKey)]) -> Result<(), Error> {
+    let _lock = Lock::acquire(out)?;
+    let mut m = read_manifest(out)?;
+    for (path, older) in copies {
+        let e = m.get(path).cloned().ok_or_else(|| Error::Folder(format!("{path}: no such key")))?;
+        m.put(KeyEntry { second_copy_of: Some(older.clone()), ..e });
+    }
+    write_manifest(out, &m, &|_| {})
 }
 
 /// Re-reads the caches of a key and checks their size and SHA-256 against its entry.
