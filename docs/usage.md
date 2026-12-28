@@ -21,7 +21,8 @@
 The tool makes the `--out` directory itself, but the directory of the checkpoint key file must exist. Delete the key
 file after the run ([Checkpoints](checks.md#checkpoints) says why).
 
-It asks for the mnemonic, the BIP-39 passphrase and the keystore password (twice) on the terminal, with echo off.
+It asks for the mnemonic, the BIP-39 passphrase and the keystore password on the terminal, with echo off. It asks for the
+passphrase and the password twice.
 Secrets are never flags. For scripted runs pass files: `--mnemonic-file`, `--passphrase-file` (or `--no-passphrase`),
 `--keystore-password-file`; `/dev/fd/N` works. Without `--mnemonic-file` the tool refuses to run unless stdin is a
 terminal. `--validators` takes `A..B` (A to B-1), `A..=B` or `A`.

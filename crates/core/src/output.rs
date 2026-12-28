@@ -515,6 +515,19 @@ pub fn check_layout(out: &FsPath) -> Result<(), Error> {
     Ok(())
 }
 
+/// Drops a file that is written and synced from the kernel's memory, so that the next read shows what the disk has. It may
+/// stay there if the kernel is not done with it. macOS has no such call.
+pub fn drop_from_memory(path: &FsPath) {
+    #[cfg(target_os = "linux")]
+    if let Ok(f) = fs::File::open(path) {
+        use std::os::fd::AsRawFd;
+        let _ = f.sync_all();
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
 /// The key a process was writing: [`write_key`] makes the note before the key's first file and removes it after the
 /// manifest has the key.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -771,6 +784,9 @@ pub fn before_build(
                 }
                 return Ok(None);
             }
+            if p.is_some_and(|p| !e.pubkey.starts_with(&hex::encode(p))) {
+                return Err(another_key(path, &e.pubkey));
+            }
             let mut names: Vec<&String> = e.caches().iter().map(|f| &f.file).collect();
             names.extend(&e.keystore);
             for n in names {
@@ -790,7 +806,16 @@ pub fn before_build(
             }
             Ok(None)
         }
-        Found::Cut(_) | Found::Nothing => Ok(None),
+        Found::Cut(time) => {
+            if exists(&out.join(KEYS_DIR).join(Names::new(path, time).signing_protection()))? {
+                let h = read_history(out, path, time, gvr)?;
+                if !h.is_unused() && p.is_some_and(|p| !h.pubkeys().iter().any(|k| k.starts_with(p))) {
+                    return Err(foreign_history(out, path, time));
+                }
+            }
+            Ok(None)
+        }
+        Found::Nothing => Ok(None),
     }
 }
 
@@ -887,14 +912,11 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         Found::Cut(_) => {
             if exists(&history)? {
                 let h = read_history(out, path, time, new.gvr)?;
-                if !h.is_unused() {
-                    return Err(Error::Folder(format!(
-                        "{path}: this key was never finished, but {} lists used leaves. Nothing was changed. If \
-                         {MANIFEST} was lost, put it back, or use another directory",
-                        history.display()
-                    )));
-                }
+                // It can have used leaves: a file that waited for its key, or a manifest that was lost. It stays.
                 write_history = !h.pubkeys().contains(&key.pubkey);
+                if write_history && !h.is_unused() {
+                    return Err(foreign_history(out, path, time));
+                }
             }
             // The rest was never finished. Temporary files go too.
             let start = [format!("keystore-{}-{time}.", key_name(path)), format!("{}.tmp", names.signing_protection())];
@@ -957,6 +979,7 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
     step("keystore");
     sync_dir(&keys_dir)?;
     for (name, sha256) in &written {
+        drop_from_memory(&at(name));
         if sha256_hex(&fs::read(at(name)).map_err(io(&at(name)))?) != *sha256 {
             return Err(Error::Check(format!("{name} reads back with other bytes")));
         }

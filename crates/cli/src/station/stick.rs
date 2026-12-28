@@ -11,7 +11,7 @@ use pqkeygen_core::output::{self, KeyEntry, MANIFEST, Manifest};
 use pqkeygen_core::protection::Interchange;
 use pqkeygen_core::validators::{self, File};
 
-use crate::register::{Old, OldFile};
+use crate::register::{MAX_TIME_BROUGHT, Old, OldFile, REG_DIR};
 
 /// The start of the name of the station's folder on a PUBLIC USB.
 pub const FOLDER: &str = "pqkeygen-";
@@ -32,6 +32,8 @@ pub struct Contents {
     pub lists: Vec<(String, File)>,
     /// EIP-8559 files, as a signer exports them.
     pub exports: Vec<(String, Interchange)>,
+    /// `.json` files that could be such an export and cannot be read, and why.
+    pub unread: Vec<(String, String)>,
     /// The folders of earlier runs.
     pub runs: Vec<Run>,
 }
@@ -69,6 +71,15 @@ fn read_keys(folder: &FsPath) -> Result<Vec<KeyEntry>, String> {
     Manifest::from_json(&bytes).map(|m| m.keys).map_err(|e| format!("{MANIFEST}: {}", printable(&e, 200)))
 }
 
+/// Why `bytes`, which are no EIP-8559 file by `error`, could still be a damaged one. `None`: they are something else.
+fn damaged_export(bytes: &[u8], error: &str) -> Option<String> {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Err(_) => Some("it is not complete JSON".into()),
+        Ok(v) if !v["metadata"]["interchange_format_version"].is_null() => Some(printable(error, 200)),
+        Ok(_) => None,
+    }
+}
+
 /// Reads the top folder of the stick mounted at `root`. A `network.json` or `validators.json` that is wrong is an error.
 /// Other files count only if they have a format the station knows.
 pub fn read(root: &FsPath) -> Result<Contents, String> {
@@ -88,11 +99,28 @@ pub fn read(root: &FsPath) -> Result<Contents, String> {
     }
     // macOS leaves a "._" file beside every file.
     let json = names.iter().filter(|n| n.to_ascii_lowercase().ends_with(".json") && !n.starts_with("._"));
-    for n in json.filter(|n| ![LIST_FILE, NETWORK_FILE].contains(&n.as_str())).take(MAX_CANDIDATES) {
-        let Ok(bytes) = get(n, MAX_FILE) else { continue };
+    for (i, n) in json.filter(|n| ![LIST_FILE, NETWORK_FILE].contains(&n.as_str())).enumerate() {
         let shown = printable(n, 60);
-        if let Ok(i) = Interchange::parse_any(&bytes) {
-            c.exports.push((shown, i));
+        if i >= MAX_CANDIDATES {
+            c.unread.push((shown, format!("the station opens only {MAX_CANDIDATES} .json files")));
+            continue;
+        }
+        let bytes = match get(n, MAX_FILE) {
+            Ok(b) => b,
+            Err(why) => {
+                c.unread.push((shown, why));
+                continue;
+            }
+        };
+        let why = match Interchange::parse_any(&bytes) {
+            Ok(i) => {
+                c.exports.push((shown, i));
+                continue;
+            }
+            Err(e) => damaged_export(&bytes, &e.to_string()),
+        };
+        if let Some(why) = why {
+            c.unread.push((shown, why));
         } else if !named
             && bytes.len() as u64 <= validators::MAX_FILE
             && let Ok(f) = File::parse(&bytes)
@@ -120,6 +148,12 @@ pub fn registrations(root: &FsPath, runs: &[Run], keys: &[KeyEntry]) -> Result<V
     let mut found = Vec::new();
     for run in runs {
         for mut f in Old::read(&root.join(&run.folder)).map_err(|e| printable(&e, 400))?.files {
+            if f.time >= MAX_TIME_BROUGHT {
+                return Err(format!(
+                    "{}/{REG_DIR}/{}: the time in the name cannot be right. If pqkeygen did not make this file, delete it",
+                    run.folder, f.name
+                ));
+            }
             let all = f.entries.len();
             f.entries.retain(|e| {
                 let pubkey = pqkeygen_core::hex::encode(&e.registration.xmss_pubkey);

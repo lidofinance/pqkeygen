@@ -139,6 +139,40 @@ fn bad_files_are_refused() {
     assert!(matches!(e, protection::Error::OtherChain { .. }), "{e}");
 }
 
+/// A whole key from another file: leaves, blocks and attestations, each once, and nothing of other keys.
+#[test]
+fn merge_takes_every_record_of_one_key() {
+    let item = |pk: &str, leaf: u32, slot: u32| {
+        format!(
+            r#"{{"pubkey":"0x{pk}","used_leaf_ranges":[{{"first":"{leaf}","last":"{leaf}"}}],
+                 "signed_blocks":[{{"slot":"{slot}","signing_root":"0xab"}}],
+                 "signed_attestations":[{{"source_epoch":"{slot}","target_epoch":"{}"}}]}}"#,
+            slot + 1
+        )
+    };
+    let (pk, other) = ("22".repeat(40), "33".repeat(40));
+    let read = |items: &[String]| Interchange::parse(file(&format!("[{}]", items.join(","))).as_bytes(), &GVR).unwrap();
+    // The key has two items in the other file, one of them known here.
+    let from = read(&[item(&pk, 1, 64), item(&other, 2, 70), item(&pk, 3, 80)]);
+    let mut to = read(&[item(&pk, 1, 64)]);
+    to.merge(&PK, &from);
+    let once = to.clone();
+    to.merge(&PK, &from);
+    assert_eq!(to, once);
+    assert_eq!((to.pubkeys(), to.history(&PK)), (vec![PK], vec![(1, 1), (3, 3)]));
+    let v: serde_json::Value = serde_json::from_str(&to.to_json()).unwrap();
+    let slots: Vec<_> = v["data"][0]["signed_blocks"].as_array().unwrap().iter().map(|b| b["slot"].clone()).collect();
+    assert_eq!(slots, ["64", "80"]);
+    let targets = v["data"][0]["signed_attestations"].as_array().unwrap();
+    assert_eq!(targets.iter().map(|a| a["target_epoch"].clone()).collect::<Vec<_>>(), ["65", "81"]);
+    // Into a file without the key, and from one without it.
+    let mut empty = Interchange::new(GVR);
+    empty.merge(&[0x44; 40], &from);
+    assert_eq!(empty, Interchange::new(GVR));
+    empty.merge(&PK, &from);
+    assert_eq!(empty.history(&PK), [(1, 1), (3, 3)]);
+}
+
 /// serde_json keeps the last of two equal keys. Two items run together by damage to the file would lose the first
 /// one's used leaves, and the next write would drop them from the disk.
 #[test]

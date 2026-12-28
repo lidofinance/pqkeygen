@@ -24,7 +24,10 @@ use pqkeygen_core::validators::{self, DEPOSIT_WARNING, File, Link, List};
 use pqkeygen_core::{ckpt, hex};
 use zeroize::Zeroizing;
 
-use super::{Args, b_arg, common, confirm_language, elapsed, kill_point, network_arg, secret, sys, test_mode};
+use super::{
+    Args, b_arg, common, confirm_language, elapsed, kill_point, network_arg, passphrase, passphrase_args, secret, sys,
+    test_mode,
+};
 
 pub const USAGE: &str = "\
   pqkeygen register --network NAME --from-json FILE --out DIR [options]
@@ -97,6 +100,13 @@ pub fn target(network: &Network, eip8483: Eip8483) -> String {
     )
 }
 
+/// The time in a file name is below this. The files that a stick brings have to stay far below, see
+/// [`MAX_TIME_BROUGHT`]: a new file gets the time after the last one.
+const MAX_TIME: u64 = 1 << 40;
+/// The same for a file from a PUBLIC USB: the year 10,000 or so.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const MAX_TIME_BROUGHT: u64 = 1 << 38;
+
 /// The registration files of a directory, oldest first.
 #[derive(Default)]
 pub struct Old {
@@ -150,7 +160,8 @@ impl Old {
                     dir.join(&shown).display()
                 )
             };
-            let time = rest.parse().ok().filter(|t: &u64| t.to_string() == rest);
+            // The next file gets a later time, so an absurd one must not count.
+            let time = rest.parse().ok().filter(|t: &u64| t.to_string() == rest && *t < MAX_TIME);
             let time = time.ok_or_else(|| bad("the name has no unix time".into()))?;
             let bytes = output::read_untrusted(&dir.join(&name), register::MAX_FILE).map_err(|e| bad(e.to_string()))?;
             let entries = register::read_entries(&bytes).map_err(bad)?;
@@ -164,14 +175,26 @@ impl Old {
         self.files.iter().flat_map(|f| &f.entries)
     }
 
-    /// The newest registration of every validator for the job's chain and contract.
-    fn current(&self, job: &Job) -> Vec<Entry> {
+    /// The newest registration of every validator for the job's chain and contract, with the VRF roots of the manifest.
+    fn current(&self, job: &Job) -> Result<Vec<Entry>, String> {
+        let manifest = output::read_manifest(job.out).map_err(|e| e.to_string())?;
         let mut now = Vec::new();
         for e in self.entries().filter(|e| job.has(e)) {
-            put(&mut now, e.clone());
+            put(&mut now, own_root(e, &manifest)?.unwrap_or_else(|| e.clone()));
         }
-        now
+        Ok(now)
     }
+}
+
+/// `e` with the VRF root that the manifest has for its key, if `e` has another one.
+pub fn own_root(e: &Entry, manifest: &output::Manifest) -> Result<Option<Entry>, String> {
+    let key = manifest.keys.iter().find(|k| k.pubkey == hex::encode(&e.registration.xmss_pubkey));
+    let Some(key) = key else { return Ok(None) };
+    let root = decode40(&key.vrf_root, "manifest vrf_root")?;
+    if root == e.registration.vrf_root {
+        return Ok(None);
+    }
+    e.with_vrf_root(root).map(Some).map_err(|e| e.to_string())
 }
 
 /// What one registration run works on.
@@ -181,6 +204,8 @@ pub struct Job<'a> {
     pub eip8483: Eip8483,
     /// `--signing-protection`: the EIP-8559 file to use beside each key's own.
     pub given_file: Option<&'a FsPath>,
+    /// Exports of signers, by file name. Each key's own file gets what they record for the key.
+    pub exports: &'a [(String, Interchange)],
     /// The time in the name of an EIP-8559 file for a key that is not in `out`.
     pub time: u64,
 }
@@ -201,7 +226,7 @@ pub struct Planned {
     pub old: Option<Entry>,
     /// How this differs from an older registration or list, for the operator.
     pub changes: Vec<String>,
-    /// Leaves the key has used, from registration files and other exports.
+    /// Leaves the key has used, from registration files.
     pub leaves: Vec<(u32, u32)>,
 }
 
@@ -219,7 +244,20 @@ pub type IsKey<'a> = dyn Fn(&Path, &[u8; 40]) -> Result<bool, String> + 'a;
 /// the same leaves. A validator can move to a new key, which the operator has to confirm.
 pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &IsKey) -> Result<Vec<Planned>, String> {
     let chain_id = job.network.chain_id;
-    let current = old.current(job);
+    let current = old.current(job)?;
+    let manifest = output::read_manifest(job.out).map_err(|e| e.to_string())?;
+    let in_list = |e: &&Entry| {
+        list.links().iter().any(|l| l.index == e.index || l.bls_pubkey == e.registration.request.bls_pubkey)
+    };
+    let kept = current.iter().filter(|e| !in_list(e)).count();
+    if kept + list.links().len() > register::MAX_ENTRIES {
+        return Err(format!(
+            "the registration file would have {} validators, and {} are the most. Use a second output directory. Nothing \
+             was signed",
+            kept + list.links().len(),
+            register::MAX_ENTRIES
+        ));
+    }
     let mut plan = Vec::new();
     for link in list.links() {
         let path = Path::validator(chain_id, link.index).map_err(|e| e.to_string())?;
@@ -247,6 +285,17 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
             if r.request.eip8483 == job.eip8483 {
                 p.old = Some(e.clone());
             }
+        }
+        if let Some(e) = &p.old
+            && let Some(own) = own_root(e, &manifest)?
+        {
+            p.changes.push(format!(
+                "the registration file has the VRF root {}..., which is not of this key. Now {}.... Somebody changed \
+                 that file, or it is damaged",
+                hex::encode(&e.registration.vrf_root[..8]),
+                hex::encode(&own.registration.vrf_root[..8])
+            ));
+            p.old = Some(own);
         }
         for e in current.iter().filter(|e| e.registration.request.bls_pubkey == link.bls_pubkey) {
             if e.index != link.index {
@@ -277,6 +326,23 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
         plan.push(p);
     }
     Ok(plan)
+}
+
+/// The registrations that the new file has too, because the older files have them and `list` does not. Empty if none.
+pub fn kept(job: &Job, old: &Old, list: &List) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for e in old.current(job)? {
+        let r = &e.registration;
+        if list.links().iter().any(|l| l.index == e.index || l.bls_pubkey == r.request.bls_pubkey) {
+            continue;
+        }
+        let sweep = match r.request.sweep_threshold {
+            0 => String::new(),
+            n => format!("  sweep {n} ETH"),
+        };
+        lines.push(format!("{:>6}  {}{sweep}  from before, not in the list", e.index, short(&r.request.bls_pubkey)));
+    }
+    Ok(lines)
 }
 
 /// One line for each validator: index, BLS public key, what happens; then its changes.
@@ -367,15 +433,17 @@ fn history_files(job: &Job, path: &Path) -> Result<(PathBuf, Option<PathBuf>), S
     };
     let own = job.out.join(output::KEYS_DIR).join(Names::new(path, time).signing_protection());
     let Some(given) = job.given_file else { return Ok((own, None)) };
-    let same = match (given.canonicalize(), own.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    // A write replaces the file at the path, so a link would be replaced and its target would stay old.
+    let given = match given.canonicalize() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => given.to_path_buf(),
+        r => r.map_err(|e| format!("{}: {e}", given.display()))?,
     };
-    Ok((given.to_path_buf(), (!same && own.exists()).then_some(own)))
+    let same = own.canonicalize().is_ok_and(|own| own == given);
+    Ok((given, (!same && own.exists()).then_some(own)))
 }
 
-/// Runs `f` on the key's history under the locks. The history has the leaves of every file and `leaves`. `f` gets a
-/// function that stores it: when that returns, every leaf is on the disk.
+/// Runs `f` on the key's history under the locks. The history has the records of every file and export, and `leaves`. `f`
+/// gets a function that stores it: when that returns, every record is on the disk. A file that has them all is not written.
 fn with_history<T>(
     job: &Job,
     path: &Path,
@@ -390,23 +458,29 @@ fn with_history<T>(
     if let Some(parent) = main.parent().filter(|p| !p.as_os_str().is_empty()) {
         ckpt::create_private_dir(parent).map_err(|e| e.to_string())?;
     }
-    let _lock = protection::Lock::acquire(&main).map_err(text)?;
-    let _own_lock = own.as_deref().map(protection::Lock::acquire).transpose().map_err(text)?;
+    // In one order for every process, so that two of them never wait for each other.
+    let mut files: Vec<PathBuf> = [Some(&main), own.as_ref()].into_iter().flatten().cloned().collect();
+    files.sort_by_cached_key(|f| f.canonicalize().unwrap_or_else(|_| f.clone()));
+    let _locks: Vec<_> = files.iter().map(|f| protection::Lock::acquire(f)).collect::<Result<_, _>>().map_err(text)?;
     let gvr = &job.network.genesis_validators_root;
-    let read = |f: &FsPath| -> Result<Interchange, String> {
-        Ok(protection::read(f, gvr).map_err(text)?.unwrap_or_else(|| Interchange::new(*gvr)))
-    };
-    let mut used = read(&main)?;
-    let mut own = own.map(|f| read(&f).map(|h| (f, h))).transpose()?;
-    if let Some((_, h)) = &own {
-        used.add_ranges(pubkey, &h.history(pubkey));
-    }
+    let read = |f: &FsPath| protection::read(f, gvr).map_err(text);
+    let empty = || Interchange::new(*gvr);
+    let main_before = read(&main)?;
+    let own = own.map(|f| read(&f).map(|h| (f, h))).transpose()?;
+    let mut used = main_before.clone().unwrap_or_else(empty);
+    let others = own.iter().filter_map(|(_, h)| h.as_ref()).chain(job.exports.iter().map(|(_, h)| h));
+    others.for_each(|h| used.merge(pubkey, h));
     used.add_ranges(pubkey, leaves);
     let mut store = |h: &Interchange| {
-        protection::write(&main, h).map_err(text)?;
-        if let Some((f, own)) = &mut own {
-            own.add_ranges(pubkey, &h.history(pubkey));
-            protection::write(f, own).map_err(text)?;
+        if main_before.as_ref() != Some(h) {
+            protection::write(&main, h).map_err(text)?;
+        }
+        if let Some((f, before)) = &own {
+            let mut own = before.clone().unwrap_or_else(empty);
+            own.merge(pubkey, h);
+            if before.as_ref() != Some(&own) {
+                protection::write(f, &own).map_err(text)?;
+            }
         }
         if job.given_file.is_none() {
             output::record_history(job.out, path).map_err(|e| e.to_string())?;
@@ -435,17 +509,15 @@ fn sign_one(job: &Job, loaded: &Loaded, p: &Planned) -> Result<(Registration, Pa
     })
 }
 
-/// Puts the leaves of old registrations into the key's EIP-8559 file if it lacks one, as an older copy of the file does.
-fn remember_leaves(job: &Job, pubkey: &[u8; 40], p: &Planned) -> Result<(), String> {
-    let (main, own) = history_files(job, &p.path)?;
-    let gvr = &job.network.genesis_validators_root;
-    let has_all = |f: &FsPath| -> Result<bool, String> {
-        let h = protection::read(f, gvr).map_err(|e| e.to_string())?.map_or(Vec::new(), |h| h.history(pubkey));
-        Ok(p.leaves.iter().all(|l| h.iter().any(|r| r.0 <= l.0 && l.1 <= r.1)))
-    };
-    if has_all(&main)? && own.as_deref().map_or(Ok(true), has_all)? {
-        return Ok(());
-    }
+/// Puts the records of the exports into the key's EIP-8559 file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn take_over(job: &Job, path: &Path, pubkey: &[u8; 40]) -> Result<(), String> {
+    with_history(job, path, pubkey, &[], |used, store| store(used)).map(|_| ())
+}
+
+/// Puts what the key's EIP-8559 files lack into them: the leaves of old registrations, and the records of the other file
+/// and of the exports.
+fn remember(job: &Job, pubkey: &[u8; 40], p: &Planned) -> Result<(), String> {
     with_history(job, &p.path, pubkey, &p.leaves, |used, store| store(used)).map(|_| ())
 }
 
@@ -469,7 +541,7 @@ pub fn carry_out(
 ) -> Result<Done, String> {
     let dir = job.out.join(REG_DIR);
     ckpt::create_private_dir(&dir).map_err(|e| e.to_string())?;
-    let mut entries = old.current(job);
+    let mut entries = old.current(job)?;
     // The newest file for this contract, if it already has all of that.
     let last = old.files.iter().rfind(|f| f.entries.iter().any(|e| job.has(e)));
     let is_last = |entries: &[Entry]| {
@@ -484,7 +556,7 @@ pub fn carry_out(
         guard()?;
         let entry = match &p.old {
             Some(e) => {
-                remember_leaves(job, &e.registration.xmss_pubkey, p)?;
+                remember(job, &e.registration.xmss_pubkey, p)?;
                 say(&format!("{}: signed before at leaf {}, the proof is used again", p.path, e.registration.leaf));
                 e.with_sweep_threshold(p.link.sweep_threshold).map_err(|e| format!("{}: {e}", p.path))?
             }
@@ -609,6 +681,7 @@ pub fn run(mut args: Args) -> Result<(), String> {
 
     let source = if args.flag("--from-mnemonic") {
         let b = b_arg(&mut args)?;
+        let (passphrase_file, no_passphrase) = passphrase_args(&mut args)?;
         Source::Mnemonic {
             mnemonic_file: args.value("--mnemonic-file")?,
             language: args
@@ -616,8 +689,8 @@ pub fn run(mut args: Args) -> Result<(), String> {
                 .map(|l| l.parse())
                 .transpose()
                 .map_err(|e| format!("--mnemonic-language: {e}"))?,
-            passphrase_file: args.value("--passphrase-file")?,
-            no_passphrase: args.flag("--no-passphrase"),
+            passphrase_file,
+            no_passphrase,
             b,
         }
     } else if let Some(xmss) = args.value("--xmss-seed-hex")? {
@@ -656,7 +729,7 @@ pub fn run(mut args: Args) -> Result<(), String> {
         }
     };
     let given_file = given_file.as_deref();
-    let job = Job { out: &out, network: &network, eip8483, given_file, time: output::unix_now() };
+    let job = Job { out: &out, network: &network, eip8483, given_file, exports: &[], time: output::unix_now() };
     sign_all(&job, &list, source, build, &answers, t0)
 }
 
@@ -706,11 +779,8 @@ fn sign_all(
             let mnemonic = Mnemonic::parse(&typed, *language).map_err(|e| e.to_string())?;
             drop(typed);
             confirm_language(mnemonic.languages(), language.is_some())?;
-            let passphrase = if *no_passphrase {
-                Zeroizing::new(String::new())
-            } else {
-                secret(passphrase_file.clone(), "BIP-39 passphrase (empty for none): ", false)?
-            };
+            let passphrase =
+                if *no_passphrase { Zeroizing::new(String::new()) } else { passphrase(passphrase_file.clone())? };
             let seed = mnemonic.to_seed(&passphrase);
             // Before anything is built, signed or written.
             output::check_mnemonic(out, &seed[..]).map_err(text)?;
@@ -736,6 +806,9 @@ fn sign_all(
     eprintln!("{}\n{}\n", target(job.network, job.eip8483), list.summary());
     for p in &plan {
         eprintln!("{}", lines(p, manifest.get(&p.path).map(|k| k.pubkey.as_str())));
+    }
+    for l in kept(job, &old, list)? {
+        eprintln!("{l}");
     }
     if plan.iter().any(|p| !p.changes.is_empty()) {
         confirm(

@@ -55,6 +55,9 @@ pub struct State {
     /// Volume serial number and size of the stick that brought the validators. It is never erased.
     #[serde(default)]
     pub list_stick: Option<(u32, u64)>,
+    /// That stick had used-leaf files (EIP-8559), or files that could be some.
+    #[serde(default)]
+    pub had_exports: bool,
     /// The validators of the keys, in the format of validators.json, with every index.
     #[serde(default)]
     pub validators: Option<serde_json::Value>,

@@ -467,13 +467,14 @@ fn a_damaged_or_lost_manifest_stops_everything() {
     let note = serde_json::json!({ "path": path(0).to_string(), "time": time }).to_string();
     std::fs::write(d.out().join("manifest.json.writing"), &note).unwrap();
     refuse_all("manifest.json is missing");
-    // Even alone, a key with used leaves was no cut key.
+    // Alone, the key is built again, and it keeps its used leaves.
     for f in std::fs::read_dir(d.keys()).unwrap().map(|e| e.unwrap().path()) {
         if f.to_str().unwrap().contains("_0_1-") {
             std::fs::remove_file(f).unwrap();
         }
     }
-    refused(&d, &mut d.generate("0"), "was never finished, but");
+    ok(&mut d.generate("0"));
+    assert_eq!(d.history(0), [(7, 7)]);
     // With the manifest back, all is well, and the stale note goes.
     let mut m = output::Manifest::from_json(good.as_bytes()).unwrap();
     m.keys.truncate(1);
@@ -554,6 +555,131 @@ fn a_given_file_and_the_keys_own_file_agree() {
     other.sort();
     assert_eq!(own, other);
     assert!(own.len() == 3 && own.contains(&(7, 7)) && own.contains(&(9, 9)), "{own:?}");
+}
+
+/// Adds a used leaf, a block and an attestation to every key of a file, as a signer's export has them.
+fn as_signer(file: &Path, leaf: u32) {
+    let mut v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    for item in v["data"].as_array_mut().unwrap() {
+        let mut add = |k: &str, r: Value| item[k].as_array_mut().unwrap().push(r);
+        add("used_leaf_ranges", serde_json::json!({ "first": leaf.to_string(), "last": leaf.to_string() }));
+        add("signed_blocks", serde_json::json!({ "slot": "64" }));
+        add("signed_attestations", serde_json::json!({ "source_epoch": "1", "target_epoch": "2" }));
+    }
+    std::fs::write(file, v.to_string()).unwrap();
+}
+
+/// The numbers of blocks and attestations in a file.
+fn records(file: &Path) -> (usize, usize) {
+    let v: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let n = |k: &str| v["data"][0][k].as_array().unwrap().len();
+    (n("signed_blocks"), n("signed_attestations"))
+}
+
+/// The operator imports the key's own file, so it gets everything that a signer's export says, also when the key does
+/// not sign again.
+#[test]
+fn the_keys_own_file_gets_all_of_an_export() {
+    let d = Dir::new("export");
+    ok(&mut d.generate("0"));
+    let export = d.0.join("signer.json");
+    std::fs::copy(d.history_file(0), &export).unwrap();
+    as_signer(&export, 5 << 20);
+    ok(d.register(0).arg("--signing-protection").arg(&export));
+    assert!(d.history(0).len() == 2 && d.history(0).contains(&(5 << 20, 5 << 20)), "{:?}", d.history(0));
+    assert_eq!(records(&d.history_file(0)), (1, 1));
+    // The signer went on. Every file has the leaf of the registration already.
+    as_signer(&export, 6 << 20);
+    let text = ok(d.register(0).arg("--signing-protection").arg(&export));
+    assert!(text.contains("the proof is used again"), "{text}");
+    assert!(d.history(0).len() == 3 && d.history(0).contains(&(6 << 20, 6 << 20)), "{:?}", d.history(0));
+    // Nothing new: nothing is written.
+    let before = std::fs::metadata(d.history_file(0)).unwrap().modified().unwrap();
+    ok(d.register(0).arg("--signing-protection").arg(&export));
+    assert_eq!(std::fs::metadata(d.history_file(0)).unwrap().modified().unwrap(), before);
+}
+
+/// A used-leaf file that waits for its key, and a run that is cut while it writes that key.
+#[test]
+fn a_cut_key_keeps_the_history_that_waited() {
+    let d = Dir::new("cut-history");
+    ok(&mut d.generate("0"));
+    d.use_leaf(0, 7);
+    let (file, k) = (d.history_file(0), d.entry(0).unwrap());
+    let history = std::fs::read(&file).unwrap();
+    std::fs::remove_dir_all(d.out()).unwrap();
+    std::fs::create_dir_all(d.keys()).unwrap();
+    std::fs::write(&file, &history).unwrap();
+    let o = run(d.generate("0").env("PQKEYGEN_ALLOW_TEST_SEEDS", "1").env("PQKEYGEN_KILL_AT", "nodes"));
+    assert_eq!(o.status.signal(), Some(9));
+    // Another mnemonic finds out before it builds.
+    refused(&d, &mut d.generate_from("0", OTHER), "is not the used-leaf file of the key this run builds");
+    ok(&mut d.generate("0"));
+    d.check(&[0]);
+    assert_eq!((d.entry(0).unwrap().pubkey, d.history(0)), (k.pubkey, vec![(7, 7)]));
+}
+
+/// A key of another size is another key, so it is not "done already". Neither do two passphrase options go together.
+#[test]
+fn options_that_ask_for_another_key() {
+    let d = Dir::new("other-size");
+    ok(&mut d.generate("0"));
+    let with = |change: &dyn Fn(&mut Vec<std::ffi::OsString>)| {
+        let c = d.generate("0");
+        let mut args: Vec<_> = c.get_args().map(|a| a.to_owned()).collect();
+        change(&mut args);
+        let mut n = Command::new(c.get_program());
+        n.args(args).stdin(Stdio::null());
+        n
+    };
+    let mut larger = with(&|a| {
+        let i = a.iter().position(|a| a == "--b").unwrap();
+        a[i + 1] = "11".into();
+    });
+    refused(&d, &mut larger, "gives another key than the one in the manifest");
+    let file = d.secret("passphrase.txt", "TREZOR");
+    let mut both = with(&|a| a.extend(["--passphrase-file".into(), file.clone().into()]));
+    refused(&d, &mut both, "--passphrase-file and --no-passphrase contradict each other");
+}
+
+/// The limits that hold before a key signs.
+#[test]
+fn too_many_validators_and_an_absurd_file_name() {
+    let d = Dir::new("limits");
+    ok(&mut d.generate("0"));
+    let mut c = d.register(0);
+    // In place of the list that `register` has just written.
+    let long: Vec<Value> = (0..5001).map(|i| serde_json::json!({ "pubkey": bls(i), "index": i })).collect();
+    list_file(&d.0, Value::Array(long));
+    refused(&d, &mut c, "would have 5001 validators, and 5000 are the most");
+    assert!(d.history(0).is_empty());
+    ok(&mut d.register(0));
+    let dir = d.out().join("pq_registrations");
+    let real = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some()).unwrap();
+    std::fs::copy(&real, dir.join(format!("pq_registration_data-{}.json", u64::MAX))).unwrap();
+    let o = run(&mut d.register(0));
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("the name has no unix time"));
+}
+
+/// A write replaces a file, so it must go to the file that a link names.
+#[test]
+fn a_link_as_the_given_file() {
+    let d = Dir::new("link");
+    ok(&mut d.generate("0..2"));
+    let link = d.0.join("link.json");
+    std::os::unix::fs::symlink(d.history_file(0), &link).unwrap();
+    ok(d.register(0).arg("--signing-protection").arg(&link));
+    assert_eq!(d.history(0).len(), 1, "the key's own file has the leaf");
+    // To a file elsewhere.
+    let export = d.0.join("signer.json");
+    std::fs::copy(d.history_file(1), &export).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&export, &link).unwrap();
+    ok(d.register(1).arg("--signing-protection").arg(&link));
+    let pk = pubkey(&d.entry(1).unwrap());
+    assert_eq!(protection::read(&export, &gvr()).unwrap().unwrap().history(&pk), d.history(1));
+    assert_eq!(d.history(1).len(), 1);
+    assert!(link.is_symlink());
 }
 
 #[test]

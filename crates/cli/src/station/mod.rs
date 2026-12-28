@@ -23,7 +23,7 @@ mod registration;
 mod state;
 mod stick;
 mod term;
-mod words;
+pub(crate) mod words;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 
 use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use progress::{Progress, hms};
-use registration::{Brought, Public, check_older, never_erased, registration_problems};
+use registration::{Brought, Public, check_older, never_erased, registration_problems, root_problems};
 use state::{CKPT_DIR, CKPT_KEY, Mode, NetworkRecord, SUMMARY_FILE, SUMS_FILE, State};
 use term::Term;
 
@@ -178,7 +178,7 @@ pub struct Station<'a> {
     spec: Spec,
     gpus: Vec<String>,
     lock_path: PathBuf,
-    lock: Option<File>,
+    lock: Option<ConsoleLock>,
     checks: Option<Checks>,
     speed: Option<Speed>,
 }
@@ -204,6 +204,16 @@ key. Signing two messages at one leaf can let others forge signatures.";
 fn grouped(h: &str) -> String {
     let groups: Vec<&str> = h.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).expect("hex")).collect();
     groups.chunks(8).map(|l| format!("   {}", l.join(" "))).collect::<Vec<_>>().join("\n")
+}
+
+/// The lock of the console that runs the station. A tool that starts at the same moment has the file open for a moment too,
+/// so closing it alone does not always release the lock.
+struct ConsoleLock(File);
+
+impl Drop for ConsoleLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl<'a> Station<'a> {
@@ -384,7 +394,7 @@ impl<'a> Station<'a> {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Ok(false);
         }
-        self.lock = Some(f);
+        self.lock = Some(ConsoleLock(f));
         Ok(true)
     }
 
@@ -914,6 +924,14 @@ impl<'a> Station<'a> {
         self.host.disks().into_iter().map(|d| d.name).collect()
     }
 
+    /// Just before `d` is erased: sticks can be swapped while a question is open, and the kernel uses the names again.
+    fn still_there(&self, d: &Disk) -> Result<(), String> {
+        if self.host.is_same(d) {
+            return Ok(());
+        }
+        Err(format!("{} is not the disk any more that you confirmed; was a stick pulled? Nothing was erased", d.name))
+    }
+
     fn confirm_erase(&self, d: &Disk) -> Result<(), String> {
         if let Some(why) = never_erased(d) {
             return Err(format!("{} is {why}", d.name));
@@ -981,6 +999,7 @@ impl<'a> Station<'a> {
             }
             self.say("The two entries differ.");
         };
+        self.still_there(&d)?;
         self.say("Erasing and encrypting (the key derivation takes a few seconds)...");
         let root = self.host.format_keystore(&d, label, &luks)?;
         let what = if label == BACKUP_LABEL { "Backup stick" } else { "KEYSTORE USB" };
@@ -1049,6 +1068,7 @@ impl<'a> Station<'a> {
             network_file: NetworkRecord::of(&p.network),
             registration_contract: None,
             list_stick: brought.stick,
+            had_exports: !(brought.exports.is_empty() && brought.unread.is_empty()),
             validators: p.list.as_ref().map(List::to_json),
             backups: Vec::new(),
             backup: None,
@@ -1449,7 +1469,9 @@ impl<'a> Station<'a> {
         if manifest.keys.is_empty() {
             return Err("no keys on this USB".into());
         }
+        let mut unfinished = false;
         if let Ok(Some(s)) = State::load(&out) {
+            unfinished = !s.finished;
             self.say(&format!(
                 "Run record: {} validators on {}, {}.",
                 s.accounts.len(),
@@ -1479,7 +1501,7 @@ impl<'a> Station<'a> {
             bad += 1;
             self.say(&format!("  FAIL  {n}: not in the manifest"));
         }
-        for why in registration_problems(&out, &manifest, None) {
+        for why in registration_problems(&out, &manifest, None).into_iter().chain(root_problems(&out, &manifest)) {
             bad += 1;
             self.say(&format!("  FAIL  {why}"));
         }
@@ -1492,10 +1514,20 @@ impl<'a> Station<'a> {
             let hide = |d: &Disk| (d.name == ks_disk.name).then_some("");
             let d = self.pick_disk("PUBLIC", &hide, &before)?;
             let root = self.host.open_public(&d, true)?;
-            let folder = state.as_ref().map(State::folder).ok_or("no run record on the KEYSTORE USB")?;
-            let pr = root.join(&folder);
-            if !pr.is_dir() {
-                return Err(format!("the PUBLIC USB has no folder {folder}"));
+            let own = state.as_ref().map(State::folder).ok_or("no run record on the KEYSTORE USB")?;
+            // Recovered keys are in the folder of the run before, with other times in the file names.
+            let has_all = |r: &stick::Run| {
+                let keys = r.keys.as_deref().unwrap_or_default();
+                manifest.keys.iter().all(|m| keys.iter().any(|k| k.pubkey == m.pubkey))
+            };
+            let runs = stick::read_runs(&root)?;
+            // That folder has the registrations only, if there are any.
+            let run = runs.iter().find(|r| r.folder == own && has_all(r)).or_else(|| runs.iter().rfind(|r| has_all(r)));
+            let run = run.or_else(|| runs.iter().find(|r| r.folder == own));
+            let run = run.ok_or_else(|| format!("the PUBLIC USB has no folder {own}, and none with all these keys"))?;
+            let pr = root.join(&run.folder);
+            if run.folder != own {
+                self.say(&format!("The keys are in {}, the folder of an earlier run.", run.folder));
             }
             match verify_sums(&pr) {
                 Ok(h) => {
@@ -1507,15 +1539,24 @@ impl<'a> Station<'a> {
                     self.say(&format!("SHA256SUMS: FAIL: {e}"));
                 }
             }
-            for why in registration_problems(&out, &manifest, Some(&pr)).iter().filter(|w| w.starts_with("PUBLIC")) {
+            // Without the folder of this run, the registrations are those of an earlier run, under other names.
+            let there = root.join(&own);
+            let there = there.is_dir().then_some(there.as_path());
+            for why in registration_problems(&out, &manifest, there).iter().filter(|w| w.starts_with("PUBLIC")) {
                 bad += 1;
                 self.say(&format!("  FAIL  {why}"));
             }
-            let public = stick::read_runs(&root)?.into_iter().find(|r| r.folder == folder);
-            let public = public.ok_or("the folder is gone")?.keys?;
+            let public = run.keys.clone()?;
             for m in &manifest.keys {
                 match public.iter().find(|p| p.path == m.path) {
-                    Some(p) if p.pubkey == m.pubkey => {}
+                    Some(p) if p.pubkey == m.pubkey => {
+                        // SHA256SUMS and the manifest are on the stick themselves. The hashes on the KEYSTORE USB count.
+                        let same = p.caches().iter().zip(m.caches()).all(|(a, b)| a.sha256 == b.sha256);
+                        if !same || output::check_caches(&pr, p).is_err() {
+                            bad += 1;
+                            self.say(&format!("  FAIL  {}: a cache on the PUBLIC USB differs", m.path));
+                        }
+                    }
                     Some(_) => {
                         bad += 1;
                         self.say(&format!("  FAIL  {}: the public key differs", m.path));
@@ -1528,7 +1569,15 @@ impl<'a> Station<'a> {
             }
         }
         self.host.close_all()?;
-        self.say(&format!("\nCheck {}. The USB disks are closed.", if bad == 0 { "PASSED" } else { "FAILED" }));
+        let result = match (bad, unfinished) {
+            (0, false) => "Check PASSED".to_string(),
+            (0, true) => format!(
+                "The {} keys that are there are right, but the run is NOT FINISHED (use 5 to resume)",
+                manifest.keys.len()
+            ),
+            _ => "Check FAILED".to_string(),
+        };
+        self.say(&format!("\n{result}. The USB disks are closed."));
         self.ask("[Enter] back to the menu: ")?;
         Ok(Next::Menu)
     }
@@ -1614,17 +1663,24 @@ fn of_this_run(root: &FsPath, state: &State) -> Result<(), String> {
     };
     for e in entries {
         let n = e.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
-        if !known.contains(&n) {
+        if !known.contains(&n) && !of_a_desktop(&n) {
             return Err(format!("it has {n}"));
         }
     }
     Ok(())
 }
 
-/// Writes `bytes` and syncs. No chmod: the PUBLIC USB is FAT.
+/// A file that macOS, Windows or a Linux desktop leaves in a folder that somebody opens.
+fn of_a_desktop(name: &str) -> bool {
+    name.starts_with('.') || ["Thumbs.db", "desktop.ini"].iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Writes `bytes` and syncs, and the next read is from the stick. No chmod: the PUBLIC USB is FAT.
 fn write_synced(path: &FsPath, bytes: &[u8]) -> Result<(), String> {
     let mut f = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))
+    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))?;
+    output::drop_from_memory(path);
+    Ok(())
 }
 
 /// The caches of one key to the PUBLIC USB, checked there against the manifest; then `manifest`, the keys copied so far.
@@ -1643,15 +1699,22 @@ fn copy_public(out: &FsPath, pub_root: &FsPath, m: &KeyEntry, manifest: &Manifes
     File::open(pub_root).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", pub_root.display()))
 }
 
+/// A treecache has 80 MiB.
+const MAX_PUBLIC_FILE: u64 = 256 << 20;
+
 /// Every file under `root/validator_keys`, the manifest and the summary, as `sha256  relative/path` lines, sorted.
 fn sums_lines(root: &FsPath) -> Result<String, String> {
     fn walk(root: &FsPath, dir: &FsPath, v: &mut Vec<String>) -> Result<(), String> {
         for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let p = e.map_err(|e| e.to_string())?.path();
+            let e = e.map_err(|e| e.to_string())?;
+            let p = e.path();
+            if of_a_desktop(&e.file_name().to_string_lossy()) {
+                continue;
+            }
             if p.is_dir() {
                 walk(root, &p, v)?;
             } else {
-                let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let bytes = output::read_untrusted(&p, MAX_PUBLIC_FILE).map_err(|e| e.to_string())?;
                 let rel = p.strip_prefix(root).expect("under root").to_string_lossy().into_owned();
                 v.push(format!("{}  {rel}", output::sha256_hex(&bytes)));
             }
@@ -1673,6 +1736,9 @@ fn write_sums(root: &FsPath, summary: &str) -> Result<String, String> {
     write_synced(&root.join(SUMMARY_FILE), summary.as_bytes())?;
     let sums = sums_lines(root)?;
     write_synced(&root.join(SUMS_FILE), sums.as_bytes())?;
+    if verify_sums(root)? != output::sha256_hex(sums.as_bytes()) {
+        return Err(format!("{SUMS_FILE} reads back with other bytes"));
+    }
     Ok(output::sha256_hex(sums.as_bytes()))
 }
 
