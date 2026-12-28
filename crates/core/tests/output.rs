@@ -7,7 +7,7 @@ use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{KeySeeds, MnemonicLanguage, Path};
 use pqkeygen_core::ecc::{Ecc, Status};
 use pqkeygen_core::keygen::{self, KeyOutput, KeySpec, Options, Report, Verification};
-use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, Manifest, Names, NewKey, RunNotes, Written};
+use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, Manifest, Names, NewKey, OlderKey, RunNotes, Written};
 use pqkeygen_core::{hex, keystore};
 
 #[test]
@@ -51,7 +51,17 @@ fn write(
     ks: Option<&keystore::Keystore>,
     run: &RunNotes,
 ) -> KeyEntry {
-    let new = NewKey { spec, key, keystore: ks, gvr: None, backend: &cpu_info(), run, force: false, seed: None };
+    let new = NewKey {
+        spec,
+        key,
+        keystore: ks,
+        gvr: None,
+        backend: &cpu_info(),
+        run,
+        force: false,
+        seed: None,
+        second_copy_of: None,
+    };
     match output::write_key(out, &new, &no_step).unwrap() {
         Written::New(e) => e,
         Written::Already(_) => panic!("already there"),
@@ -76,8 +86,17 @@ fn a_full_key_stores_its_nodes_once() {
     let run = RunNotes { time: 100, ecc, single_pass_accepted_by: None, mnemonic_languages: vec![] };
     let later = RunNotes { time: 200, ..run.clone() };
     let store = |force, run| {
-        let new =
-            NewKey { spec: &spec, key: &key, keystore: None, gvr: None, backend: &cpu_info(), run, force, seed: None };
+        let new = NewKey {
+            spec: &spec,
+            key: &key,
+            keystore: None,
+            gvr: None,
+            backend: &cpu_info(),
+            run,
+            force,
+            seed: None,
+            second_copy_of: None,
+        };
         output::write_key(&root, &new, &no_step).unwrap()
     };
     let caches = || {
@@ -99,6 +118,17 @@ fn a_full_key_stores_its_nodes_once() {
     // --force keeps the time.
     assert!(matches!(store(true, &later), Written::New(e) if e.time == 100 && e.treecache.is_some()));
     assert_eq!(caches(), [n.treecache(), n.vrfcache()]);
+    // The note of a second copy goes into the entry, and --force keeps it. It is no other build.
+    let entry = || output::done(&root, &spec.path).unwrap().unwrap();
+    let plain = entry();
+    let older = OlderKey { folder: "pqkeygen-hoodi-90 (1)".into(), time: 90 };
+    output::note_second_copies(&root, &[(spec.path, older.clone())]).unwrap();
+    assert_eq!(entry().second_copy_of, Some(older.clone()));
+    assert!(entry().same_build(&plain));
+    store(true, &later);
+    assert_eq!(entry().second_copy_of, Some(older));
+    let bad = std::fs::read_to_string(root.join("manifest.json")).unwrap().replace("hoodi-90 (1)", "\\u001b[2J");
+    assert!(Manifest::from_json(bad.as_bytes()).unwrap_err().contains("second_copy_of has no folder name"));
     // --force with another key: nothing changes.
     let other = KeyOutput { pubkey: [9; 40], vrf_cache: vec![1; 100], ..key };
     let new = NewKey {
@@ -110,6 +140,7 @@ fn a_full_key_stores_its_nodes_once() {
         run: &later,
         force: true,
         seed: None,
+        second_copy_of: None,
     };
     let Err(e) = output::write_key(&root, &new, &no_step) else { panic!("another key was written") };
     assert!(e.to_string().contains("gives another key"), "{e}");

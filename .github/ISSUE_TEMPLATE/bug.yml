@@ -1,0 +1,63 @@
+name: Problem report
+description: Something does not work, or gives a wrong or confusing result.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never post a mnemonic, a password, a keystore, `ckpt.key` or a photo that shows one of them.** Nobody from the project will ask for them. If you have posted one, treat those keys as lost and make new ones.
+
+        Do you think that it is a security problem? Then do not open an issue. [Report it privately](https://github.com/lidofinance/pqkeygen/security/advisories/new).
+  - type: dropdown
+    id: how
+    attributes:
+      label: What do you use?
+      options:
+        - The station ISO (cpu)
+        - The station ISO (nvidia)
+        - The station ISO (vulkan)
+        - The command line tool from a release
+        - The command line tool, built from source
+        - Something else (say what below)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The station shows it on its first screen. For the command line, the name of the file you downloaded, or the commit you built.
+      placeholder: 0.1.0-alpha.3
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer and graphics card
+      description: The model of the computer or the processor, and the graphics card.
+      placeholder: Mini PC with Intel N100, no graphics card
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: What did you expect, and what came instead? Copy error messages word by word.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Photo or output
+      description: |
+        Station: a photo of the whole first screen ("self-check"), and one of the screen with the problem.
+        Command line: the output of `pqkeygen list-backends`, and the last lines of the command that failed.
+        Check that no mnemonic, password or key file is in it.
+    validations:
+      required: true
+  - type: checkboxes
+    id: secrets
+    attributes:
+      label: No secrets
+      options:
+        - label: I have checked that this report has no mnemonic, no password and no key file.
+          required: true

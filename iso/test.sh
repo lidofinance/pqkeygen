@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boots an ISO headless in QEMU with iso/test-qemu.py, in a throwaway container (QEMU, OVMF, mtools and exfatprogs from the ISO's
+# Boots an ISO headless in QEMU with iso/test-qemu.py, in a throwaway container (QEMU, OVMF, mtools, exfatprogs and xorriso from the ISO's
 # Ubuntu snapshot). Uses KVM if the host has /dev/kvm, else plain emulation, which is several times slower.
 #
 # usage: iso/test.sh ISO WORKDIR [SCENARIO...]
@@ -29,7 +29,7 @@ trap "chown -R $HOST_UID /work" EXIT
 echo "Acquire::https::CaInfo \"/run/host-ca.crt\";" >/etc/apt/apt.conf.d/99host-ca
 apt-get update -qq --snapshot "$SNAPSHOT"
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --snapshot "$SNAPSHOT" \
-    qemu-system-x86 ovmf mtools exfatprogs python3 >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; exit 1; }
+    qemu-system-x86 ovmf mtools exfatprogs python3 xorriso >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; exit 1; }
 rc=0
 for s in "$@"; do
     echo "== $s"

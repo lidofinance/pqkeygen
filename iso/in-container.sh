@@ -51,6 +51,12 @@ if [ "$VARIANT" = nvidia ]; then
     printf '# The CUDA driver needs both; the udev rule of nvidia-kernel-common makes the device nodes.\nnvidia\nnvidia_uvm\n' \
         > /build/bintree/etc/modules-load.d/nvidia.conf
 fi
+# vulkan: AMD and Intel GPUs with the kernel's own signed drivers, their firmware, and Mesa's Vulkan drivers. udev loads
+# the module of the card.
+if [ "$VARIANT" = vulkan ]; then
+    extra=(--package=mesa-vulkan-drivers --package=libvulkan1 --package=linux-firmware-amd-graphics
+           --package=linux-firmware-intel-graphics)
+fi
 
 # Owner and modes as in git, whatever the checkout's umask was: mkosi copies them into the image.
 cp -R --no-preserve=mode,ownership /src/iso /build/iso

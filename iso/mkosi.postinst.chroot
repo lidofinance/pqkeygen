@@ -25,14 +25,31 @@ if [ -d /var/cache/pqkeygen-debs ]; then
 fi
 
 # Leave out network, wireless, Bluetooth and other drivers the station does not need. The GPU drivers of the
-# kernel have no firmware in this image (no linux-firmware), so they go too; the nvidia variant brings its own
-# modules and firmware.
+# kernel stay only in the vulkan variant, which has their firmware; the nvidia variant brings its own modules and
+# firmware.
+gpu="drivers/gpu/drm/amd drivers/gpu/drm/i915 drivers/gpu/drm/xe"
+keep=
+if [ -d /usr/lib/firmware/amdgpu ]; then
+    gpu=
+    keep="amdgpu i915 xe"
+fi
 for k in /usr/lib/modules/*; do
+    v=$(basename "$k")
+    # The GPU drivers with every module that they need, some of them in the directories below (HDMI CEC in
+    # drivers/media). Without one of those a driver does not load, and says nothing on the screen.
+    needs=/tmp/gpu-modules
+    : >"$needs"
+    for m in $keep; do modprobe -S "$v" --show-depends "$m" >>"$needs"; done
+    sed -n 's/^insmod \([^ ]*\).*/\1/p' "$needs" | sort -u >"$needs.files"
+    tar -cf "$needs.tar" -P -T "$needs.files"
     for d in drivers/net drivers/bluetooth drivers/infiniband drivers/nfc drivers/firewire drivers/isdn \
-             drivers/media drivers/staging drivers/iio drivers/gpu/drm/amd drivers/gpu/drm/nouveau \
-             drivers/gpu/drm/i915 drivers/gpu/drm/xe drivers/gpu/drm/radeon sound \
+             drivers/media drivers/staging drivers/iio $gpu drivers/gpu/drm/nouveau drivers/gpu/drm/radeon sound \
              net/wireless net/mac80211 net/bluetooth net/nfc net/can net/sunrpc net/ceph; do
         rm -rf "$k/kernel/$d"
     done
-    depmod -a "$(basename "$k")"
+    tar -xf "$needs.tar" -P
+    depmod -a "$v"
+    for m in $keep; do modprobe -S "$v" --show-depends "$m"; done | sed -n 's/^insmod \([^ ]*\).*/\1/p' | sort -u |
+        cmp - "$needs.files"
+    rm -f "$needs" "$needs.files" "$needs.tar"
 done

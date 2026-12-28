@@ -11,6 +11,7 @@
 //! echo) or from files (`/dev/fd/N` works). Without --mnemonic-file, stdin must be a terminal.
 
 mod lists;
+mod progress;
 mod register;
 // The station mounts and formats disks with Linux calls; it runs only on the ISO.
 #[cfg(target_os = "linux")]
@@ -21,7 +22,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pqkeygen_backend::{Spec, SubtreeBackend};
+use pqkeygen_backend::{DeviceKind, Spec, SubtreeBackend};
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
@@ -74,9 +75,11 @@ generate options:
   --passes N                 build every cached node N times (1 to 5) and accept it when all builds agree; a
                              mismatch is settled by a strict majority of more builds (default: 2 on GPUs, 1 on
                              CPU devices)
+  --i-accept-mainnet         with mainnet: go on without the yes/no question (needed when stdin is not a terminal)
   --i-accept-single-pass     with --passes 1: accept the risk without the yes/no question (needed when stdin is
                              not a terminal); the warning is still printed and recorded
   --allow-network            run even while a network interface other than loopback is up (default: refuse)
+  --plain-progress           print log lines instead of the live progress view, as without a terminal
   --force                    build finished validators again, over their files. It must give the same key. The
                              signing_protection file stays as it is
 ";
@@ -228,6 +231,25 @@ fn secret(file: Option<String>, prompt: &str, confirm: bool) -> Result<Zeroizing
     Ok(a)
 }
 
+const MAINNET_WARNING: &str = "WARNING: pqkeygen is for devnets and testnets, not for mainnet. The formats can still change, \
+                               and keys made\nnow may not be valid when mainnet takes post-quantum keys.";
+
+fn accept_mainnet(flag: bool) -> Result<(), String> {
+    eprintln!("\n{MAINNET_WARNING}\n");
+    if flag {
+        eprintln!("--i-accept-mainnet: going on");
+        return Ok(());
+    }
+    if !sys::stdin_is_tty() {
+        return Err("stdin is not a terminal, so nobody can confirm mainnet. Pass --i-accept-mainnet".into());
+    }
+    let answer = sys::prompt_line("Make mainnet keys all the same? Type yes to go on [no]: ");
+    match answer.map_err(|e| format!("terminal: {e}"))?.trim() {
+        "yes" => Ok(()),
+        _ => Err("stopped. Nothing was written".into()),
+    }
+}
+
 /// `--passphrase-file` and `--no-passphrase`.
 fn passphrase_args(args: &mut Args) -> Result<(Option<String>, bool), String> {
     let (file, none) = (args.value("--passphrase-file")?, args.flag("--no-passphrase"));
@@ -316,14 +338,19 @@ impl Setup {
         eprintln!("{n} pass{} ({why})", if n == 1 { "" } else { "es" });
         let ecc = ecc::read_in(&self.opts.edac_dir);
         eprintln!(
-            "ECC memory (EDAC): {}{}{}{}",
+            "ECC memory (EDAC): {}{}{}{}{}",
             ecc.status,
+            if ecc.status == ecc::Status::InBand {
+                " (the firmware may protect only a part of the memory)"
+            } else {
+                ""
+            },
             ecc.corrected.map_or(String::new(), |n| format!(", {n} corrected errors since boot")),
             ecc.uncorrected.map_or(String::new(), |n| format!(", {n} uncorrected")),
             ecc::platform_note().filter(|_| ecc.controllers.is_empty()).map_or(String::new(), |n| format!(" ({n})"))
         );
         let (warning, single_pass_accepted_by) = if n >= 2 {
-            let warning = (ecc.status != ecc::Status::Present).then(|| output::no_ecc_warning(n));
+            let warning = (!ecc.shown()).then(|| output::no_ecc_warning(n));
             if let Some(w) = &warning {
                 eprintln!("\n{BANNER}\n{w}\n{BANNER}\n");
             }
@@ -377,6 +404,7 @@ impl Common {
     fn open_ckpt_key(&mut self) -> Result<(), String> {
         let Some(f) = &self.ckpt_key_file else { return Ok(()) };
         self.ckpt_key = if f.exists() {
+            sys::warn_if_shared(f);
             CkptKey::from_file(f)
         } else {
             eprintln!("creating checkpoint key file {}", f.display());
@@ -432,16 +460,22 @@ fn generate(mut args: Args) -> Result<(), String> {
         Some(other) => return Err(format!("--kdf {other}: scrypt or pbkdf2")),
     };
     let force = args.flag("--force");
+    let live = !args.flag("--plain-progress") && progress::stderr_can_show();
     // Validate every path and index before asking for any secret.
     let paths: Vec<Path> =
         accounts.clone().map(|a| Path::validator(chain_id, a).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
     if mnemonic_file.is_none() && !sys::stdin_is_tty() {
         return Err("stdin is not a terminal: pass --mnemonic-file (and the other secret files) instead".into());
     }
+    if chain_id == 1 {
+        accept_mainnet(args.flag("--i-accept-mainnet"))?;
+    }
     let out = PathBuf::from(args.peek("--out").ok_or("--out is required")?);
     for path in &paths {
         output::before_build(&out, path, force, Some(&gvr), None).map_err(|e| e.to_string())?;
     }
+    let backend = args.peek("--backend").and_then(|s| s.parse::<Spec>().ok());
+    let first_card = backend.is_none_or(|s| s.device.unwrap_or(0) == 0);
     let setup = common(&mut args)?;
     args.done()?;
     let mut c = setup.confirm()?;
@@ -467,8 +501,12 @@ fn generate(mut args: Args) -> Result<(), String> {
         }
         Ok(done)
     };
-    for path in &paths {
-        before(path)?;
+    let finished: Vec<bool> = paths.iter().map(|path| Ok(before(path)?.is_some())).collect::<Result<_, String>>()?;
+    for (k, older) in output::read_manifest(&out).map_err(|e| e.to_string())?.second_copies() {
+        eprintln!(
+            "WARNING: {} is a second copy of the key in {}. Do not sign with it or import it.",
+            k.path, older.folder
+        );
     }
     c.open_ckpt_key()?;
     let password = if no_keystore {
@@ -481,29 +519,76 @@ fn generate(mut args: Args) -> Result<(), String> {
         Some(pw)
     };
 
-    let mut built = 0;
-    for path in &paths {
-        // Again: another process may have finished the key by now.
-        if let Some(e) = before(path)? {
-            eprintln!("{} {path}: done already (pubkey {}), skipped", elapsed(t0), e.pubkey);
-            continue;
-        }
-        let account_seed = derive::account_seed(&seed[..], path).map_err(|e| e.to_string())?;
-        let seeds = KeySeeds::from_account_seed(&account_seed);
-        let spec = KeySpec { path: *path, b };
-        let ks = |pubkey: &[u8; 40]| -> Result<Option<Keystore>, String> {
-            password.as_ref().map(|pw| make_keystore(&account_seed, pw, pubkey, path, kdf)).transpose()
+    let view = live.then(|| {
+        progress::quiet_on_panic();
+        let info = c.backend.info();
+        // The sensor is that of the first card.
+        let gpu = info.device_kind != DeviceKind::Cpu && first_card;
+        let screen = progress::Screen {
+            out: Box::new(|s| eprint!("{s}")),
+            size: Box::new(|| sys::terminal_size(2)),
+            gpu_temp: Box::new(move || if gpu { gpu_temp() } else { None }),
+            head: vec![],
         };
-        let say = |line: &str| eprintln!("{} {path}: {line}", elapsed(t0));
-        let store = Store { keystore: &ks, gvr: Some(&gvr), force, seed: Some(&seed[..]) };
-        if build_one(&mut c, &seeds, &spec, &store, &say)? {
-            built += 1;
+        let passes = c.opts.passes.unwrap_or_else(|| keygen::passes_default(&info));
+        progress::View::new(screen, c.opts.progress.clone(), passes, None, finished)
+    });
+    let view = view.as_ref();
+    let mut built = 0;
+    let mut build_all = || -> Result<(), String> {
+        for (i, path) in paths.iter().enumerate() {
+            let say = |line: &str| {
+                let full = format!("{} {path}: {line}", elapsed(t0));
+                match view {
+                    Some(view) => view.line(line, &full),
+                    None => eprintln!("{full}"),
+                }
+            };
+            // Again: another process may have finished the key by now.
+            if let Some(e) = before(path)? {
+                say(&format!("done already (pubkey {}), skipped", e.pubkey));
+                if let Some(view) = view {
+                    view.key_skipped(i);
+                }
+                continue;
+            }
+            if let Some(view) = view {
+                view.start_key(i);
+            }
+            let account_seed = derive::account_seed(&seed[..], path).map_err(|e| e.to_string())?;
+            let seeds = KeySeeds::from_account_seed(&account_seed);
+            let spec = KeySpec { path: *path, b };
+            let ks = |pubkey: &[u8; 40]| -> Result<Option<Keystore>, String> {
+                password.as_ref().map(|pw| make_keystore(&account_seed, pw, pubkey, path, kdf)).transpose()
+            };
+            let store = Store { keystore: &ks, gvr: Some(&gvr), force, seed: Some(&seed[..]), second_copy_of: None };
+            let new = build_one(&mut c, &seeds, &spec, &store, &say)?;
+            built += usize::from(new);
+            match view {
+                Some(view) if new => view.key_done(path.account, "OK"),
+                Some(view) => view.key_skipped(i),
+                None => {}
+            }
         }
+        c.backend.wipe().map_err(|e| e.to_string())
+    };
+    match view {
+        Some(view) => view.watch(build_all)?,
+        None => build_all()?,
     }
-    c.backend.wipe().map_err(|e| e.to_string())?;
     eprintln!("{} done: {built} built, {} skipped", elapsed(t0), paths.len() - built);
     c.warn_again();
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn gpu_temp() -> Option<String> {
+    station::gpu_temp()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_temp() -> Option<String> {
+    None
 }
 
 /// Prints the mnemonic's word list. A detected list is confirmed on a terminal, default yes: a wrong list would
@@ -563,6 +648,7 @@ struct Store<'a> {
     gvr: Option<&'a [u8; 32]>,
     force: bool,
     seed: Option<&'a [u8]>,
+    second_copy_of: Option<output::OlderKey>,
 }
 
 /// Builds one key, stores it with [`output::write_key`], then removes its checkpoints. `say` gets every log line,
@@ -608,6 +694,7 @@ fn build_one(
         run: &c.run,
         force: store.force,
         seed: store.seed,
+        second_copy_of: store.second_copy_of.clone(),
     };
     let entry = match output::write_key(&c.out, &new, &kill_point).map_err(|e| e.to_string())? {
         output::Written::New(e) => e,
@@ -689,7 +776,7 @@ fn build_test_seed(mut args: Args) -> Result<(), String> {
         return Ok(());
     }
     c.open_ckpt_key()?;
-    let store = Store { keystore: &|_| Ok(None), gvr: None, force: false, seed: None };
+    let store = Store { keystore: &|_| Ok(None), gvr: None, force: false, seed: None, second_copy_of: None };
     build_one(&mut c, &seeds, &spec, &store, &say)?;
     c.backend.wipe().map_err(|e| e.to_string())?;
     c.warn_again();

@@ -45,7 +45,6 @@ pub struct Disk {
     pub model: String,
     pub usb: bool,
     /// The LUKS2 label (`""` for an unlabelled one), for a disk whose first partition starts with a LUKS header.
-    /// Sticks made before the station wrote a partition table have LUKS on the whole disk; they count too.
     pub luks: Option<String>,
     /// The FAT file system of the disk: of its largest partition that has one, or of the whole disk.
     pub fs: Option<FileSystem>,
@@ -111,6 +110,8 @@ pub trait Host: Sync {
     fn format_public(&self, disk: &Disk) -> Result<PathBuf, String>;
     /// Mounts the FAT32 or exFAT file system of `disk`.
     fn open_public(&self, disk: &Disk, read_only: bool) -> Result<PathBuf, String>;
+    /// Unmounts what [`Host::open_public`] or [`Host::format_public`] mounted, if anything.
+    fn close_public(&self) -> Result<(), String>;
     /// Free bytes in the file system of `dir`.
     fn free_bytes(&self, dir: &Path) -> Result<u64, String>;
     /// Unmounts both, closes LUKS and flushes the disks. Safe to call when nothing is open.
@@ -135,6 +136,15 @@ fn read_at(dev: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Up to `len` bytes, fewer at the end of the device.
+fn read_at_most(dev: &Path, offset: u64, len: u64) -> Option<Vec<u8>> {
+    let mut f = File::open(dev).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    f.take(len).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn sys(path: impl AsRef<Path>) -> String {
     std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -145,30 +155,79 @@ fn iso_label(dev: &Path) -> Option<String> {
     (&pvd[1..6] == b"CD001").then(|| String::from_utf8_lossy(&pvd[40..72]).trim().to_string())
 }
 
-/// The length of the ISO image at the start of `dev`: the end of the backup GPT that xorriso writes last, else the
-/// ISO 9660 volume size. `None` when the GPT gives a length past 2^64.
-pub fn iso_length(dev: &Path) -> Option<u64> {
-    if let Some(h) = read_at(dev, 512, 512)
-        && &h[..8] == b"EFI PART"
-    {
-        let alt = u64::from_le_bytes(h[32..40].try_into().unwrap());
-        return alt.checked_add(1)?.checked_mul(512);
-    }
-    let pvd = read_at(dev, 32768, 132)?;
-    let blocks = u32::from_le_bytes(pvd[80..84].try_into().unwrap());
-    let size = u16::from_le_bytes(pvd[128..130].try_into().unwrap());
-    Some(u64::from(blocks) * u64::from(size))
+/// The ISO image at the start of a boot medium.
+#[derive(Debug, PartialEq, Eq)]
+struct IsoImage {
+    len: u64,
+    /// Sector 1 as the ISO has it, if the medium has another one.
+    gpt: Option<[u8; 512]>,
 }
 
-fn sha256_prefix(dev: &Path, len: u64) -> std::io::Result<String> {
+/// Finds the end of the ISO image: the backup GPT that xorriso writes last, else the ISO 9660 volume size. `None` when the
+/// GPT gives a length past 2^64.
+///
+/// Windows and some firmware "repair" the partition table of a stick that is larger than the ISO: they write a backup GPT
+/// at the end of the stick and change three fields of the header in sector 1. The ISO's own backup is still there, and it
+/// has what those fields were.
+fn iso_image(dev: &Path) -> Option<IsoImage> {
+    const SECTOR: u64 = 512;
+    let u64_at = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap());
+    let Some(h) = read_at(dev, SECTOR, 512).filter(|h| &h[..8] == b"EFI PART") else {
+        let pvd = read_at(dev, 32768, 132)?;
+        let blocks = u32::from_le_bytes(pvd[80..84].try_into().unwrap());
+        let size = u16::from_le_bytes(pvd[128..130].try_into().unwrap());
+        return Some(IsoImage { len: u64::from(blocks) * u64::from(size), gpt: None });
+    };
+    // The entries: where, how many and how long. The backup header follows its own copy of them, right after the last
+    // partition.
+    let (count, size) = (h[80..84].try_into().unwrap(), h[84..88].try_into().unwrap());
+    let (count, size) = (u32::from_le_bytes(count).min(1024) as usize, u32::from_le_bytes(size) as usize);
+    let entries = if size == 128 { read_at(dev, u64_at(&h, 72).checked_mul(SECTOR)?, count * size) } else { None };
+    let end = entries.iter().flat_map(|e| e.as_chunks::<128>().0).map(|e| u64_at(e, 40)).max().unwrap_or(0);
+    let near = end.checked_mul(SECTOR).and_then(|at| read_at_most(dev, at, 1024 * 512)).unwrap_or_default();
+    for (n, b) in near.as_chunks::<512>().0.iter().enumerate() {
+        let lba = end + n as u64;
+        // A backup names its own place and the primary header in sector 1, and has the same disk GUID.
+        if &b[..8] != b"EFI PART" || u64_at(b, 24) != lba || u64_at(b, 32) != 1 || b[56..72] != h[56..72] {
+            continue;
+        }
+        let len = (lba + 1).checked_mul(SECTOR)?;
+        if u64_at(&h, 32) == lba {
+            return Some(IsoImage { len, gpt: None });
+        }
+        let mut gpt: [u8; 512] = h.try_into().expect("512 bytes");
+        gpt[32..40].copy_from_slice(&lba.to_le_bytes());
+        gpt[48..56].copy_from_slice(&b[48..56]);
+        gpt[16..20].fill(0);
+        let crc = crc32(&gpt[..92]);
+        gpt[16..20].copy_from_slice(&crc.to_le_bytes());
+        return Some(IsoImage { len, gpt: Some(gpt) });
+    }
+    Some(IsoImage { len: u64_at(&h, 32).checked_add(1)?.checked_mul(SECTOR)?, gpt: None })
+}
+
+/// The CRC-32 of GPT headers (that of zlib).
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |crc, &b| {
+        (0..8).fold(crc ^ u32::from(b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 })
+    })
+}
+
+/// sha256 of the ISO file that was written to `dev`.
+fn iso_sha256(dev: &Path, iso: &IsoImage) -> std::io::Result<String> {
     let mut f = File::open(dev)?;
-    f.seek(SeekFrom::Start(0))?;
     let mut h = Sha256::new();
-    let mut left = len;
+    let mut left = iso.len;
     let mut buf = vec![0u8; 1 << 20];
     while left > 0 {
-        let n = (left as usize).min(buf.len());
+        let n = left.min(buf.len() as u64) as usize;
         f.read_exact(&mut buf[..n])?;
+        if left == iso.len
+            && n >= 1024
+            && let Some(gpt) = &iso.gpt
+        {
+            buf[512..1024].copy_from_slice(gpt);
+        }
         h.update(&buf[..n]);
         left -= n as u64;
     }
@@ -227,12 +286,8 @@ fn partition_dev(disk: &str) -> Option<PathBuf> {
     Path::new("/sys/block").join(disk).join(&p).exists().then(|| Path::new("/dev").join(p))
 }
 
-/// Where a KEYSTORE USB's LUKS header is: the first partition, or the whole disk on a stick of the old layout.
+/// Where a KEYSTORE USB's LUKS header is: the first partition.
 fn luks_dev(disk: &str) -> Option<PathBuf> {
-    let whole = Path::new("/dev").join(disk);
-    if luks_label(&whole).is_some() {
-        return Some(whole);
-    }
     partition_dev(disk).filter(|p| luks_label(p).is_some())
 }
 
@@ -332,6 +387,13 @@ fn dev(disk: &Disk) -> String {
     format!("/dev/{}", disk.name)
 }
 
+/// Whether an ext4 file system was cut off and has to replay its journal: until then its files can be older than what was
+/// written and synced. `sb` is its superblock.
+fn needs_recovery(sb: &[u8]) -> bool {
+    const INCOMPAT_RECOVER: u32 = 4;
+    u32::from_le_bytes(sb[0x60..0x64].try_into().expect("4 bytes")) & INCOMPAT_RECOVER != 0
+}
+
 impl Linux {
     fn close_keystore(&self) -> Result<(), String> {
         umount(KEYSTORE_DIR)?;
@@ -390,11 +452,9 @@ impl Host for Linux {
             None => Err("boot medium not found (removed, or not a pqkeygen ISO)".to_string()),
             Some(name) => {
                 let d = Path::new("/dev").join(name);
-                match iso_length(&d) {
+                match iso_image(&d) {
                     None => Err(format!("{name}: no ISO image length")),
-                    Some(len) => {
-                        sha256_prefix(&d, len).map(|h| (h, len, name.clone())).map_err(|e| format!("{name}: {e}"))
-                    }
+                    Some(i) => iso_sha256(&d, &i).map(|h| (h, i.len, name.clone())).map_err(|e| format!("{name}: {e}")),
                 }
             }
         };
@@ -484,7 +544,19 @@ impl Host for Linux {
         run("cryptsetup", &args, Some(passphrase.as_bytes()))
             .map_err(|e| if e.contains("No key available") { "wrong passphrase".to_string() } else { e })?;
         let mapped = format!("/dev/mapper/{KEYSTORE_MAP}");
-        mount(&mapped, KEYSTORE_DIR, "ext4", read_only, if read_only { "noload" } else { "" })?;
+        let mut options = "";
+        if read_only {
+            let sb = read_at(Path::new(&mapped), 1024, 1024).ok_or_else(|| format!("{}: no superblock", disk.name))?;
+            if needs_recovery(&sb) {
+                // The stick was pulled or lost power. The newest used leaves can be in the journal only, so the kernel
+                // replays it, which writes to the stick. The mount is read-only all the same.
+                run("cryptsetup", &["close", KEYSTORE_MAP], None)?;
+                run("cryptsetup", &["open", "--key-file", "-", d.as_ref(), KEYSTORE_MAP], Some(passphrase.as_bytes()))?;
+            } else {
+                options = "noload";
+            }
+        }
+        mount(&mapped, KEYSTORE_DIR, "ext4", read_only, options)?;
         Ok(PathBuf::from(KEYSTORE_DIR))
     }
 
@@ -495,6 +567,10 @@ impl Host for Linux {
         run("mkfs.vfat", &["-F", "32", "-n", PUBLIC_LABEL, &d], None)?;
         mount(&d, PUBLIC_DIR, "vfat", false, "utf8,quiet,umask=0022")?;
         Ok(PathBuf::from(PUBLIC_DIR))
+    }
+
+    fn close_public(&self) -> Result<(), String> {
+        umount(PUBLIC_DIR)
     }
 
     fn open_public(&self, disk: &Disk, read_only: bool) -> Result<PathBuf, String> {
@@ -598,19 +674,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iso_length_from_the_backup_gpt() {
+    fn a_cut_file_system_needs_its_journal() {
+        // s_feature_incompat of an ext4 file system: filetype, extents, 64bit, flex_bg, csum_seed; mounted, also recover.
+        let mut sb = [0u8; 1024];
+        sb[0x60..0x64].copy_from_slice(&0x22c2u32.to_le_bytes());
+        assert!(!needs_recovery(&sb));
+        sb[0x60..0x64].copy_from_slice(&0x22c6u32.to_le_bytes());
+        assert!(needs_recovery(&sb));
+    }
+
+    /// A small disk image as xorriso writes one: GPT, one partition, the backup at the end.
+    fn iso(sectors: u64) -> Vec<u8> {
+        let mut d = vec![0u8; sectors as usize * 512];
+        d.iter_mut().skip(40 * 512).step_by(7).for_each(|b| *b = 9);
+        let mut entries = [0u8; 4 * 128];
+        entries[32..40].copy_from_slice(&40u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&(sectors - 4).to_le_bytes());
+        for (at, my, other, table) in [(1, 1, sectors - 1, 2), (sectors - 1, sectors - 1, 1, sectors - 2)] {
+            d[table as usize * 512..][..512].copy_from_slice(&entries);
+            let h = &mut d[at as usize * 512..][..512];
+            h.fill(0);
+            h[..8].copy_from_slice(b"EFI PART");
+            h[12..16].copy_from_slice(&92u32.to_le_bytes());
+            for (i, v) in [(24, my), (32, other), (40, 3), (48, sectors - 3), (72, table)] {
+                h[i..i + 8].copy_from_slice(&u64::to_le_bytes(v));
+            }
+            h[56..72].fill(0x5a);
+            h[80..84].copy_from_slice(&4u32.to_le_bytes());
+            h[84..88].copy_from_slice(&128u32.to_le_bytes());
+            let crc = crc32(&h[..92]);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn the_hash_of_the_iso_on_a_stick() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         let f = std::env::temp_dir().join(format!("pqkeygen-iso-{}", std::process::id()));
-        let length = |alternate_lba: u64| {
+        let hash = |disk: &[u8]| {
+            std::fs::write(&f, disk).unwrap();
+            let i = iso_image(&f).unwrap();
+            (iso_sha256(&f, &i).unwrap(), i.len, i.gpt.is_some())
+        };
+        // Longer than the buffer of the hash.
+        let image = iso(3000);
+        let want = pqkeygen_core::output::sha256_hex(&image);
+        assert_eq!(hash(&image), (want.clone(), 3000 * 512, false));
+        // On a larger stick, as written.
+        let mut stick = image.clone();
+        stick.resize(5000 * 512, 0xee);
+        assert_eq!(hash(&stick), (want.clone(), 3000 * 512, false));
+        // The table was "repaired": a new backup at the end of the stick, and the header names it.
+        let (mut first, mut last) = (stick[512..1024].to_vec(), stick[2999 * 512..3000 * 512].to_vec());
+        for (h, at, v) in [(&mut first, 32, 4999u64), (&mut last, 24, 4999)] {
+            h[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            h[48..56].copy_from_slice(&4990u64.to_le_bytes());
+            h[16..20].fill(0);
+            let crc = crc32(&h[..92]);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+        }
+        stick[512..1024].copy_from_slice(&first);
+        stick[4999 * 512..].copy_from_slice(&last);
+        assert_eq!(hash(&stick), (want.clone(), 3000 * 512, true));
+        // Any other change shows.
+        for at in [100, 512 + 100, 1024 + 33, 45 * 512, 2999 * 512 + 100] {
+            let mut bad = stick.clone();
+            bad[at] ^= 1;
+            assert_ne!(hash(&bad).0, want, "byte {at}");
+        }
+        // No backup GPT near the last partition: the header's own word. Lengths past 2^64 are none.
+        let header = |alternate_lba: u64| {
             let mut disk = vec![0u8; 1024];
             disk[512..520].copy_from_slice(b"EFI PART");
             disk[544..552].copy_from_slice(&alternate_lba.to_le_bytes());
             std::fs::write(&f, &disk).unwrap();
-            iso_length(&f)
+            iso_image(&f).map(|i| i.len)
         };
-        assert_eq!(length(99), Some(51_200));
-        // Lengths past 2^64 once wrapped, so the self-check hashed another length than the header names.
-        assert_eq!(length(1 << 55), None);
-        assert_eq!(length(u64::MAX), None);
+        assert_eq!((header(99), header(1 << 55), header(u64::MAX)), (Some(51_200), None, None));
         std::fs::remove_file(&f).unwrap();
     }
 

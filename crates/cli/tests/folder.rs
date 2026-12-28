@@ -252,7 +252,7 @@ fn a_kill_at_any_step_then_resume() {
             assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{what}");
             let cut = u32::from(second);
             let time = std::fs::read(d.out().join("manifest.json.writing")).unwrap();
-            let time = serde_json::from_slice::<serde_json::Value>(&time).unwrap()["time"].as_u64().unwrap();
+            let time = serde_json::from_slice::<serde_json::Value>(&time).unwrap()[0]["time"].as_u64().unwrap();
             let listed = step == "manifest renamed";
             assert_eq!(d.entry(cut).is_some(), listed, "{what}");
             if !listed {
@@ -455,16 +455,24 @@ fn a_damaged_or_lost_manifest_stops_everything() {
         refused(&d, &mut d.generate("5"), why);
         refused(&d, d.register(0).arg("--no-history"), why);
     };
-    let wrong_version = good.replacen("\"manifest_version\": 2", "\"manifest_version\": 3", 1);
-    for bad in ["", "{}", &good[..good.len() / 2], &wrong_version] {
+    for bad in ["", "{}", &good[..good.len() / 2]] {
         std::fs::write(&file, bad).unwrap();
         refuse_all("manifest.json is damaged");
+    }
+    // Of an older and of a newer version, whatever else is in it.
+    for v in [2, 4] {
+        let other = good.replacen("\"manifest_version\": 3", &format!("\"manifest_version\": {v}"), 1);
+        assert_ne!(other, good);
+        for text in [other.as_str(), &format!("{{\"manifest_version\": {v}, \"keys\": {{}}}}")] {
+            std::fs::write(&file, text).unwrap();
+            refuse_all(&format!("manifest_version {v}, and this pqkeygen reads only 3"));
+        }
     }
     std::fs::remove_file(&file).unwrap();
     refuse_all("manifest.json is missing, but validator_keys has key files");
     // A note of a cut run explains the files of its key only.
     let time = serde_json::from_str::<serde_json::Value>(&good).unwrap()["keys"][0]["time"].clone();
-    let note = serde_json::json!({ "path": path(0).to_string(), "time": time }).to_string();
+    let note = serde_json::json!([{ "path": path(0).to_string(), "time": time }]).to_string();
     std::fs::write(d.out().join("manifest.json.writing"), &note).unwrap();
     refuse_all("manifest.json is missing");
     // Alone, the key is built again, and it keeps its used leaves.
@@ -617,6 +625,22 @@ fn a_cut_key_keeps_the_history_that_waited() {
     ok(&mut d.generate("0"));
     d.check(&[0]);
     assert_eq!((d.entry(0).unwrap().pubkey, d.history(0)), (k.pubkey, vec![(7, 7)]));
+}
+
+/// Two keys that were cut, one after the other: both can be finished.
+#[test]
+fn a_cut_key_resumes_after_another_key() {
+    let d = Dir::new("two-cut");
+    for (n, step) in [("0", "vrfcache"), ("1", "nodes")] {
+        let o = run(d.generate(n).env("PQKEYGEN_ALLOW_TEST_SEEDS", "1").env("PQKEYGEN_KILL_AT", step));
+        assert_eq!(o.status.signal(), Some(libc::SIGKILL));
+        next_second();
+    }
+    ok(&mut d.generate("2"));
+    ok(&mut d.generate("0"));
+    ok(&mut d.generate("1"));
+    d.check(&[0, 1, 2]);
+    assert!(!d.out().join("manifest.json.writing").exists());
 }
 
 /// A key of another size is another key, so it is not "done already". Neither do two passphrase options go together.
@@ -814,22 +838,4 @@ fn a_key_takes_over_the_history_that_waits_for_it() {
     assert_eq!(d.history_file(0), d.out().join(file));
     assert_eq!(std::fs::read(d.history_file(0)).unwrap(), bytes);
     assert_eq!(d.history(0).len(), 1);
-}
-
-#[test]
-fn the_old_structure_is_refused() {
-    for keys in ["", "keys"] {
-        let d = Dir::new(&format!("old{keys}"));
-        let old = d.out().join(keys).join("m_5326_3600_31337_0_0");
-        std::fs::create_dir_all(&old).unwrap();
-        for f in ["keystore.json", "signing_protection.json", "manifest.json", "xmss.cache"] {
-            std::fs::write(old.join(f), "old").unwrap();
-        }
-        std::fs::create_dir_all(d.keys()).unwrap(); // for the snapshot
-        refused(&d, &mut d.generate("0"), "is a key folder of an older pqkeygen");
-        refused(&d, d.generate("3").arg("--force"), "is a key folder of an older pqkeygen");
-        refused(&d, d.register(0).arg("--no-history"), "is a key folder of an older pqkeygen");
-        assert_eq!(std::fs::read(old.join("signing_protection.json")).unwrap(), b"old");
-        assert_eq!(std::fs::read_dir(&old).unwrap().count(), 4);
-    }
 }

@@ -212,6 +212,19 @@ fn refuses_unsafe_invocations() {
     });
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a terminal"));
+    // Mainnet needs a yes, or the flag.
+    let (m, p) = secrets(&dir);
+    let mainnet = |flag: &[&str]| {
+        let mut c = Command::new(bin());
+        c.args(["generate", "--network", "mainnet", "--validators", "0", "--mnemonic-file"]).arg(&m);
+        c.arg("--passphrase-file").arg(&p).args(["--backend", "none", "--out"]).arg(dir.join("o")).args(flag);
+        c.stdin(Stdio::null());
+        String::from_utf8_lossy(&run(c).stderr).into_owned()
+    };
+    assert!(mainnet(&[]).contains("Pass --i-accept-mainnet"));
+    let text = mainnet(&["--i-accept-mainnet"]);
+    assert!(text.contains("not for mainnet") && !text.contains("Pass --i-accept-mainnet"), "{text}");
+    assert!(!dir.join("o").exists());
     // A secret as a flag does not exist.
     let out = run({
         let mut c = Command::new(bin());
@@ -577,6 +590,50 @@ fn a_single_pass_asks_yes_or_no_on_a_terminal() {
     let text = String::from_utf8_lossy(&two.stdout);
     assert!(two.status.success() && !text.contains("Type yes"), "{text}");
     assert!(text.contains(NO_ECC), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The live view needs a terminal. Everything else gets the log lines, without escape codes.
+#[test]
+fn progress_view_on_a_terminal_only() {
+    let dir = tmp("progress");
+    let cmd = |out: &str, term: &str, extra: &[&str]| {
+        let mut c = generate(&dir.join(out), "cpu", 12, "0..2", extra);
+        c.env("TERM", term);
+        c
+    };
+    for d in ["pipe", "plain", "dumb", "live"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    // The log from the first key on, without the numbers and the directory.
+    let log = |bytes: &[u8], d: &str| -> Vec<String> {
+        let text = String::from_utf8_lossy(bytes).replace('\r', "").replace(&format!("/{d}/"), "/");
+        assert!(!text.contains('\x1b'), "{text}");
+        text[text.find("m/5326/").unwrap()..]
+            .lines()
+            .map(|l| l.replace(|c: char| c.is_ascii_digit() || c == ' ', ""))
+            .collect()
+    };
+    let pipe = log(&run(cmd("pipe", "linux", &[])).stderr, "pipe");
+    assert!(pipe.iter().any(|l| l.contains("unitsaccepted,chunkbuild")), "{pipe:?}");
+
+    let Some(plain) = on_terminal(&cmd("plain", "linux", &["--plain-progress"]), "") else {
+        eprintln!("SKIP: no util-linux script here (or not Linux)");
+        return;
+    };
+    assert_eq!(log(&plain.stdout, "plain"), pipe);
+    assert_eq!(log(&on_terminal(&cmd("dumb", "dumb", &[]), "").unwrap().stdout, "dumb"), pipe);
+
+    let live = on_terminal(&cmd("live", "linux", &[]), "").unwrap();
+    let text = String::from_utf8_lossy(&live.stdout);
+    assert!(live.status.success(), "{text}");
+    assert!(text.contains("key 1 of 2") && text.contains("key 2 of 2"), "{text}");
+    assert!(!text.contains("units accepted"), "{text}");
+    for a in [0, 1] {
+        assert!(text.contains(&format!("pubkey {} vrf_root", check_account(&dir.join("live/out"), 12, a).pubkey)));
+    }
+    let (view, end) = text.rsplit_once("\x1b[J").unwrap();
+    assert!(view.contains("index 1   OK") && end.contains("done: 2 built, 0 skipped"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

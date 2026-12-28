@@ -72,10 +72,17 @@ fn list_file(dir: &Path, data: Value) -> PathBuf {
 
 /// `generate` of a pruned b = 12 bundle for accounts 0 and 1 in `dir/out`, with no keystore.
 fn generate_with(dir: &Path, extra: &[&str]) -> Output {
+    let file = network_file(dir);
+    let o = run(generate_cmd(dir, &["--network-file", file.to_str().unwrap()], extra));
+    assert!(o.status.success(), "{}", stderr(&o));
+    o
+}
+
+fn generate_cmd(dir: &Path, network: &[&str], extra: &[&str]) -> Command {
     let m = private(&dir.join("mnemonic.txt"), &format!("{MNEMONIC}\n"));
     let mut c = Command::new(bin());
-    c.args(["generate", "--network-file"])
-        .arg(network_file(dir))
+    c.arg("generate")
+        .args(network)
         .args(["--validators", "0..2", "--b", "12", "--pruned"])
         .args(["--no-keystore", "--allow-network", "--no-passphrase", "--i-accept-single-pass", "--mnemonic-file"])
         .arg(m)
@@ -84,9 +91,7 @@ fn generate_with(dir: &Path, extra: &[&str]) -> Output {
         .arg("--checkpoint-dir")
         .arg(dir.join("ckpt"))
         .args(extra);
-    let o = run(c);
-    assert!(o.status.success(), "{}", stderr(&o));
-    o
+    c
 }
 
 /// The entry of a finished key.
@@ -99,7 +104,7 @@ fn sp(out: &Path, account: u32) -> PathBuf {
     out.join(KEYS_DIR).join(entry(out, account).names().signing_protection())
 }
 
-/// Takes the EIP-8559 files away and out of the manifest, as an older pqkeygen left a chain it did not know.
+/// Takes the EIP-8559 files away and out of the manifest, as in a directory where nobody has them any more.
 fn forget_histories(out: &Path) {
     let mut m = output::read_manifest(out).unwrap();
     for e in &mut m.keys {
@@ -705,7 +710,7 @@ fn full32_out(dir: &Path, to: &Path) -> PathBuf {
     m["xmss_cache"] = Value::Null;
     m["mnemonic_language"] = "none".into(); // missing in the oldest manifests
     m["time"] = m["created_unix"].clone();
-    let doc = serde_json::json!({ "manifest_version": 2, "tool": "pqkeygen", "keys": [m] });
+    let doc = serde_json::json!({ "manifest_version": output::MANIFEST_VERSION, "tool": "pqkeygen", "keys": [m] });
     std::fs::write(to.join("manifest.json"), doc.to_string()).unwrap();
     to.to_path_buf()
 }
@@ -829,4 +834,44 @@ fn ethstaker_reads_the_same_list() {
         assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stdout));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The note of a second copy is in the manifest, so the command line refuses the key in a directory that no station has
+/// seen, from a keystore and from the mnemonic.
+#[test]
+fn a_second_copy_is_refused() {
+    let dir = tmp("second-copy");
+    generate_with(&dir, &[]);
+    let out = dir.join("out");
+    let older = output::OlderKey { folder: "pqkeygen-older-1798300000".into(), time: 1798300000 };
+    output::note_second_copies(&out, &[(path(1), older)]).unwrap();
+    // The key with the same index on another chain is another key.
+    let o = run(generate_cmd(&dir, &["--network", "hoodi"], &[]));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let other = KeyPath::validator(560048, 0).unwrap();
+    let older = output::OlderKey { folder: "pqkeygen-hoodi-7".into(), time: 7 };
+    output::note_second_copies(&out, &[(other, older)]).unwrap();
+    assert!(!out.join("run-record.json").exists());
+    let before = history(&sp(&out, 1), &entry(&out, 1).pubkey);
+    let mnemonic = from_mnemonic(&dir);
+    for extra in [mnemonic.iter().map(String::as_str).collect(), vec![]] {
+        let o = run(register_cmd(&dir, &out, &extra));
+        assert!(!o.status.success());
+        assert!(
+            stderr(&o).contains("index 1: this key is a second copy of the one in pqkeygen-older"),
+            "{}",
+            stderr(&o)
+        );
+        assert!(stderr(&o).contains("Nothing was signed"), "{}", stderr(&o));
+    }
+    assert_eq!(history(&sp(&out, 1), &entry(&out, 1).pubkey), before);
+    // generate names it too, and the other key registers.
+    assert!(
+        stderr(&generate_with(&dir, &[]))
+            .contains("WARNING: m/5326/3600/31337/0/1 is a second copy of the key in pqkeygen-older")
+    );
+    let list = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    let o = run(register_list(&dir, &out, list, &mnemonic.iter().map(String::as_str).collect::<Vec<_>>()));
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(registrations(&out).len(), 1);
 }

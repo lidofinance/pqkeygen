@@ -3,7 +3,7 @@
 
 usage: notices.py VARIANT MANIFEST ROOT BOOT BINDIR SOURCES OUT
 
-  VARIANT   cpu or nvidia
+  VARIANT   cpu, nvidia or vulkan
   MANIFEST  mkosi's package list of ROOT
   ROOT      the system the ISO boots
   BOOT      the packages of the boot loaders, which are on the ISO outside ROOT: a directory with usr/share/doc

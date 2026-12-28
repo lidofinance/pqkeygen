@@ -14,7 +14,7 @@ use super::state::State;
 use super::stick::{self, Contents, FOLDER, LIST_FILE, NETWORK_FILE, Run};
 use super::{CANCEL, Next, Opened, Station, Want, grouped, of_this_run, read_manifest, write_synced};
 use crate::kill_point;
-use crate::register::{self, Job, Old, REG_DIR};
+use crate::register::{self, Job, Old, OldFile, REG_DIR};
 
 /// What a stick from an online computer brought.
 #[derive(Default)]
@@ -53,10 +53,35 @@ pub struct Public {
     pub dir: PathBuf,
 }
 
-/// Validators on one page of the list.
+/// Validators on one page of the list, at most.
 const PAGE: usize = 20;
+/// Rows of the screen that a page leaves to the lines around it: its header, the next question, and one that wraps.
+const AROUND: usize = 5;
 /// Bytes for one registration, with the older copies of the file that grow with it.
 const REGISTRATION_BYTES: u64 = 64 << 10;
+
+/// Splits `entries` into pages that fit on a screen of this size, since the console cannot scroll back. An entry with a
+/// change takes several rows. A size of 0 is unknown: 25 rows of 80 columns.
+fn pages(entries: Vec<String>, (rows, columns): (u16, u16)) -> Vec<Vec<String>> {
+    let or = |n: u16, other: usize| if n == 0 { other } else { usize::from(n) };
+    let (rows, columns) = (or(rows, 25), or(columns, 80));
+    let mut pages: Vec<Vec<String>> = Vec::new();
+    let mut used = 0;
+    for e in entries {
+        let need: usize = e.lines().map(|l| l.len().div_ceil(columns).max(1)).sum();
+        match pages.last_mut() {
+            Some(page) if page.len() < PAGE && used + need + AROUND <= rows => {
+                used += need;
+                page.push(e);
+            }
+            _ => {
+                used = need;
+                pages.push(vec![e]);
+            }
+        }
+    }
+    pages
+}
 
 /// Writes the registration files of the KEYSTORE USB to the station's folder on the PUBLIC USB, each under another name
 /// first, and reads them back. A file that is there already and is the same stays.
@@ -92,25 +117,48 @@ pub fn all_read(unread: &[(String, String)]) -> Result<(), String> {
     }
 }
 
+/// The indices of `accounts` whose keys in `runs` come from this BIP-39 seed. It skips a folder that cannot be read.
+pub fn used_before<'a>(
+    runs: impl Iterator<Item = &'a Run>,
+    chain_id: u32,
+    accounts: &[u32],
+    seed: &[u8],
+) -> Result<Vec<u32>, String> {
+    let mut used = Vec::new();
+    for k in runs.filter_map(|r| r.keys.as_ref().ok()).flatten() {
+        if k.chain_id != chain_id || k.role != 0 || !accounts.contains(&k.account) {
+            continue;
+        }
+        let path = k.key_path().map_err(|e| e.to_string())?;
+        let p = output::public_param(seed, &path, k.b).map_err(|e| e.to_string())?;
+        if k.pubkey.starts_with(&hex::encode(&p)) {
+            used.push(k.account);
+        }
+    }
+    used.sort_unstable();
+    used.dedup();
+    Ok(used)
+}
+
+/// Fails if the folder of a run cannot be read.
+pub fn readable(run: &Run) -> Result<(), String> {
+    let e = run.keys.as_ref().err();
+    let text =
+        |e| format!("{} on the stick cannot be read: {e}. It may say which indices this mnemonic has used", run.folder);
+    e.map_or(Ok(()), |e| Err(text(e)))
+}
+
 /// Fails if a key of `runs` has one of the indices and comes from this BIP-39 seed. Its used-leaf file is on another
 /// stick, and a second file for the same key would not know those leaves.
-pub fn check_older(runs: &[Run], chain_id: u32, accounts: &[u32], seed: &[u8]) -> Result<(), String> {
+pub fn check_older<'a>(
+    runs: impl Iterator<Item = &'a Run>,
+    chain_id: u32,
+    accounts: &[u32],
+    seed: &[u8],
+) -> Result<(), String> {
     for run in runs {
-        let keys = run.keys.as_ref().map_err(|e| {
-            format!(
-                "{} on the stick cannot be read: {e}. It may say which indices this mnemonic has used. Repair or move \
-                 that folder, or use another stick",
-                run.folder
-            )
-        })?;
-        let mut used = Vec::new();
-        for k in keys.iter().filter(|k| k.chain_id == chain_id && k.role == 0 && accounts.contains(&k.account)) {
-            let path = k.key_path().map_err(|e| e.to_string())?;
-            let p = output::public_param(seed, &path, k.b).map_err(|e| e.to_string())?;
-            if k.pubkey.starts_with(&hex::encode(&p)) {
-                used.push(k.account);
-            }
-        }
+        readable(run)?;
+        let used = used_before(std::iter::once(run), chain_id, accounts, seed)?;
         if !used.is_empty() {
             return Err(format!(
                 "this mnemonic has already made the keys with index {} (folder {}). They may have used one-time leaves \
@@ -126,25 +174,22 @@ pub fn check_older(runs: &[Run], chain_id: u32, accounts: &[u32], seed: &[u8]) -
 impl Station<'_> {
     /// A question with no default.
     pub fn yes_or_no(&self, question: &str) -> Result<bool, String> {
-        loop {
-            match self.ask(&format!("{question} [y/n]: "))?.as_str() {
-                "y" | "yes" => return Ok(true),
-                "n" | "no" => return Ok(false),
-                "m" => return Err(CANCEL.into()),
-                _ => {}
-            }
-        }
+        Ok(self.ask_or_menu(&format!("{question} [y/n]"))? == "y")
     }
 
     /// Reads the stick from the online computer, read-only, before any secret is typed and with no other stick open.
-    pub fn bring(&self) -> Result<Brought, String> {
+    /// `needs` goes above the question.
+    pub fn bring(&self, needs: &str) -> Result<Brought, String> {
         loop {
             self.screen("files from your online computer");
+            if !needs.is_empty() {
+                self.say(&format!("{needs}\n"));
+            }
             self.say("A USB stick can bring these files, in its top folder:");
             self.say(&format!("  {LIST_FILE} or a deposit_data file   the validators"));
             self.say(&format!("  {NETWORK_FILE}                             a network that is not built in"));
             self.say("The station only reads this stick. It can be your PUBLIC stick.\n");
-            if self.ask("[y] the stick is in, read it   [Enter] go on without: ")? != "y" {
+            if self.ask_or_menu("[y] the stick is in, read it   [Enter] go on without")? != "y" {
                 return Ok(Brought::default());
             }
             match self.read_stick() {
@@ -153,7 +198,7 @@ impl Station<'_> {
                 Err(e) if e == CANCEL || e.starts_with("terminal:") => return Err(e),
                 Err(e) => {
                     self.say(&format!("\nThe station cannot use these files: {e}."));
-                    self.ask("[Enter] try again: ")?;
+                    self.ask_or_menu("[Enter] try again")?;
                 }
             }
         }
@@ -162,9 +207,13 @@ impl Station<'_> {
     fn read_stick(&self) -> Result<Option<Brought>, String> {
         let d = self.pick_disk("", &|_| None, &self.disk_names())?;
         let root = self.host.open_public(&d, true)?;
-        let read = stick::read(&root);
+        // The same stick can be read again after a change.
+        self.export_room.set(stick::MAX_EXPORTS);
+        let read = stick::read(&root, &self.export_room);
         self.host.close_all()?;
-        let Contents { network, mut lists, exports, unread, runs } = read?;
+        let c = read?;
+        let not_used = c.not_used();
+        let Contents { network, mut lists, exports, unread, runs, .. } = c;
         let file = if lists.first().is_some_and(|l| l.0 == LIST_FILE) {
             Some(lists.remove(0))
         } else if lists.is_empty() {
@@ -175,9 +224,17 @@ impl Station<'_> {
                 let kind = if f.is_deposit_file() { "deposit file" } else { "validators" };
                 self.say(&format!("  {}  {name}  ({kind}, {} entries)", i + 1, f.count()));
             }
-            let n = self.ask("Number of the file to use ([Enter] none): ")?;
-            let i = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&i| i < lists.len());
-            i.map(|i| lists.remove(i))
+            loop {
+                let n = self.value_or_menu("Number of the file to use, [Enter] for none")?;
+                if n.is_empty() {
+                    break None;
+                }
+                let i = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&i| i < lists.len());
+                if let Some(i) = i {
+                    break Some(lists.remove(i));
+                }
+                self.say("There is no file with that number.");
+            }
         };
         let network = match (network, &file) {
             (Some(n), Some((name, f))) => {
@@ -222,10 +279,11 @@ impl Station<'_> {
         for (name, why) in &unread {
             self.say(&format!("NOT READ     {name}: {why}"));
         }
+        not_used.iter().for_each(|l| self.say(l));
         if !runs.is_empty() {
             self.say(&format!("Earlier runs {} folders {FOLDER}*", runs.len()));
         }
-        if self.ask("\n[Enter] use this   [n] no, read a stick again: ")? == "n" {
+        if self.ask_or_menu("\n[Enter] use this   [n] no, read a stick again")? == "n" {
             return Ok(None);
         }
         Ok(Some(Brought { stick: id(&d), network, file, exports, unread, runs, in_signer: false }))
@@ -233,35 +291,41 @@ impl Station<'_> {
 
     /// The PUBLIC USB for the run `state`, with `need` free bytes. A FAT32 or exFAT stick is used as it is: the station
     /// writes to its own folder only. It erases a stick only if that is not possible or the operator asks for it.
-    /// `older` checks the folders of earlier runs on the stick.
+    /// `older` checks the folders of earlier runs on the stick, also if the stick has no room: what it shows counts.
     pub fn public_usb(
         &self,
         keystore: &Disk,
         state: &State,
         need: u64,
         brought: &Brought,
-        older: &dyn Fn(&[Run]) -> Result<(), String>,
+        older: &dyn Fn(&FsPath) -> Result<(), String>,
     ) -> Result<Public, String> {
         self.screen("PUBLIC USB");
+        // A mounted stick is not in the list, and it would look new after it is closed.
+        self.host.close_public()?;
         let before = self.disk_names();
         self.say("Insert the PUBLIC USB stick. It gets the public keys, the caches and the registrations, no secrets.");
         self.say("A FAT32 or exFAT stick is used as it is. Leave the KEYSTORE USB in.");
-        self.ask("[Enter] when it is in: ")?;
+        self.ask_or_menu("[Enter] when it is in")?;
         loop {
+            // The stick of the last round is still mounted, and a mounted disk is not in the list.
+            self.host.close_public()?;
             let hide = |d: &Disk| if d.name == keystore.name { Some("") } else { never_erased(d) };
             let d = self.pick_disk("PUBLIC", &hide, &before)?;
             let as_it_is = match &d.fs {
-                Some(fs) if fs.kind.usable() => {
-                    let opened = self.host.open_public(&d, false);
-                    opened.and_then(|root| self.fits(&root, state, need).map(|(found, free)| (root, found, free)))
-                }
+                Some(fs) if fs.kind.usable() => match self.host.open_public(&d, false) {
+                    Ok(root) => {
+                        older(&root)?;
+                        self.fits(&root, state, need).map(|(found, free)| (root, found, free))
+                    }
+                    Err(e) => Err(e),
+                },
                 Some(fs) => Err(format!("it has {}", fs.kind.name())),
                 None => Err("it has no FAT32 or exFAT file system".into()),
             };
             let answer = match as_it_is {
                 Ok((root, found, free)) => {
                     let folder = state.folder();
-                    older(&stick::read_runs(&root)?)?;
                     let fs = d.fs.as_ref().expect("usable").kind.name();
                     self.say(&format!("\n{} is {fs} with {} free.", d.name, human_bytes(free)));
                     self.say(&if found {
@@ -269,7 +333,7 @@ impl Station<'_> {
                     } else {
                         format!("The station adds the folder {folder}. The other files stay as they are.")
                     });
-                    let a = self.ask("[Enter] use it   [f] erase and format it   [o] another stick   [m] menu: ")?;
+                    let a = self.ask_or_menu("[Enter] use it   [f] erase and format it   [o] another stick")?;
                     if a.is_empty() {
                         let dir = root.join(folder);
                         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -279,15 +343,19 @@ impl Station<'_> {
                 }
                 Err(why) => {
                     self.say(&format!("\n{} cannot be used as it is: {why}.", d.name));
-                    self.ask("[o] another stick   [f] erase and format this one   [m] menu: ")?
+                    self.ask_or_menu("[o] another stick   [f] erase and format this one")?
                 }
             };
-            match answer.as_str() {
-                "m" => return Err(CANCEL.into()),
+            match answer {
                 "f" if brought.is_stick(&d) || (state.list_stick.is_some() && state.list_stick == id(&d)) => {
                     self.say("The validators came from this stick, so the station does not erase it.");
                 }
                 "f" => {
+                    if let Some(why) = self.has_registrations(&d) {
+                        self.say(&format!("The station does not erase {}: {why}.", d.name));
+                        self.say("They can be the only list of leaves that those keys have used. Take another stick.");
+                        continue;
+                    }
                     self.confirm_erase(&d)?;
                     self.still_there(&d)?;
                     let root = self.host.format_public(&d)?;
@@ -298,6 +366,7 @@ impl Station<'_> {
                     let dir = root.join(state.folder());
                     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                     self.say(&format!("PUBLIC USB ready: {} (FAT32, label {}).", d.name, super::PUBLIC_LABEL));
+                    self.note.set(format!("PUBLIC USB ready: {}.", d.name));
                     return Ok(Public { root, dir });
                 }
                 _ => {}
@@ -340,9 +409,8 @@ impl Station<'_> {
         let saved = network::rules().iter().position(|r| Some(r.0) == state.registration_contract.as_deref());
         let default = saved.map_or(String::new(), |i| format!(" [{}]", i + 1));
         loop {
-            let a = self.ask(&format!("Number{default} ([m] menu): "))?;
+            let a = self.value_or_menu(&format!("Number{default}"))?;
             let pick = match a.as_str() {
-                "m" => return Err(CANCEL.into()),
                 "" => saved,
                 n => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
             };
@@ -361,17 +429,20 @@ impl Station<'_> {
     }
 
     /// From the last screen of a run: the sticks are open and the list came at the start. `None`: there is no list, so
-    /// the operator has to bring one through the menu.
+    /// the operator has to bring one through the menu. `new` keys come from a mnemonic that the station made just
+    /// now, so no signer can have them.
     pub(super) fn register_after_build(
         &self,
         ks: Opened,
         public: &Public,
         state: &mut State,
         password: &str,
+        new: bool,
     ) -> Result<Next, String> {
-        let list = state.list()?.ok_or("no list of validators")?;
+        let list =
+            list_to_sign(state, &read_manifest(&ks.root)?)?.ok_or("the list has no validator whose key may sign")?;
         self.screen("register keys");
-        if self.yes_or_no(IN_SIGNER)? {
+        if !new && self.yes_or_no(IN_SIGNER)? {
             return Err("put the signer's export on a stick and use 6 in the menu".into());
         }
         if state.had_exports {
@@ -388,7 +459,7 @@ impl Station<'_> {
 
     /// Menu 6.
     pub(super) fn register_menu(&self) -> Result<Next, String> {
-        let mut brought = self.bring()?;
+        let mut brought = self.bring("")?;
         self.screen("register keys");
         brought.in_signer = self.yes_or_no(IN_SIGNER)?;
         if brought.in_signer {
@@ -405,14 +476,19 @@ impl Station<'_> {
         let net = self.contract(&mut state, &ks.root)?;
         if !brought.in_signer {
             // An export of another chain is no reason to stop, if the keys are in no signer.
-            brought.exports.retain(|(_, e)| e.check_chain(&net.genesis_validators_root).is_ok());
+            brought.exports.retain(|(name, e)| {
+                let same = e.check_chain(&net.genesis_validators_root).is_ok();
+                if !same {
+                    self.say(&format!("\nWARNING: {name} was not used: it is for another chain than {}", net.name));
+                }
+                same
+            });
         }
-        if state.had_exports && brought.exports.is_empty() {
-            self.screen("register keys");
-            self.say("The stick at the start of this run had used-leaf files (EIP-8559). There is none now.");
-            self.say("A key that signs twice at one leaf can be forged.");
-            if !self.yes_or_no("Are you sure that no other tool or signer has used these keys?")? {
-                return Err("put that stick in, and use 6 again. Nothing was signed".into());
+        let manifest = read_manifest(&ks.root)?;
+        for (name, e) in &brought.exports {
+            let keys: Vec<String> = e.pubkeys().iter().map(|p| hex::encode(p)).collect();
+            if !manifest.keys.iter().any(|k| keys.contains(&k.pubkey)) {
+                self.say(&format!("\nWARNING: {name} was not used: it has none of these keys"));
             }
         }
         if let Some(n) = &brought.network
@@ -430,14 +506,12 @@ impl Station<'_> {
                 let first = self.number("First validator index", state.accounts[0])?;
                 f.list(&net, Some(first))?
             }
-            None => state
-                .list()?
+            None => list_to_sign(&state, &manifest)?
                 .ok_or(format!("no validators: put {LIST_FILE} or a deposit_data file on a stick and start again"))?,
         };
-        let manifest = read_manifest(&ks.root)?;
         let keystore = manifest.keys.iter().find_map(|k| k.keystore.as_ref()).ok_or("no finished keys on this USB")?;
         let password = self.keystore_password(Some(&ks.root.join(KEYS_DIR).join(keystore)), None)?;
-        let public = self.public_usb(&ks.disk, &state, registration_need(&list), &brought, &|_| Ok(()))?;
+        let public = self.public_usb(&ks.disk, &state, registration_need(&list), &brought, &readable_top)?;
         self.register_keys(ks, &public, &mut state, list, &brought, &password)
     }
 
@@ -483,6 +557,7 @@ impl Station<'_> {
         for (name, e) in exports {
             e.check_chain(&net.genesis_validators_root).map_err(|e| format!("{name}: {e}"))?;
         }
+        let mut unknown = Vec::new();
         for p in &plan {
             let pubkey = hex::decode_array::<40>(&entry(p.path.account).expect("checked").pubkey).expect("checked");
             let has = exports.iter().any(|(_, e)| e.pubkeys().contains(&pubkey));
@@ -492,6 +567,18 @@ impl Station<'_> {
                      are in no signer on their own",
                     p.path.account
                 ));
+            }
+            if !has && p.old.is_none() {
+                unknown.push(p.path.account);
+            }
+        }
+        if state.had_exports && !unknown.is_empty() {
+            self.screen("register keys");
+            self.say("The stick at the start of this run had used-leaf files (EIP-8559).");
+            self.say(&format!("There is none now for the keys with index {}.", output::ranges(&unknown)));
+            self.say("A key that signs twice at one leaf can be forged.");
+            if !self.yes_or_no("Are you sure that no other tool or signer has used these keys?")? {
+                return Err("put that stick in, and use 6 again. Nothing was signed".into());
             }
         }
 
@@ -507,25 +594,25 @@ impl Station<'_> {
             "\nCompare the contract and the value with the page of the network, and the list code with the one that",
         );
         self.say("validators-file printed.");
-        let pages = plan.len().div_ceil(PAGE);
-        for (n, page) in plan.chunks(PAGE).enumerate() {
-            if self.ask(&format!("[Enter] show the validators, page {} of {pages}   [m] menu: ", n + 1))? == "m" {
-                return Err(CANCEL.into());
-            }
-            self.say("\n index  validator (BLS)");
-            for p in page {
-                self.say(&register::lines(p, entry(p.path.account).map(|k| k.pubkey.as_str())));
-            }
+        let changes = plan.iter().filter(|p| !p.changes.is_empty()).count();
+        let changed = format!("{changes} of {} validators CHANGED", plan.len());
+        if changes > 0 {
+            self.say(&format!("\n{changed} since the list or the registration before."));
+            self.say("If you did not mean to change them, type m.");
         }
-        for page in register::kept(&job, &old, &list)?.chunks(PAGE) {
-            if self.ask("[Enter] show registrations from before, which the new file has too   [m] menu: ")? == "m" {
-                return Err(CANCEL.into());
-            }
+        let size = self.term.size();
+        let lines = plan.iter().map(|p| register::lines(p, entry(p.path.account).map(|k| k.pubkey.as_str())));
+        let list_pages = pages(lines.collect(), size);
+        for (n, page) in list_pages.iter().enumerate() {
+            self.ask_or_menu(&format!("[Enter] show the validators, page {} of {}", n + 1, list_pages.len()))?;
+            self.say("\n index  validator (BLS)");
             page.iter().for_each(|l| self.say(l));
         }
-        if plan.iter().any(|p| !p.changes.is_empty())
-            && self.ask("\nSome entries CHANGED, see above. Type CHANGE if that is right: ")? != "CHANGE"
-        {
+        for page in pages(register::kept(&job, &old, &list)?, size) {
+            self.ask_or_menu("[Enter] show registrations from before, which the new file has too")?;
+            page.iter().for_each(|l| self.say(l));
+        }
+        if changes > 0 && !self.confirmed(&format!("\n{changed}. Type CHANGE if that is right"), "CHANGE")? {
             return Err(CANCEL.into());
         }
         let to_sign = plan.iter().filter(|p| p.old.is_none()).count();
@@ -533,7 +620,7 @@ impl Station<'_> {
             0 => "All keys have signed before. Type yes to write their registrations".to_string(),
             n => format!("Type yes to sign for {n} validators"),
         };
-        if self.ask(&format!("\n{what}: "))? != "yes" {
+        if !self.confirmed(&format!("\n{what}"), "yes")? {
             return Err(CANCEL.into());
         }
         let need = registration_need(&list);
@@ -570,7 +657,8 @@ impl Station<'_> {
         for (path, pubkey) in &in_exports {
             register::take_over(&job, path, pubkey)?;
         }
-        if state.had_exports {
+        // Not while a key is without its records, or still to come in a run that was cut: it is asked about when it signs.
+        if state.had_exports && state.finished && in_exports.len() == manifest.keys.len() {
             state.had_exports = false;
             state.save(ks_root)?;
         }
@@ -587,9 +675,12 @@ impl Station<'_> {
         while let Err(e) = copy_registrations(ks_root, &other.as_ref().unwrap_or(public).dir) {
             self.say(&format!("\nWriting to the PUBLIC USB failed: {e}"));
             self.say("The registrations are safe on the KEYSTORE USB. Nothing has to be signed again.");
-            self.ask("[Enter] take another PUBLIC stick: ")?;
-            other = Some(self.public_usb(&ks.disk, state, need, brought, &|_| Ok(()))?);
+            // No `m` here. If the operator leaves in the next questions, he has to know what is missing.
+            self.on_stop.set(Some(NOT_COPIED));
+            self.choose("[Enter] take another PUBLIC stick")?;
+            other = Some(self.public_usb(&ks.disk, state, need, brought, &readable_top)?);
         }
+        self.on_stop.set(None);
         // An open lock file would keep the KEYSTORE USB from closing.
         drop(lock);
         let name = done.file.file_name().expect("a file").to_string_lossy();
@@ -608,6 +699,15 @@ impl Station<'_> {
         self.say("\nNext, on your online computer: pqkeygen check-registration, then send each calldata from the");
         self.say("validator's withdrawal address. If a call fails, send the same calldata again. Import the keys into");
         self.say("your signer after that, with the signing_protection files as they are now on the KEYSTORE USB.");
+        // Recovered keys have their caches in the folder of an earlier run.
+        let has_caches = |r: &Run| {
+            let keys = r.keys.as_deref().unwrap_or_default();
+            manifest.keys.iter().all(|m| keys.iter().any(|k| k.pubkey == m.pubkey))
+        };
+        if !stick::read_runs(&other.as_ref().unwrap_or(public).root)?.iter().any(has_caches) {
+            self.say("\nThis PUBLIC stick has the registrations but not the caches of these keys. They are on another one. Keep both:");
+            self.say("a restore needs the caches and every registration.");
+        }
         let what = match state.backups.iter().filter(|b| b.old).count() {
             0 => "make a backup",
             n => {
@@ -617,8 +717,11 @@ impl Station<'_> {
                 "update the backups"
             }
         };
-        let a = self.ask(&format!("\n[b] {what}   [Enter] eject the USB disks: "))?;
-        self.end(ks, a == "b")
+        let a = self.choose(&format!("\n[b] {what}   [Enter] eject the USB disks"))?;
+        let next = "\
+Next: check the registration file on your online computer, and send its calls.
+After that, import the keys into your signer.";
+        self.end(ks, a == "b", state, next)
     }
 }
 
@@ -630,7 +733,36 @@ fn are(n: usize) -> &'static str {
     if n == 1 { "is" } else { "are" }
 }
 
-const IN_SIGNER: &str = "Is any of the keys already in a validator client or signer?";
+/// A PUBLIC USB for registrations: the station has to be able to look for the caches after it has signed.
+fn readable_top(root: &FsPath) -> Result<(), String> {
+    stick::read_runs(root).map(|_| ())
+}
+
+/// The list in the run record, without the validators of second copies: those keys never sign.
+fn list_to_sign(state: &State, manifest: &Manifest) -> Result<Option<List>, String> {
+    let Some(list) = state.list()? else { return Ok(None) };
+    let copy =
+        |a: u32| manifest.second_copies().any(|(k, _)| (k.chain_id, k.role, k.account) == (state.chain_id, 0, a));
+    let links: Vec<_> = list.links().iter().filter(|l| !copy(l.index)).copied().collect();
+    if links.is_empty() { Ok(None) } else { List::new(state.chain_id, links).map(Some) }
+}
+
+/// For [`Station::other_sticks`].
+const ONE_MORE: &str = "\
+Is there one more PUBLIC stick with registrations of these keys, or a stick with
+the export (EIP-8559) of a signer that had them?";
+
+/// The keys have signed, and no PUBLIC stick has the registrations yet.
+pub(super) const NOT_COPIED: &str = "\
+The newest registration is only on the KEYSTORE stick. Before you do anything
+else, pick 6 in the menu: it copies the registration to a PUBLIC stick, and no
+key signs again. If the KEYSTORE stick is lost before that, a restore cannot
+know that the leaves are used.";
+
+/// Operators have the BLS keys of their validators in a signer, and take a shorter question for one about those.
+pub(super) const IN_SIGNER: &str = "\
+Did you import any of these post-quantum keys into a validator client or signer?
+The BLS keys of your validators do not count.";
 
 fn registration_need(list: &List) -> u64 {
     (1 << 20) + REGISTRATION_BYTES * list.links().len() as u64
@@ -708,17 +840,162 @@ pub fn registration_problems(ks_root: &FsPath, manifest: &Manifest, public: Opti
 pub struct Earlier {
     pub network: Network,
     pub keys: Vec<output::KeyEntry>,
-    /// The registrations of those keys, by file.
-    pub registrations: Vec<Vec<pqkeygen_core::register::Entry>>,
-    /// From a backup stick: the used-leaf files.
+    /// The registration files of those keys, oldest first.
+    pub registrations: Vec<OldFile>,
+    /// Used-leaf files of the keys: those of a backup stick, and the exports that [`Station::used_leaves`] took.
     pub histories: Vec<Interchange>,
+    /// What the top folder of the PUBLIC USB has that is or could be a signer's export, as in [`Brought`].
+    pub exports: Vec<(String, Interchange)>,
+    pub unread: Vec<(String, String)>,
+    /// The text of [`Contents::not_used`].
+    pub not_used: Vec<String>,
+}
+
+/// What the sticks besides the one with the keys bring, for [`Station::recover`] and [`Station::restore`].
+pub struct Others {
+    /// Those of the keys, oldest first, with the ones that were known before.
+    pub registrations: Vec<OldFile>,
+    /// As in [`Brought`]. The names say which stick.
+    pub exports: Vec<(String, Interchange)>,
+    pub unread: Vec<(String, String)>,
+}
+
+/// What the signers' exports on a stick say about the keys that a restore or a recover brings back.
+pub struct UsedLeaves {
+    pub exports: Vec<Interchange>,
+    /// A line for each file. Those that were not used start with WARNING.
+    pub notes: Vec<String>,
 }
 
 impl Station<'_> {
+    /// The exports of this chain with the leaves of `keys`, from the files in the top folder of `stick`. If a key was
+    /// `in_signer`, every file has to be readable and every key has to be in one, or the operator says that it was in no
+    /// signer. Nothing is left out without a word.
+    pub(super) fn used_leaves(
+        &self,
+        stick: &str,
+        exports: Vec<(String, Interchange)>,
+        unread: &[(String, String)],
+        keys: &[output::KeyEntry],
+        network: &Network,
+        in_signer: bool,
+    ) -> Result<UsedLeaves, String> {
+        let mut notes: Vec<String> =
+            unread.iter().map(|(name, why)| format!("WARNING: {name} was not read: {why}")).collect();
+        let mut used = Vec::new();
+        for (name, e) in exports {
+            let has = |k: &output::KeyEntry| e.pubkeys().iter().any(|p| hex::encode(p) == k.pubkey);
+            if e.check_chain(&network.genesis_validators_root).is_err() {
+                notes.push(format!("WARNING: {name} was not used: it is for another chain than {}", network.name));
+            } else if !keys.iter().any(has) {
+                notes.push(format!("WARNING: {name} was not used: it has none of these keys"));
+            } else {
+                notes.push(format!("The used leaves in {name} (EIP-8559) are taken over."));
+                used.push(e);
+            }
+        }
+        if in_signer {
+            all_read(unread)?;
+            let listed =
+                |m: &&output::KeyEntry| used.iter().any(|e| e.pubkeys().iter().any(|p| hex::encode(p) == m.pubkey));
+            let missing: Vec<u32> = keys.iter().filter(|m| !listed(m)).map(|m| m.account).collect();
+            if missing.len() == keys.len() {
+                return Err(format!(
+                    "the top folder of the {stick} has no EIP-8559 export with these keys. Export the used leaves from \
+                     the signer, put the file there and start again. Nothing was erased"
+                ));
+            }
+            if !missing.is_empty() {
+                self.say(&format!("The export does not have the keys with index {}.", output::ranges(&missing)));
+                if !self.yes_or_no("Were these keys in no signer?")? {
+                    return Err("export the used leaves of every signer that has these keys. Nothing was erased".into());
+                }
+            }
+        }
+        Ok(UsedLeaves { exports: used, notes })
+    }
+
+    /// For a recover from a backup stick, which has no place for a signer's export: reads the stick that has it.
+    pub(super) fn export_stick(&self) -> Result<Contents, String> {
+        let before = self.disk_names();
+        self.say("\nPut the signer's export (EIP-8559) in the top folder of a USB stick, on your");
+        self.say("online computer. Then insert that stick here. The station only reads it.");
+        self.ask_or_menu("[Enter] when it is in")?;
+        let d = self.pick_disk("", &|d| d.luks.is_some().then_some(""), &before)?;
+        let read = stick::read(&self.host.open_public(&d, true)?, &self.export_room);
+        self.host.close_all()?;
+        Ok(read?.without_lists())
+    }
+
+    /// Registrations that `known` lacks, from other PUBLIC sticks: every registration goes to the stick that was in then.
+    /// Without them a leaf is not known as used, and a key could be linked to a second validator. A signer's export can be
+    /// on such a stick, or alone on one: [`Station::used_leaves`] decides about those. Leaves no stick open.
+    pub(super) fn other_sticks(&self, keys: &[output::KeyEntry], mut known: Vec<OldFile>) -> Result<Others, String> {
+        let (mut exports, mut unread) = (Vec::new(), Vec::new());
+        let mut sticks = 0;
+        self.say("\nEvery registration is on the PUBLIC stick that was in at that time.");
+        while self.yes_or_no(ONE_MORE)? {
+            let before = self.disk_names();
+            self.say("Insert that stick (it is only read).");
+            self.ask_or_menu("[Enter] when it is in")?;
+            let d = self.pick_disk("other PUBLIC", &|d| d.luks.is_some().then_some(""), &before)?;
+            let root = self.host.open_public(&d, true)?;
+            let found = stick::read_extra(&root, &self.export_room)
+                .and_then(|c| Ok((stick::registrations(&root, &c.runs, keys)?, c)));
+            self.host.close_all()?;
+            let (registrations, c) = found?;
+            sticks += 1;
+            let mut new = 0;
+            for f in registrations {
+                // Equal content under another name counts: it can be the newest again after a change and back.
+                let same_name = known.iter().find(|k| k.name == f.name);
+                if same_name.is_some_and(|k| k.bytes == f.bytes) {
+                    continue;
+                }
+                if same_name.is_some() {
+                    return Err(format!(
+                        "{} differs from the file of that name on another stick. One of them is damaged. Nothing was \
+                         erased",
+                        f.name
+                    ));
+                }
+                new += 1;
+                known.push(f);
+            }
+            self.say(&format!("{new} new registration files of these keys."));
+            let not_used = c.not_used();
+            for (name, e) in c.exports {
+                self.say(&format!("Used leaves  {name} (EIP-8559)"));
+                exports.push((format!("{name} (extra stick {sticks})"), e));
+            }
+            for (name, why) in c.unread {
+                self.say(&format!("NOT READ     {name}: {why}"));
+                unread.push((format!("{name} (extra stick {sticks})"), why));
+            }
+            not_used.iter().for_each(|l| self.say(l));
+            self.say("You can remove the stick.\n");
+        }
+        known.sort_by_key(|f| f.time);
+        Ok(Others { registrations: known, exports, unread })
+    }
+
+    /// Why the station does not erase the stick `d`: it has registrations, which can be the only list of leaves that keys
+    /// have used. It mounts the stick.
+    fn has_registrations(&self, d: &Disk) -> Option<String> {
+        d.fs.as_ref().filter(|f| f.kind.usable())?;
+        let root = self.host.open_public(d, true).ok()?;
+        let runs = match stick::read_runs(&root) {
+            Ok(r) => r,
+            Err(e) => return Some(format!("the station cannot see if it has registrations: {e}")),
+        };
+        let run = runs.iter().find(|r| root.join(&r.folder).join(REG_DIR).is_dir())?;
+        Some(format!("it has registrations of earlier keys ({})", printable(&run.folder, 60)))
+    }
+
     /// Reads an earlier PUBLIC USB for recover.
     pub fn earlier(&self, root: &FsPath) -> Result<Earlier, String> {
-        output::check_layout(root).map_err(|e| printable(&e.to_string(), 300))?;
-        let c = stick::read(root)?;
+        let c = stick::read(root, &self.export_room)?.without_lists();
+        let not_used = c.not_used();
         let mut with_keys = Vec::new();
         for r in &c.runs {
             match &r.keys {
@@ -755,8 +1032,8 @@ impl Station<'_> {
                 ));
             }
         };
-        let registrations = registrations.into_iter().map(|f| f.entries).collect();
-        Ok(Earlier { network, keys, registrations, histories: Vec::new() })
+        let (exports, unread) = (c.exports, c.unread);
+        Ok(Earlier { network, keys, registrations, histories: Vec::new(), exports, unread, not_used })
     }
 }
 
@@ -774,7 +1051,8 @@ impl Earlier {
             let pubkey = hex::decode_array::<40>(&k.pubkey).ok_or("pubkey")?;
             let mut h = Interchange::new(self.network.genesis_validators_root);
             h.add_key(&pubkey);
-            let of_key = self.registrations.iter().flatten().filter(|e| e.registration.xmss_pubkey == pubkey);
+            let of_key =
+                self.registrations.iter().flat_map(|f| &f.entries).filter(|e| e.registration.xmss_pubkey == pubkey);
             let used: std::collections::BTreeSet<_> =
                 of_key.map(|e| (e.registration.leaf, e.registration.leaf)).collect();
             self.histories.iter().for_each(|other| h.merge(&pubkey, other));
@@ -786,13 +1064,36 @@ impl Earlier {
             let name = output::Names::new(&k.key_path().map_err(|e| e.to_string())?, time).signing_protection();
             protection::write(&keys_dir.join(name), &h).map_err(|e| e.to_string())?;
         }
-        for (n, entries) in self.registrations.iter().enumerate() {
+        for (n, f) in self.registrations.iter().enumerate() {
             // The old order, before anything the new run signs.
             let name = register::file_name(time.saturating_sub((self.registrations.len() - n) as u64));
-            let text = pqkeygen_core::register::write_entries(entries);
+            let text = pqkeygen_core::register::write_entries(&f.entries);
             pqkeygen_core::ckpt::write_private(&dir.join(name), text.as_bytes()).map_err(|e| e.to_string())?;
         }
         output::sync_dir(&dir).map_err(|e| e.to_string())?;
         Ok(leaves)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PAGE, pages};
+
+    #[test]
+    fn a_page_fits_on_the_screen() {
+        let plain = "x".repeat(70);
+        let changed = format!("{plain}\n{}", "y".repeat(121));
+        let sizes = |e: &str, n: usize, size| -> Vec<usize> {
+            let p = pages(vec![e.to_string(); n], size);
+            assert!(p.concat().len() == n && p.concat().iter().all(|l| l == e));
+            p.iter().map(Vec::len).collect()
+        };
+        assert_eq!(sizes(&plain, 45, (0, 0)), [20, 20, 5]);
+        // Three rows each on 80 columns, two on 160.
+        assert_eq!(sizes(&changed, 14, (0, 0)), [6, 6, 2]);
+        assert_eq!(sizes(&changed, 14, (25, 160)), [10, 4]);
+        assert_eq!(sizes(&changed, 45, (200, 160)), [PAGE, PAGE, 5]);
+        assert_eq!(sizes(&changed, 2, (3, 10)), [1, 1], "a tiny window still shows them all");
+        assert!(pages(vec![], (0, 0)).is_empty());
     }
 }

@@ -21,6 +21,9 @@
 The tool makes the `--out` directory itself, but the directory of the checkpoint key file must exist. Delete the key
 file after the run ([Checkpoints](checks.md#checkpoints) says why).
 
+With `--network mainnet` it warns and asks for a yes first, because it is not for mainnet yet. `--i-accept-mainnet` answers
+that for a run without a terminal.
+
 It asks for the mnemonic, the BIP-39 passphrase and the keystore password on the terminal, with echo off. It asks for the
 passphrase and the password twice.
 Secrets are never flags. For scripted runs pass files: `--mnemonic-file`, `--passphrase-file` (or `--no-passphrase`),
@@ -29,6 +32,33 @@ terminal. `--validators` takes `A..B` (A to B-1), `A..=B` or `A`.
 
 [output.md](output.md) lists the files it writes. A key that fails a check ends the run with `VERIFICATION FAILED` and
 exit code 3. Other errors give exit code 1.
+
+## Progress
+
+On a terminal, `generate` shows how far the run is, in a block that stays in place. The station has the same view.
+
+    All keys   [#######-------------------]  27%   key 41 of 150
+    This key   [###############-----------]  61%   building the tree, 2 passes
+
+    Elapsed    19:32:10          Left  about 52 hours
+    GPU        71 C              Mismatches fixed  0
+    Last key   index 39   OK   finished 11 minutes ago
+    /  working
+
+- The clock and the wheel move once a second. If no part of the key was finished for 5 minutes, or for four times the
+  usual time of a step if that is longer, the last line says for how long.
+- The bar of a key covers both trees. It stops at 99% until the key is checked and stored. Keys that an earlier run
+  finished count in the first bar.
+- The time left comes from the speed of the last 5 minutes, so parts taken over from checkpoints do not make it
+  shorter. The other keys count with the average of the keys built in this run. Before the first one is done, the station
+  takes the estimate of its speed test, and `generate` takes this key's own speed. The view says `estimating...` until
+  there are 10 seconds of work to go by.
+- The last three warnings (mismatches, rejected checkpoints, memory errors) stay below the block, with the number of all
+  of them.
+
+`generate` also prints the public key and the times of each finished key, and every warning in full, above the block.
+With `--plain-progress`, without a terminal on stderr, with `TERM=dumb`, or in a window of fewer than 13 rows, it prints
+log lines instead. Scripts get the same lines as before.
 
 ## Networks
 

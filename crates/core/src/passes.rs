@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Instant;
 
 use pqkeygen_backend::cpu::par_fill;
@@ -138,6 +139,52 @@ fn cut_before(s: u64, call: u64, rot: u64) -> u64 {
 /// `compute(j0, n, out)`: the `n` cached nodes from `j0` (absolute) into `out`.
 pub type Compute<'a, const L: usize> = dyn FnMut(u64, u64, &mut [[u8; L]]) -> Result<(), Error> + 'a;
 
+/// How far one tree is, in nodes of all passes. A display reads it while the build runs; the build only writes it.
+#[derive(Debug, Default)]
+pub struct TreeProgress {
+    total: AtomicU64,
+    done: AtomicU64,
+    reused: AtomicU64,
+}
+
+impl TreeProgress {
+    /// A tree of `total` nodes starts, and `reused` of them come from checkpoints.
+    pub fn start(&self, total: u64, reused: u64) {
+        self.reused.store(reused, SeqCst);
+        self.done.store(reused, SeqCst);
+        // Last: a total says that the other two are set.
+        self.total.store(total, SeqCst);
+    }
+
+    /// The backend returned `nodes` more.
+    pub fn add(&self, nodes: u64) {
+        self.done.fetch_add(nodes, SeqCst);
+    }
+
+    /// The nodes to build, those done, and how many of these came from checkpoints. All 0 before the tree starts.
+    pub fn read(&self) -> (u64, u64, u64) {
+        match self.total.load(SeqCst) {
+            0 => (0, 0, 0),
+            total => (total, self.done.load(SeqCst), self.reused.load(SeqCst)),
+        }
+    }
+}
+
+/// How far both trees of the current key are.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub xmss: TreeProgress,
+    pub vrf: TreeProgress,
+}
+
+impl Progress {
+    /// Forgets the last key. The build does not do this itself.
+    pub fn reset(&self) {
+        self.xmss.total.store(0, SeqCst);
+        self.vrf.total.store(0, SeqCst);
+    }
+}
+
 /// One tree's build.
 pub struct TreeJob<'a> {
     /// `xmss` or `vrf`, for logs and mismatch records.
@@ -157,6 +204,7 @@ pub struct TreeJob<'a> {
     /// Random nodes the CPU recomputes over the whole tree, besides the fixed ones.
     pub samples: usize,
     pub threads: usize,
+    pub progress: &'a TreeProgress,
 }
 
 /// What one tree's build did.
@@ -310,6 +358,11 @@ impl<'a, const L: usize> Tree<'a, L> {
         !unit.done && p < self.job.passes && unit.got & (1 << p) == 0
     }
 
+    /// Whether a call of pass `p` (relative range `r`) has nodes that a unit still needs.
+    fn wanted(&self, p: u32, r: &Range<u64>) -> bool {
+        (r.start / UNIT_NODES..=(r.end - 1) / UNIT_NODES).any(|u| self.needs(u, p))
+    }
+
     fn run(
         mut self,
         compute: &mut Compute<'_, L>,
@@ -322,20 +375,27 @@ impl<'a, const L: usize> Tree<'a, L> {
         let mut last_log = Instant::now();
         self.check_chunks(recompute)?;
         let steps = plan.steps();
+        let calls = steps.iter().flat_map(|s| s.calls.iter().map(|r| (s.pass, r)));
+        let todo: u64 = calls.filter(|(p, r)| self.wanted(*p, r)).map(|(_, r)| r.end - r.start).sum();
+        let total = job.count * u64::from(job.passes);
+        job.progress.start(total, total - todo);
         for (i, step) in steps.iter().enumerate() {
             let mut built = false;
             for r in &step.calls {
-                let (u0, u1) = (r.start / UNIT_NODES, (r.end - 1) / UNIT_NODES);
-                if !(u0..=u1).any(|u| self.needs(u, step.pass)) {
+                if !self.wanted(step.pass, r) {
                     continue;
+                }
+                if !built {
+                    // Before the build, so that a unit that differs now gets its extra build after the next chunk.
+                    self.seq += 1;
+                    built = true;
                 }
                 let out = &mut buf[..(r.end - r.start) as usize];
                 compute(job.first + r.start, r.end - r.start, out)?;
                 self.scatter(step.pass, r.clone(), out)?;
-                built = true;
+                job.progress.add(r.end - r.start);
             }
             if built {
-                self.seq += 1;
                 self.extras(compute, false)?;
             }
             self.check_chunks(recompute)?;
@@ -346,6 +406,7 @@ impl<'a, const L: usize> Tree<'a, L> {
         }
         // Units still in a vote: one extra build each per round.
         while self.units.iter().any(|u| u.vote.is_some()) {
+            self.other_work(compute, &mut buf)?;
             self.seq += 1;
             if self.extras(compute, true)? == 0 {
                 return Err(Error::Invalid(format!("{}: a vote cannot go on", job.what)));
@@ -429,6 +490,22 @@ impl<'a, const L: usize> Tree<'a, L> {
             self.add_build(u, nodes)?;
         }
         Ok(count)
+    }
+
+    /// Builds nodes of another place and drops them, if a unit in a vote was in the last build. A fault that lasts a moment
+    /// must not reach two builds of one node, and at the end of a tree there is no other chunk to build in between. A tree
+    /// of one call has no other place.
+    fn other_work(&self, compute: &mut Compute<'_, L>, buf: &mut [[u8; L]]) -> Result<(), Error> {
+        let last = |u: &Unit<L>| u.vote.as_ref().is_some_and(|v| v.last_seq == self.seq);
+        let Some(u) = self.units.iter().position(last) else { return Ok(()) };
+        let calls = self.job.count.div_ceil(self.call);
+        if calls < 2 {
+            return Ok(());
+        }
+        // Two calls on, or the only other one: an extra build can start in the call before its unit.
+        let c = (u as u64 * UNIT_NODES / self.call + calls.min(3) - 1) % calls * self.call;
+        let n = self.call.min(self.job.count - c);
+        compute(self.job.first + c, n, &mut buf[..n as usize])
     }
 
     /// The stored build of `u`, from memory or its file (MAC checked).

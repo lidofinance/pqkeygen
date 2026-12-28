@@ -8,7 +8,9 @@ use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::validators::{File, List};
 use sha2::{Digest, Sha256};
 
-pub use crate::register::STATE_FILE;
+use crate::register::other_record;
+pub use crate::register::{RUN_RECORD, RUN_RECORD_VERSION};
+use pqkeygen_core::output::OlderKey;
 pub const CKPT_DIR: &str = "checkpoints";
 pub const CKPT_KEY: &str = "checkpoint.key";
 pub const SUMS_FILE: &str = "SHA256SUMS";
@@ -39,37 +41,37 @@ pub struct State {
     /// [`fingerprint`] of the BIP-39 seed.
     pub fingerprint: String,
     pub languages: Vec<String>,
-    /// Recover: the public keys the rebuilt keys must match, by account.
-    #[serde(default)]
-    pub expected: Vec<(u32, String)>,
+    /// Recover: what is known of the keys to rebuild.
+    pub expected: Vec<Expected>,
     pub iso_sha256: Option<String>,
     /// Also the `<time>` in the names of the run's key files, before and after a power cut.
     pub started_unix: u64,
     pub finished: bool,
     /// For a network that is not built in: what its network file said.
-    #[serde(default)]
     pub network_file: Option<NetworkRecord>,
     /// The built-in network whose registration contract this network has, as the operator said.
-    #[serde(default)]
     pub registration_contract: Option<String>,
     /// Volume serial number and size of the stick that brought the validators. It is never erased.
-    #[serde(default)]
     pub list_stick: Option<(u32, u64)>,
     /// That stick had used-leaf files (EIP-8559), or files that could be some.
-    #[serde(default)]
     pub had_exports: bool,
     /// The validators of the keys, in the format of validators.json, with every index.
-    #[serde(default)]
     pub validators: Option<serde_json::Value>,
     /// The backups made of this KEYSTORE USB. A backup is noted before it is written, so none is missing here.
-    #[serde(default)]
     pub backups: Vec<Backup>,
     /// Set only on a backup stick: which backup it is.
-    #[serde(default)]
     pub backup: Option<Backup>,
     /// A restore onto this KEYSTORE USB has not come to its end.
-    #[serde(default)]
     pub restoring: bool,
+}
+
+/// A key that a recover rebuilds.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Expected {
+    pub account: u32,
+    pub pubkey: String,
+    /// The note of its entry in the earlier manifest, which the new entry gets as well.
+    pub second_copy_of: Option<OlderKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -78,7 +80,6 @@ pub struct Backup {
     pub made_unix: u64,
     /// Keys have signed since, so the backup lacks leaves, unless it was updated: the update does not show here, because
     /// the KEYSTORE USB can be out by then.
-    #[serde(default)]
     pub old: bool,
 }
 
@@ -108,7 +109,7 @@ pub fn fingerprint(seed: &[u8]) -> String {
 }
 
 pub fn path(root: &Path) -> PathBuf {
-    root.join(STATE_FILE)
+    root.join(RUN_RECORD)
 }
 
 impl State {
@@ -121,7 +122,7 @@ impl State {
             .network_file
             .as_ref()
             .ok_or_else(|| format!("the run record has no genesis validators root for chain id {}", self.chain_id))?;
-        let bad = || format!("{STATE_FILE}: the network is damaged");
+        let bad = || format!("{RUN_RECORD}: the network is damaged");
         let n = Network {
             name: self.network.clone(),
             chain_id: self.chain_id,
@@ -137,7 +138,7 @@ impl State {
 
     pub fn list(&self) -> Result<Option<List>, String> {
         let Some(v) = &self.validators else { return Ok(None) };
-        let file = File::parse(v.to_string().as_bytes()).map_err(|e| format!("{STATE_FILE}: {e}"))?;
+        let file = File::parse(v.to_string().as_bytes()).map_err(|e| format!("{RUN_RECORD}: {e}"))?;
         file.list(&self.net()?, None).map(Some)
     }
 
@@ -150,9 +151,15 @@ impl State {
 
     pub fn load(root: &Path) -> Result<Option<State>, String> {
         match std::fs::read(path(root)) {
-            Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| format!("{STATE_FILE}: {e}")),
+            Ok(b) => {
+                let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("{RUN_RECORD}: {e}"))?;
+                if v["version"] != RUN_RECORD_VERSION {
+                    return Err(other_record(&v["version"].to_string()));
+                }
+                serde_json::from_value(v).map(Some).map_err(|e| format!("{RUN_RECORD}: {e}"))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{STATE_FILE}: {e}")),
+            Err(e) => Err(format!("{RUN_RECORD}: {e}")),
         }
     }
 

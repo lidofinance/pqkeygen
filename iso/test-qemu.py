@@ -10,8 +10,6 @@ Scenarios:
            hot-plugged when the station asks; checks the partition tables, the LUKS header and the PUBLIC files on
            the host afterwards.
   check    boots with WORKDIR's two disks plugged in and runs "check a key USB" (after new or resume).
-  oldcheck check with the KEYSTORE disk moved to the layout before the station wrote a partition table (LUKS on
-           the whole disk), made on the host from WORKDIR's ks.img.
   resume   own mnemonic (the public 24-word test mnemonic), 3 hoodi trial keys of height 20, QEMU killed during
            key 2, booted again with the disks in: resume finishes the run from the KEYSTORE USB.
   register the PUBLIC stick is a used FAT32 one with other files, validators.json and network.json: 2 keys with the
@@ -26,6 +24,7 @@ Scenarios:
   full     the PUBLIC stick has no room: the station says so, and formats it only when told to.
   nvshell  direct kernel boot of the ISO's kernel and initrd with rdinit=/bin/bash and the ISO's command line:
            loads the nvidia modules under module.sig_enforce=1 and prints their signer (nvidia variant).
+  gpudrivers  the same shell in the vulkan variant: the AMD and Intel drivers load (there is no such GPU in QEMU).
 
 secboot: OVMF with Secure Boot on and Microsoft's keys enrolled. usb/virtio/ahci: the ISO written to a 2 GiB disk
 image (as dd does to a stick), booted as a USB mass-storage disk, a virtio disk or a SATA disk. Two network cards
@@ -131,7 +130,9 @@ class Qemu:
 
     def expect(self, pattern, timeout=120):
         """Reads until `pattern` (a regex over the text without terminal escapes) matches after what earlier calls
-        consumed; returns the text from there to the end of the match."""
+        consumed; returns the text from there to the end of the match. A question also matches with the menu key."""
+        if pattern.endswith(": "):
+            pattern = pattern[:-2] + r"(?:(?:   | \()\[m\] menu\)?)?: "
         end = time.time() + timeout
         while True:
             text = clean(self.raw)[self.used:]
@@ -363,7 +364,7 @@ def register_menu(q):
     q.send("")
     q.ask(r"Choice: ", "6")
     bring(q)
-    q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
+    q.ask(IN_SIGNER, "n")
     q.ask(r"\[Enter\] when it is in: ", "")
     out = q.expect(r"Disk number.*?: ")
     q.send(re.search(r"^  (\d)  \S+ .*LUKS PQKEYSTORE", out, re.M).group(1))
@@ -524,6 +525,7 @@ def host_side(bundle_hash, keys):
           and [f.rstrip("/") for f in files if f.rstrip("/") != "validator_keys"] == sorted(want))
     summary = subprocess.run(["mtype", "-i", img, f"::/{folder}/station-summary.txt"], capture_output=True, text=True).stdout
     print("   " + summary.replace("\n", "\n   "))
+    return manifest["keys"]
 
 
 def scenario_boot():
@@ -537,6 +539,10 @@ def scenario_boot():
 
 
 ALL_WORDS = r"\[a\] show all words for 5 seconds   \[Enter\].*?: "
+
+
+# Whether a key is in a signer: the end of the question, which is the same in register, recover and restore.
+IN_SIGNER = r"BLS keys of your validators do not count\. \[y/n\]: "
 
 
 def shown_words(q):
@@ -584,7 +590,7 @@ def scenario_new():
 
 def scenario_check(ks="ks"):
     h = open(f"{work}/bundle.sha256").read().strip()
-    q = Qemu({"ks": "check", "ksold": "oldcheck"}.get(ks, f"check-{ks}"), disks=(ks, "pub"))
+    q = Qemu("check" if ks == "ks" else f"check-{ks}", disks=(ks, "pub"))
     try:
         q.expect(r"\[Enter\] continue.*?: ", 300)
         q.send("")
@@ -610,21 +616,6 @@ def scenario_check(ks="ks"):
         q.kill()
 
 
-def scenario_oldcheck():
-    off, length = ks_partition()
-    with open(f"{work}/ks.img", "rb") as src, open(f"{work}/ksold.img", "wb") as dst:
-        src.seek(off)
-        while length:
-            b = src.read(min(length, 1 << 24))
-            dst.write(b)
-            length -= len(b)
-    check("ksold.img: LUKS2 at offset 0 (whole-disk layout)", open(f"{work}/ksold.img", "rb").read(6) == b"LUKS\xba\xbe")
-    try:
-        scenario_check("ksold")
-    finally:
-        os.remove(f"{work}/ksold.img")
-
-
 def scenario_resume():
     disk("ks", 2 << 30)
     disk("pub", 1 << 30)
@@ -642,8 +633,9 @@ def scenario_resume():
         check("mnemonic language detected", "language english" in out)
         q.ask(r"Mnemonic passphrase.*?: ", "")
         usb(q)
-        q.expect(r"-- key 2/3", 1800)
-        q.expect(r"key 2/3 \| xmss units", 900)
+        q.expect(r"key 2 of 3", 1800)
+        # A unit is stored when all its nodes are built, which is an eighth of this key.
+        q.expect(r"This key +\[[#-]+\] +[3-7]\d%", 900)
     finally:
         q.kill()
     print("QEMU killed during key 2 (power cut)")
@@ -669,13 +661,12 @@ def scenario_resume():
         used_public(q)
         start(q)
         out, h = finish(q, "resume")
-        check("resume: key 1 skipped", "done in an earlier run, skipped" in out)
-        check("resume: key 2 reused checkpoint units", re.search(r"xmss: [1-9]\d* of \d+ units reused", out) is not None)
         check("resume: 3 keys, 2 built after the cut", "DONE: 3 validator keys on hoodi (2 built in this run" in out)
         open(f"{work}/bundle.sha256", "w").write(h + "\n")
     finally:
         q.kill()
-    host_side(h, 3)
+    keys = host_side(h, 3)
+    check("resume: key 2 reused checkpoint units", keys[1]["report"]["xmss_units_reused"] > 0)
 
 
 def scenario_register():
@@ -697,7 +688,7 @@ def scenario_register():
         out = q.ask(r"\[r\] register these keys now   \[b\] make a backup   \[Enter\] eject the USB disks: ", "r", 600)
         check("register: 2 keys built", "DONE: 2 validator keys on Test Net (2 built in this run" in out)
         open(f"{work}/bundle.sha256", "w").write(hexlines(out.split("Public bundle: ")[-1]) + "\n")
-        q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
+        q.ask(IN_SIGNER, "n")
         out = q.ask(r"Number \(\[m\] menu\): ", "1")
         print("   | " + "\n   | ".join(out.split("==== register keys")[-1].strip().splitlines()))
         list_and_yes(q)
@@ -734,6 +725,21 @@ def scenario_later():
     finally:
         q.kill()
     print("QEMU killed after the first proof (power cut)")
+    # The KEYSTORE stick was not closed, so its journal has the newest leaf. "Check" opens the stick read-only.
+    q = Qemu("later-check", disks=("ks",))
+    try:
+        q.expect(r"\[Enter\] continue.*?: ", 300)
+        q.send("")
+        q.ask(r"Choice: ", "4")
+        q.ask(r"\[Enter\] when it is in: ", "")
+        q.ask(r"Disk number.*?: ", "")
+        q.ask(r"USB stick password: ", KS_PASS)
+        q.ask(r"Keystore password: ", PW, 120)
+        q.ask(r"Compare with the PUBLIC USB too\? .*?: ", "s", 300)
+        out = q.expect(r"\[Enter\] back to the menu: ", 60)
+        check("later: a stick that was cut passes the check", "Check PASSED" in out and "FAIL" not in out)
+    finally:
+        q.kill()
     check("later: nothing on the PUBLIC stick yet", not any("pq_registrations/pq" in f for f in stick_files("pub")))
     q = Qemu("later-3", disks=("ks", "pub"))
     try:
@@ -828,7 +834,7 @@ def scenario_backup():
         check("backup: check a key USB passes", "Backup stick: 2 keys, 0 with problems" in out and "Check PASSED" in out)
         q.ask(r"Choice: ", "6")
         bring(q, stick=False)
-        q.ask(r"already in a validator client or signer\? \[y/n\]: ", "n")
+        q.ask(IN_SIGNER, "n")
         q.ask(r"\[Enter\] when it is in: ", "")
         out = q.ask(r"No disk found.*?: ", "m")
         check("backup: register keys does not take it", "it is a backup stick. It never signs" in out)
@@ -852,7 +858,8 @@ def scenario_restore():
         q.ask(r"Disk number.*?: ", "")
         q.ask(r"USB stick password: ", KS_PASS)
         q.ask(r"Keystore password of this run: ", PW)
-        screen(q.ask(r"did one sign after the backup\? \[y/n\]: ", "n"), "restore")
+        screen(q.ask(IN_SIGNER, "n"), "restore")
+        q.ask(r"of a signer that had them\? \[y/n\]: ", "n")
         q.expect(r"\[Enter\] when it is in   \[n\] I do not have it: ")
         q.unplug("bkold")
         q.plug("pub")
@@ -918,14 +925,20 @@ def scenario_full():
     host_side(h, 2)
 
 
-def scenario_nvshell():
-    t = tempfile.mkdtemp()
+def shell(name):
+    """The ISO's kernel and initrd with a shell as init and the ISO's command line."""
+    t = f"{work}/{name}-boot"
+    os.makedirs(t, exist_ok=True)
     for f in ["/live/vmlinuz", "/live/initrd.zst", "/boot/grub/grub.cfg"]:
         subprocess.run(["osirrox", "-indev", iso, "-extract", f, f"{t}/{os.path.basename(f)}"], check=True,
                        capture_output=True)
     cmdline = re.search(r"linux /live/vmlinuz (.*)", open(f"{t}/grub.cfg").read()).group(1)
     cmdline = cmdline.replace("console=ttyS0,115200 console=tty0", "console=tty0 console=ttyS0,115200")
-    q = Qemu("nvshell", kernel=(f"{t}/vmlinuz", f"{t}/initrd.zst", cmdline + " rdinit=/bin/bash"))
+    return Qemu(name, kernel=(f"{t}/vmlinuz", f"{t}/initrd.zst", cmdline + " rdinit=/bin/bash"))
+
+
+def scenario_nvshell():
+    q = shell("nvshell")
     try:
         q.expect(r"(bash-[\d.]+#|# )\s*$", 300)
         for n, c in enumerate([
@@ -943,12 +956,30 @@ def scenario_nvshell():
             print(f"$ {c}\n" + out.split("\n", 1)[-1].replace(f"__DONE{n}__", "").strip(), flush=True)
     finally:
         q.kill()
-        shutil.rmtree(t)
 
 
-{"boot": scenario_boot, "new": scenario_new, "check": scenario_check, "oldcheck": scenario_oldcheck,
+
+def scenario_gpudrivers():
+    q = shell("gpudrivers")
+    try:
+        q.expect(r"(bash-[\d.]+#|# )\s*$", 300)
+        q.send("mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t securityfs s /sys/kernel/security; echo __READY__")
+        q.expect(r"\n__READY__\n", 60)
+        for m in ["i915", "xe", "amdgpu"]:
+            q.send(f"modprobe {m}; echo rc=$? $(grep -c '^{m} ' /proc/modules) signer=$(modinfo -F signer {m}); echo __{m}__")
+            out = q.expect(rf"\n__{m}__\n", 180)
+            check(f"{m} loads with its dependencies", re.search(r"rc=0 1 signer=\S", out) is not None, out.strip().splitlines()[-2])
+        q.send("cat /sys/kernel/security/lockdown /sys/module/module/parameters/sig_enforce; ls /sys/bus/pci/drivers | tr '\\n' ' '; echo; echo __END__")
+        out = q.expect(r"\n__END__\n", 60)
+        print(out.strip())
+        check("lockdown and signed modules", "[confidentiality]" in out and "\nY\n" in out)
+    finally:
+        q.kill()
+
+
+{"boot": scenario_boot, "new": scenario_new, "check": scenario_check,
  "resume": scenario_resume, "register": scenario_register, "later": scenario_later, "full": scenario_full,
  "backup": scenario_backup, "restore": scenario_restore,
- "nvshell": scenario_nvshell}[scenario]()
+ "nvshell": scenario_nvshell, "gpudrivers": scenario_gpudrivers}[scenario]()
 print("RESULT:", "FAIL " + ", ".join(failed) if failed else "PASS")
 sys.exit(1 if failed else 0)

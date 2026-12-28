@@ -47,8 +47,8 @@ tree on the CPU when the CPU builds it). The code is in `crates/core/src/passes.
 Each tree is cut into chunks of 16 checkpoint units (4,096 nodes). Step t builds chunk t in pass 1, then chunk t-1 in
 pass 2, and so on to chunk t-(N-1) in pass N: a pipelined diagonal. A device or kernel that gives wrong values shows in
 the first chunks. A node with no majority fails the key a few chunks after its own, and the CPU check of a chunk runs as
-soon as all its builds agree. No chunk is built twice in a row, so a fault that lasts a few milliseconds cannot reach
-two builds of one node. Why 16 units: on a GPU the core already asks for 16 units per leanVRF call, the smallest call
+soon as all its builds agree. No node is built twice in a row, the extra builds of a vote included, so a fault that lasts
+a few milliseconds cannot reach two builds of one node. A tree of one call has nothing to build in between. Why 16 units: on a GPU the core already asks for 16 units per leanVRF call, the smallest call
 that fills the card, so a leanVRF chunk is one call; a leanXMSS chunk is 16 calls of one unit (256 nodes, the native
 batch), about 0.8 s per pass of a full key on the RTX 5060 Ti. Smaller chunks would split leanVRF calls and leave the
 card half empty; larger ones fail later. A tree of one chunk (pruned keys up to 2^22 leaves) has nothing to interleave,

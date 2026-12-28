@@ -637,6 +637,7 @@ fn run_fake_tree(
         passes: 2,
         samples: 0,
         threads: 2,
+        progress: &passes::TreeProgress::default(),
     };
     let mut compute = |j0: u64, n: u64, out: &mut [[u8; 20]]| {
         for (i, v) in out.iter_mut().enumerate().take(n as usize) {
@@ -694,4 +695,56 @@ fn a_one_time_fault_in_the_cpu_check_is_outvoted_by_two_recomputes() {
     });
     let err = r.expect_err("the backend's node 31 disagrees with every CPU recompute").to_string();
     assert!(err.contains("VERIFICATION FAILED") && err.contains("node 31"), "{err}");
+}
+
+/// A fault that lasts for two calls in a row must not hit two builds of one node, the extra builds of a vote included.
+#[test]
+fn no_node_is_built_twice_in_a_row() {
+    use pqkeygen_core::ckpt::{Scheme, UnitStore};
+    // Chunks of one unit. In the last one no chunk follows, and with two units each chunk is the first or the last.
+    for (count, passes) in [(1024u64, 2), (1024, 3), (512, 2)] {
+        for node in (0..count).step_by(37).chain([count - 1]) {
+            for wrong in [vec![1], vec![2], vec![1, 3], vec![2, 3]] {
+                let what = format!("{count} nodes, {passes} passes, node {node}, wrong builds {wrong:?}");
+                let dir = tmp("in-a-row");
+                let key = CkptKey::random().unwrap();
+                let path = Path::validator(1, 0).unwrap();
+                let store = |s| UnitStore::new(&dir, &key, s, &path, (0, (count * 1024 - 1) as u32), [7; 20]).unwrap();
+                let (units, marks) = (store(Scheme::Xmss), store(Scheme::XmssBuilds));
+                let job = passes::TreeJob {
+                    what: "xmss",
+                    label: "leanXMSS level-10",
+                    store: &units,
+                    marks: Some(&marks),
+                    progress: &passes::TreeProgress::default(),
+                    first: 0,
+                    count,
+                    call_units: 1,
+                    chunk_units: 1,
+                    passes,
+                    samples: 0,
+                    threads: 1,
+                };
+                let mut calls = Vec::new();
+                let mut compute = |j0: u64, n: u64, out: &mut [[u8; 20]]| {
+                    for (i, v) in out.iter_mut().enumerate().take(n as usize) {
+                        *v = fake_node(j0 + i as u64);
+                    }
+                    let hit = (j0..j0 + n).contains(&node);
+                    calls.push(hit);
+                    let build = calls.iter().filter(|c| **c).count();
+                    if hit && wrong.contains(&build) {
+                        out[(node - j0) as usize][build] ^= 1;
+                    }
+                    Ok(())
+                };
+                passes::run_tree(&job, &mut compute, &fake_node, &|_| {}).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let unit = units.load(node / 256 * 256, 256).unwrap().unwrap();
+                assert_eq!(unit.as_chunks::<20>().0[(node % 256) as usize], fake_node(node), "{what}");
+                assert!(calls.iter().filter(|c| **c).count() >= 3, "{what}: a vote");
+                assert!(!calls.windows(2).any(|w| w[0] && w[1]), "{what}: {calls:?}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
-# Builds the offline ISOs, cpu and nvidia, and boots each one headless in
-# QEMU: the self-check screen, then two trial keys. The runner has no GPU, so
-# the nvidia ISO falls back to the CPU there. Runs on main, by hand, and on
+# Builds the offline ISOs, cpu, nvidia and vulkan, and boots each one headless
+# in QEMU: the self-check screen, then two trial keys. The runner has no GPU,
+# so all of them use the CPU there. Runs on main, by hand, and on
 # pull requests that touch the ISO or the station. A run on main or by hand
 # keeps the ISOs for a few days.
 name: iso
@@ -30,10 +30,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [cpu, nvidia]
+        variant: [cpu, nvidia, vulkan]
     env:
       VARIANT: ${{ matrix.variant }}
-      BINARY: ${{ matrix.variant == 'nvidia' && 'cuda' || 'cpu' }}
+      BINARY: ${{ matrix.variant == 'nvidia' && 'cuda' || matrix.variant }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -43,6 +43,9 @@ jobs:
       - run: docker buildx rm pqkeygen
       - run: iso/build.sh -v "$VARIANT"
       - run: iso/test.sh "out/iso/pqkeygen-$VARIANT.iso" out/iso-test
+      # The kernel's AMD and Intel drivers load, although there is no such GPU.
+      - if: matrix.variant == 'vulkan'
+        run: iso/test.sh "out/iso/pqkeygen-$VARIANT.iso" out/iso-test gpudrivers
       - if: always()
         run: df -h /
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

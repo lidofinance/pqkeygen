@@ -126,7 +126,9 @@ pub fn create_private_dir(dir: &FsPath) -> Result<(), Error> {
 pub fn write_private(path: &FsPath, bytes: &[u8]) -> Result<(), Error> {
     let err = |e| Error::Io(path.display().to_string(), e);
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(err)?;
+    // What a killed process with the same id left, or a link that somebody planted. It is not followed.
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(err)?;
     f.set_permissions(fs::Permissions::from_mode(0o600)).map_err(err)?;
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(err)?;
     fs::rename(&tmp, path).map_err(err)
