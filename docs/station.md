@@ -81,7 +81,8 @@ All files of a run have the time of its start in their names, also after a power
 after each registration. After you import a key into a signer, only the signer's own export is a valid copy.
 
 The station never erases a KEYSTORE stick or a backup stick, because it can hold the only list of used leaves, and never
-the stick that your files came from. To use an old one for something else, format it on another computer.
+the stick that your files came from. To use an old one for something else, format it on another computer. If a stick was
+swapped after you confirmed it, the station stops and erases nothing.
 
 To import the keys, open the KEYSTORE stick ([below](#register-the-keys)) and give `validator_keys` to your tool.
 
@@ -148,10 +149,12 @@ later.
 1. From the menu, the station first asks for the stick with `validators.json`, with the KEYSTORE stick still closed.
    Without one it uses the list that you gave at the start of the run.
 2. It asks if a key is already in a validator client or signer. If so, it needs that signer's exported used-leaf file
-   (EIP-8559) on the same stick. Register first and import after that, then you never need this.
+   (EIP-8559) on the same stick. Register first and import after that, then you never need this. The station takes over
+   what every such file on the stick says about your keys, whatever you answer. It names a file that it cannot read.
 3. For a network from a file, pick the contract that the page of the network names.
 4. Compare the contract, the value and the list code. The station shows every validator with its key, 20 on a page. What
-   differs from an older list or registration shows as `CHANGED: ...` and needs the word `CHANGE`.
+   differs from an older list or registration shows as `CHANGED: ...` and needs the word `CHANGE`. It also shows older
+   registrations that are not in your list, because the new file has them too.
 5. Type `yes`. For each key the station writes the used leaf to the KEYSTORE stick first and then signs. A key that has
    signed for this validator before does not sign again.
 6. Write down the sha256 of the registration file. It is in `pq_registrations/` in the station's folder on the PUBLIC

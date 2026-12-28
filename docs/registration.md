@@ -102,7 +102,7 @@ a lock file next to the EIP-8559 file, `register`:
 
 1. reads the file (`--signing-protection F`, default the key's `signing_protection` file in `<out>/validator_keys`) and
    refuses it if it is not EIP-8559 version 6, or its `genesis_validators_root` is another chain's. With
-   `--signing-protection` it reads both, and both get every leaf the other lists;
+   `--signing-protection` it reads both, and both get every leaf, block and attestation the other lists for the key;
 2. picks the leaf, and stops if all `2^20` are used;
 3. adds `{"first": leaf, "last": leaf}` to the key's item, writes the file (temporary file, fsync, rename, fsync of the
    directory), and only then
@@ -120,7 +120,7 @@ signs at the next leaf up, as ERC-8570 says.
 Import each key's file, as `register` left it, into the signer together with the key. After that only the signer signs,
 and only its own export is a valid copy. It is a standard
 EIP-8559 file: version `"6"`, the chain's genesis validators root, one item per key with the 40-byte leanXMSS public key
-as `pubkey`, its used leaves, and empty `signed_blocks` and `signed_attestations`. Never sign with a key again from an
+as `pubkey`, its used leaves, and the `signed_blocks` and `signed_attestations` of the exports you gave, if any. Never sign with a key again from an
 older copy of its file.
 
 ## Where the key comes from

@@ -300,7 +300,27 @@ fn read_units<const L: usize>(store: &UnitStore, first: u64, count: u64) -> Resu
 
 /// Builds and verifies one validator's leanXMSS key and leanVRF tree. Checkpoints go under `ckpt_root`; the
 /// caller removes them ([`remove_checkpoints`]) once the output is stored.
+///
+/// A failed verification removes them too. It says that some node is wrong, but not which others are: a rerun would take
+/// the units over and draw new samples, which can miss them.
 pub fn build_key(
+    seeds: &KeySeeds,
+    spec: &KeySpec,
+    backend: &mut dyn SubtreeBackend,
+    ckpt_root: &FsPath,
+    ckpt_key: &CkptKey,
+    opts: &Options,
+    log: Log,
+) -> Result<KeyOutput, Error> {
+    let r = build_and_verify(seeds, spec, backend, ckpt_root, ckpt_key, opts, log);
+    let Err(Error::Verify(why)) = r else { return r };
+    Err(Error::Verify(match remove_checkpoints(ckpt_root, &spec.path) {
+        Ok(()) => format!("{why}. The checkpoints of this key are removed: the next run builds all of it again"),
+        Err(e) => format!("{why}. Delete {} before the next run: {e}", ckpt_root.display()),
+    }))
+}
+
+fn build_and_verify(
     seeds: &KeySeeds,
     spec: &KeySpec,
     backend: &mut dyn SubtreeBackend,

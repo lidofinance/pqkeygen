@@ -22,7 +22,7 @@ use pqkeygen_core::protection::Interchange;
 use zeroize::Zeroizing;
 
 use super::host::{BACKUP_LABEL, Disk, KEYSTORE_LABEL, human_bytes};
-use super::registration::{Brought, Earlier, never_erased, registration_problems};
+use super::registration::{Brought, Earlier, all_read, never_erased, registration_problems, root_problems};
 use super::state::{Backup, STATE_FILE, State};
 use super::stick;
 use super::{CANCEL, Next, Opened, Station, Want, key_bytes, key_problems, now, read_manifest};
@@ -424,11 +424,13 @@ impl Station<'_> {
 
         self.screen("restore");
         self.say(&format!("All caches are there. {} registration files are newer than the backup.", found.files.len()));
+        found.unread.iter().for_each(|w| self.say(w));
         let ks = self.stick_to_restore(&state, &manifest, &backup.luks, &public, &password)?;
-        self.write_restored(&ks, state, &manifest, &files, &found, &from, &password)?;
+        let wrong = self.write_restored(&ks, state, &manifest, &files, &found, &from, &password)?;
 
         self.screen("restored");
         self.say(&format!("RESTORED: {} keys on a new KEYSTORE stick, every key checked.", manifest.keys.len()));
+        found.unread.iter().chain(&wrong).for_each(|w| self.say(&format!("\n{w}")));
         self.say(
             "\nIf the old KEYSTORE stick turns up, destroy it. Two sticks that sign with the same keys can use one",
         );
@@ -472,7 +474,9 @@ impl Station<'_> {
         let gvr = state.net()?.genesis_validators_root;
         let exports: Vec<Interchange> =
             c.exports.into_iter().map(|e| e.1).filter(|e| e.check_chain(&gvr).is_ok()).collect();
+        let unread = c.unread.iter().map(|(name, why)| format!("WARNING: {name} was not read: {why}")).collect();
         if signed {
+            all_read(&c.unread)?;
             let listed = |m: &&KeyEntry| exports.iter().any(|e| e.pubkeys().iter().any(|p| hex::encode(p) == m.pubkey));
             let missing: Vec<u32> = manifest.keys.iter().filter(|m| !listed(m)).map(|m| m.account).collect();
             if missing.len() == manifest.keys.len() {
@@ -513,10 +517,10 @@ impl Station<'_> {
             let used = registrations.iter().flat_map(|f| &f.entries).map(|e| &e.registration);
             let used: Vec<_> = used.filter(|r| r.xmss_pubkey == pubkey).map(|r| (r.leaf, r.leaf)).collect();
             h.add_ranges(&pubkey, &used);
-            exports.iter().for_each(|e| h.add_ranges(&pubkey, &e.history(&pubkey)));
+            exports.iter().for_each(|e| h.merge(&pubkey, e));
             histories.push(h);
         }
-        Ok(Newer { caches, files: newer, histories })
+        Ok(Newer { caches, files: newer, histories, unread })
     }
 
     /// The new KEYSTORE USB of a restore, or the one on which this restore was cut.
@@ -560,6 +564,7 @@ impl Station<'_> {
     }
 
     /// Writes the KEYSTORE USB of a restore and checks every key. The run record says `restoring` until all is there.
+    /// Returns the warnings for the last screen.
     #[allow(clippy::too_many_arguments)]
     fn write_restored(
         &self,
@@ -570,7 +575,7 @@ impl Station<'_> {
         found: &Newer,
         public: &FsPath,
         password: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let root = &ks.root;
         let text = |e: pqkeygen_core::ckpt::Error| e.to_string();
         let mounted = || match [root.as_path(), public].iter().find(|d| !self.host.is_mounted(d)) {
@@ -592,6 +597,7 @@ impl Station<'_> {
         kill_point("restore started");
         for (name, bytes) in files.0.iter().chain(&found.files).filter(|f| f.0 != MANIFEST) {
             write_private(&root.join(name), bytes).map_err(text)?;
+            output::drop_from_memory(&root.join(name));
         }
         let gvr = state.net()?.genesis_validators_root;
         for ((m, h), caches) in manifest.keys.iter().zip(&found.histories).zip(&found.caches) {
@@ -599,10 +605,12 @@ impl Station<'_> {
             let dir = root.join(KEYS_DIR);
             let name = m.signing_protection.as_ref().expect("Files::read has it");
             pqkeygen_core::protection::write(&dir.join(name), h).map_err(|e| e.to_string())?;
+            output::drop_from_memory(&dir.join(name));
             kill_point("restore leaves");
             for (src, f) in caches.iter().zip(m.caches()) {
                 let bytes = output::read_untrusted(src, f.bytes).map_err(|e| e.to_string())?;
                 write_private(&dir.join(&f.file), &bytes).map_err(text)?;
+                output::drop_from_memory(&dir.join(&f.file));
             }
             kill_point("restore caches");
             let bad = key_problems(root, manifest, m, Some(password), Some(&gvr), true);
@@ -615,6 +623,7 @@ impl Station<'_> {
         if !bad.is_empty() {
             return Err(format!("{}. The restore is not complete", bad.join("; ")));
         }
+        let wrong = root_problems(root, manifest).into_iter().map(|why| format!("WARNING: {why}")).collect();
         for d in [KEYS_DIR, REG_DIR] {
             output::sync_dir(&root.join(d)).map_err(|e| e.to_string())?;
         }
@@ -632,7 +641,8 @@ impl Station<'_> {
             state.backups.iter_mut().for_each(|b| b.old = true);
         }
         state.restoring = false;
-        state.save(root)
+        state.save(root)?;
+        Ok(wrong)
     }
 }
 
@@ -644,6 +654,8 @@ struct Newer {
     files: Vec<(String, Vec<u8>)>,
     /// The used leaves of each key of the manifest: of the backup, the registrations and the exports.
     histories: Vec<Interchange>,
+    /// Files that could be exports and cannot be read, as warnings.
+    unread: Vec<String>,
 }
 
 #[cfg(test)]

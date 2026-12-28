@@ -115,6 +115,7 @@ impl Host for Fake {
         let public = self.public.lock().unwrap().map(|k| fs(k, 2));
         let disk = |name: &str, luks, fs| Disk {
             name: name.into(),
+            seq: 1,
             bytes: 16 << 30,
             model: format!("Fake {name}"),
             usb: true,
@@ -132,6 +133,9 @@ impl Host for Fake {
             v.push(disk(n, self.spare_luks(n).map(|l| l.0), None));
         }
         v
+    }
+    fn is_same(&self, d: &Disk) -> bool {
+        d.seq == 1 && !self.root.join("swapped").exists()
     }
     fn format_keystore(&self, d: &Disk, label: &str, passphrase: &str) -> Result<PathBuf, String> {
         let open = self.open.lock().unwrap().clone();
@@ -617,6 +621,9 @@ fn blocks_with_a_network_interface() {
         fn disks(&self) -> Vec<Disk> {
             self.0.disks()
         }
+        fn is_same(&self, _: &Disk) -> bool {
+            unreachable!()
+        }
         fn format_keystore(&self, d: &Disk, l: &str, p: &str) -> Result<PathBuf, String> {
             self.0.format_keystore(d, l, p)
         }
@@ -770,6 +777,25 @@ fn leaves(host: &Fake, index: u32) -> Vec<(u32, u32)> {
     let file = host.ks().join(KEYS_DIR).join(k.names().signing_protection());
     let h = protection::read(&file, &[0x21; 32]).unwrap().unwrap();
     h.history(&pqkeygen_core::hex::decode_array(&k.pubkey).unwrap())
+}
+
+/// The text of an EIP-8559 file with a block and an attestation for each key.
+fn with_records(e: &protection::Interchange) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&e.to_json()).unwrap();
+    for item in v["data"].as_array_mut().unwrap() {
+        item["signed_blocks"] = serde_json::json!([{ "slot": "64" }]);
+        item["signed_attestations"] = serde_json::json!([{ "source_epoch": "1", "target_epoch": "2" }]);
+    }
+    v.to_string()
+}
+
+/// The numbers of blocks and attestations in a key's file.
+fn records_in(dir: &std::path::Path, index: u32) -> (usize, usize) {
+    let k = read_manifest(dir).unwrap().keys.into_iter().find(|k| k.account == index).unwrap();
+    let bytes = std::fs::read(dir.join(KEYS_DIR).join(k.names().signing_protection())).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let n = |k: &str| v["data"][0][k].as_array().unwrap().len();
+    (n("signed_blocks"), n("signed_attestations"))
 }
 
 /// The newest registration file of a folder.
@@ -927,6 +953,14 @@ fn a_key_that_is_in_a_signer_needs_its_export() {
     assert!(text.contains("(2 signed now"), "{text}");
     assert!(leaves(&host, 0).contains(&(5 << 20, 5 << 20)) && leaves(&host, 0).len() == 2);
     assert!(leaves(&host, 1).contains(&(6 << 20, 6 << 20)));
+    assert_eq!(records_in(&host.ks(), 0), (0, 0));
+    // The signer went on. The keys do not sign again, and their files get what the new export has.
+    export.record(&pk(0), 7 << 20);
+    std::fs::write(host.stick().join("export.json"), with_records(&export)).unwrap();
+    let text = with_export(&SIGN);
+    assert!(text.contains("(0 signed now, 2 signed before)"), "{text}");
+    assert!(leaves(&host, 0).contains(&(7 << 20, 7 << 20)) && leaves(&host, 0).len() == 3);
+    assert_eq!([records_in(&host.ks(), 0), records_in(&host.ks(), 1)], [(1, 1); 2]);
     // An export of another chain.
     std::fs::write(host.stick().join("export.json"), protection::Interchange::new([1; 32]).to_json()).unwrap();
     assert!(with_export(&STOPPED).contains("is for another chain"));
@@ -1164,14 +1198,197 @@ fn an_index_that_was_used_is_refused() {
     done_with(host);
 }
 
+/// Register right after the build: the stick with the list also had a used-leaf file, which only menu 6 reads.
+#[test]
+fn registering_after_the_build_does_not_forget_an_export() {
+    let host = Fake::new("export-at-start");
+    host.used_public(Fs::Fat32);
+    bring(&host, &[(1, Some(0), 0), (2, Some(1), 0)]);
+    let mut other = protection::Interchange::new([0x21; 32]);
+    other.record(&[9; 40], 5);
+    let file = host.stick().join("other-tool.json");
+    std::fs::write(&file, other.to_json()).unwrap();
+    let mut input = brought_details();
+    input.extend(sticks_as_they_are());
+    input.extend(["r", "n", "", "p"]);
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    assert!(term.text().contains("STOPPED: your stick had used-leaf files"), "{}", term.text());
+    assert!(leaves(&host, 0).is_empty());
+    // Menu 6 without that stick asks.
+    let term = Script::new(&["", "6", "", "n", "", "1", LUKS, "1", "n", "", "p"]);
+    run(&term, &host).unwrap();
+    assert!(term.text().contains("There is none now") && term.text().contains("STOPPED: put that stick in"));
+    assert!(leaves(&host, 0).is_empty());
+    // One of another chain is none.
+    std::fs::write(&file, protection::Interchange::new([1; 32]).to_json()).unwrap();
+    let term = Script::new(&["", "6", "y", "3", "", "n", "", "1", LUKS, "1", "n", "", "p"]);
+    run(&term, &host).unwrap();
+    assert!(term.text().contains("STOPPED: put that stick in"), "{}", term.text());
+    assert!(State::load(&host.ks()).unwrap().unwrap().had_exports);
+    // With it, one key signs, and both have its records.
+    for k in &read_manifest(&host.ks()).unwrap().keys {
+        other.record(&pqkeygen_core::hex::decode_array(&k.pubkey).unwrap(), 5);
+    }
+    std::fs::write(&file, with_records(&other)).unwrap();
+    bring(&host, &[(1, Some(0), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    assert!(!State::load(&host.ks()).unwrap().unwrap().had_exports);
+    assert_eq!((leaves(&host, 0).len(), leaves(&host, 1)), (2, vec![(5, 5)]));
+    assert_eq!([records_in(&host.ks(), 0), records_in(&host.ks(), 1)], [(1, 1); 2]);
+    // The other key signs later, without that file.
+    std::fs::remove_file(&file).unwrap();
+    bring(&host, &[(2, Some(1), 0)]);
+    assert!(register_run(&host, &["", "", "yes", "", ""]).contains("(1 signed now"));
+    assert_eq!(leaves(&host, 1).len(), 2);
+    done_with(host);
+}
+
+/// The other name of a disk between the question and the erasing.
+#[test]
+fn a_disk_that_was_swapped_is_not_erased() {
+    let host = Fake::new("swapped");
+    host.used_public(Fs::Fat32);
+    std::fs::write(host.root.join("swapped"), "").unwrap();
+    let mut input = details_input();
+    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", "p"]);
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    assert!(term.text().contains("STOPPED: sdx is not the disk any more that you confirmed"), "{}", term.text());
+    assert!(host.luks.lock().unwrap().is_none() && !host.ks().exists());
+    // The PUBLIC USB, erased on request.
+    std::fs::remove_file(host.root.join("swapped")).unwrap();
+    let host = Fake::at(host.root.clone());
+    let mut input = details_input();
+    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", "", "f", "no", "", "p"]);
+    run(&Script::new(&input), &host).unwrap();
+    assert_eq!(files(&host.public_dir()), ["photos"]);
+    done_with(host);
+}
+
+/// A label on a stick cannot send control codes to the terminal.
+#[test]
+fn labels_are_printable() {
+    let host = Fake::new("label");
+    let mut d = host.disks().remove(0);
+    d.luks = Some("A\x1b[2JB".into());
+    d.model = "M\x1b]0;x\x07".into();
+    assert!(d.describe().contains("LUKS A?[2JB") && !d.describe().contains('\x1b'), "{}", d.describe());
+    done_with(host);
+}
+
+fn check_run(host: &Fake, more: &[&'static str]) -> String {
+    let mut input = vec!["", "4", "", "1", LUKS, PW];
+    input.extend(more);
+    let term = Script::new(&input);
+    run(&term, host).unwrap();
+    term.text()
+}
+
+/// "Check a key USB" and the PUBLIC USB: files of a desktop do no harm, a changed cache is found, and so is a run that is
+/// not finished.
+#[test]
+fn check_compares_with_the_keystore_usb() {
+    let host = with_list("check-public", &[(1, Some(0), 0), (2, Some(1), 0)]);
+    let with_public = ["", "", "1", "", "p"];
+    for n in [".DS_Store", "._x", "Thumbs.db", "desktop.ini"] {
+        std::fs::write(host.folder().join(KEYS_DIR).join(n), "x").unwrap();
+    }
+    let text = check_run(&host, &with_public);
+    assert!(text.contains("Check PASSED"), "{text}");
+    // The stick is still the one of this run.
+    let term = Script::new(&register_input(&SIGN));
+    run(&term, &host).unwrap();
+    assert!(term.text().contains("(2 signed now"), "{}", term.text());
+    // A changed cache, with a SHA256SUMS that fits it.
+    let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
+    let cache = host.folder().join(KEYS_DIR).join(&k.nodes().file);
+    let bytes = std::fs::read(&cache).unwrap();
+    std::fs::write(&cache, vec![7; bytes.len()]).unwrap();
+    std::fs::write(host.folder().join(SUMS_FILE), sums_lines(&host.folder()).unwrap()).unwrap();
+    let text = check_run(&host, &with_public);
+    assert!(text.contains("a cache on the PUBLIC USB differs") && text.contains("Check FAILED"), "{text}");
+    std::fs::write(&cache, &bytes).unwrap();
+    std::fs::write(host.folder().join(SUMS_FILE), sums_lines(&host.folder()).unwrap()).unwrap();
+    let mut st = State::load(&host.ks()).unwrap().unwrap();
+    st.finished = false;
+    st.save(&host.ks()).unwrap();
+    let text = check_run(&host, &with_public);
+    assert!(text.contains("the run is NOT FINISHED") && !text.contains("PASSED"), "{text}");
+    done_with(host);
+}
+
+/// The proof does not sign the VRF root, so a changed registration file still verifies.
+#[test]
+fn a_changed_vrf_root_is_put_right() {
+    let host = with_list("vrf-root", &[(1, Some(0), 0), (2, Some(1), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(2 signed now"));
+    let (name, _, entries) = registered(&host.ks());
+    let bad: Vec<_> = entries.iter().map(|e| e.with_vrf_root([0xee; 40]).unwrap()).collect();
+    let time: u64 = name.trim_start_matches("pq_registration_data-").trim_end_matches(".json").parse().unwrap();
+    let later = host.ks().join("pq_registrations").join(crate::register::file_name(time + 1));
+    std::fs::write(&later, pqkeygen_core::register::write_entries(&bad)).unwrap();
+    let text = check_run(&host, &["s", "", "p"]);
+    assert!(text.contains("index 0 has a VRF root that is not of its key") && text.contains("Check FAILED"), "{text}");
+    // Index 1 is not in the list this time. It shows, and it is right in the new file too.
+    bring(&host, &[(1, Some(0), 0)]);
+    let text = register_run(&host, &["", "", "CHANGE", "yes", "", ""]);
+    assert!(text.contains("CHANGED: the registration file has the VRF root eeeeeeeeeeeeeeee..."), "{text}");
+    assert!(
+        text.contains("from before, not in the list") && text.contains("(0 signed now, 1 signed before)"),
+        "{text}"
+    );
+    let now = registered(&host.ks()).2;
+    assert_eq!(now.len(), 2);
+    for (a, b) in now.iter().zip(&entries) {
+        assert_eq!(a.registration.calldata, b.registration.calldata);
+    }
+    assert!(check_run(&host, &["s", "", "p"]).contains("Check PASSED"));
+    done_with(host);
+}
+
+/// A used-leaf file on the stick counts, whatever the operator says about signers, and one that cannot be read is named.
+#[test]
+fn every_used_leaf_file_on_the_stick_counts() {
+    let host = with_list("other-tool", &[(1, Some(0), 0)]);
+    let pk = pqkeygen_core::hex::decode_array(&read_manifest(&host.ks()).unwrap().keys[0].pubkey).unwrap();
+    let mut other = protection::Interchange::new([0x21; 32]);
+    other.record(&pk, 5);
+    std::fs::write(host.stick().join("other-tool.json"), other.to_json()).unwrap();
+    // One of another chain does not stop a key that is in no signer.
+    std::fs::write(host.stick().join("chain.json"), protection::Interchange::new([1; 32]).to_json()).unwrap();
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    assert!(leaves(&host, 0).contains(&(5, 5)) && leaves(&host, 0).len() == 2, "{:?}", leaves(&host, 0));
+    std::fs::remove_file(host.stick().join("chain.json")).unwrap();
+    // A newer export that was cut.
+    other.record(&pk, 7);
+    let cut = other.to_json();
+    std::fs::write(host.stick().join("newer.json"), &cut[..cut.len() - 5]).unwrap();
+    let mut input = register_input(&[]);
+    input.truncate(6);
+    input[5] = "y";
+    input.extend(["", "p"]);
+    let term = Script::new(&input);
+    run(&term, &host).unwrap();
+    let text = term.text();
+    assert!(text.contains("NOT READ     newer.json: it is not complete JSON"), "{text}");
+    assert!(text.contains("STOPPED: newer.json on the stick cannot be read"), "{text}");
+    done_with(host);
+}
+
 /// The registrations could not be written to the PUBLIC USB: they are on the KEYSTORE USB, and another stick gets them.
 #[test]
 fn another_public_stick_when_writing_fails() {
     let host = with_list("copy-fails", &[(1, Some(0), 0)]);
     std::fs::write(host.folder().join("pq_registrations"), "in the way").unwrap();
     // [Enter] take another, it is in, disk 2 (sdz), use it.
-    let text = register_run(&host, &["", "yes", "", "", "2", "", "", ""]);
+    // The stick with the list is not erased, not even here.
+    let mut st = State::load(&host.ks()).unwrap().unwrap();
+    st.list_stick = None;
+    st.save(&host.ks()).unwrap();
+    let text = register_run(&host, &["", "yes", "", "", "2", "f", "2", "", "", ""]);
     assert!(text.contains("The registrations are safe on the KEYSTORE USB"), "{text}");
+    assert!(text.contains("so the station does not erase it"), "{text}");
     let folder = host.stick().join(host.folder().file_name().unwrap());
     assert_eq!(registered(&folder).1, registered(&host.ks()).1);
     assert_eq!(leaves(&host, 0).len(), 1);
@@ -1207,9 +1424,14 @@ fn recover_keeps_the_leaves_of_registrations() {
     assert_eq!(text.matches(RECOVER_WARNING).count(), 2, "at the start and at the end: {text}");
     assert_eq!(leaves(&host, 0), used);
     assert!(leaves(&host, 1).is_empty());
+    // The caches are in the folder of the earlier run, before and after the registration has made one for this run.
+    let with_public = ["", "", "1", "", "p"];
+    assert!(check_run(&host, &["s", "", "p"]).contains("Check PASSED"));
     // The recovered key does not sign again for the same validator.
     let text = register_run(&host, &SIGN);
     assert!(text.contains("(0 signed now, 1 signed before)"), "{text}");
+    let text = check_run(&host, &with_public);
+    assert!(text.contains("the folder of an earlier run") && text.contains("Check PASSED"), "{text}");
     let again = registered(&host.folder());
     assert_eq!(again.2[0].registration.calldata, first.2[0].registration.calldata);
     assert_eq!(leaves(&host, 0), used);
@@ -1595,7 +1817,7 @@ fn restore_needs_the_export_of_a_signer() {
     let export = |root: [u8; 32]| {
         let mut e = protection::Interchange::new(root);
         e.record(&pk(0), 5 << 20);
-        std::fs::write(host.public_dir().join("export.json"), e.to_json()).unwrap();
+        std::fs::write(host.public_dir().join("export.json"), with_records(&e)).unwrap();
     };
     export([1; 32]);
     let text = go(&host, &stop);
@@ -1617,6 +1839,38 @@ fn restore_needs_the_export_of_a_signer() {
     let text = go(&host, &input);
     assert!(text.contains("RESTORED"), "{text}");
     assert_eq!((leaves_in(&sdc, 0), leaves_in(&sdc, 1)), (vec![(5 << 20, 5 << 20)], vec![]));
+    assert_eq!([records_in(&sdc, 0), records_in(&sdc, 1)], [(1, 1), (0, 0)]);
+    done_with(host);
+}
+
+/// A registration file that somebody changed on the PUBLIC USB: its leaves count, the restore goes on and says so.
+#[test]
+fn restore_with_a_changed_registration() {
+    let host = keys_and_sdb("restore-root");
+    first_backup(&host);
+    sign(&host, &["", "m", "p"]);
+    let used = [leaves(&host, 0), leaves(&host, 1)];
+    let (name, bytes, entries) = registered(&host.folder());
+    let bad: Vec<_> = entries.iter().map(|e| e.with_vrf_root([0xee; 40]).unwrap()).collect();
+    let dir = host.folder().join("pq_registrations");
+    std::fs::write(dir.join(&name), pqkeygen_core::register::write_entries(&bad)).unwrap();
+    // A name with an absurd time would use up the times for new files. It is found before anything is erased.
+    let absurd = dir.join(crate::register::file_name(crate::register::MAX_TIME_BROUGHT));
+    std::fs::write(&absurd, &bytes).unwrap();
+    host.lose_ks();
+    let sdc = host.spare("sdc");
+    let text = go(&host, &restore_input("n", &["p"]));
+    assert!(text.contains("the time in the name cannot be right") && host.spare_luks("sdc").is_none(), "{text}");
+    std::fs::remove_file(&absurd).unwrap();
+    std::fs::write(host.public_dir().join("cut.json"), "{").unwrap();
+    let text = go(&host, &restore_input("n", &NEW_SDC));
+    assert!(text.contains("WARNING: the registration of index 0 has a VRF root that is not of its key"), "{text}");
+    // On the last screen, where the operator can read it.
+    let last = text.split("==== restored").last().unwrap();
+    assert!(last.contains("RESTORED: 2 keys") && last.contains("index 1 has a VRF root"), "{text}");
+    assert!(last.contains("WARNING: cut.json was not read: it is not complete JSON"), "{text}");
+    assert_eq!([leaves_in(&sdc, 0), leaves_in(&sdc, 1)], used);
+    assert!(crate::register::lock(&sdc).is_ok(), "menu 6 can write it again");
     done_with(host);
 }
 

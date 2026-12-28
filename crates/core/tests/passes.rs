@@ -584,6 +584,28 @@ fn edac_errors_during_a_build_are_reported_and_uncorrected_ones_fail_the_key() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// After a failed check nothing of the key is used again: node 60 is wrong too, and no sample has seen it.
+#[test]
+fn a_failed_key_is_built_again_from_the_start() {
+    let s = seeds(33);
+    let dir = tmp("failed-again");
+    let key = CkptKey::random().unwrap();
+    let edac = edac("edac-again", 0, 0);
+    let o = Options { edac_dir: edac.clone(), ..opts(Some(1)) };
+    let fault = Fault::Transient { tree: Tree::Xmss, node: 60, hits: vec![1] };
+    let mut backend = Flaky::new(DeviceKind::DiscreteGpu, fault);
+    backend.edac = Some((1, edac.clone(), 0, 1));
+    let (r, _) = build(&s, 16, &mut backend, &dir, &key, &o);
+    let err = r.err().expect("an uncorrected memory error fails the key").to_string();
+    assert!(err.contains("uncorrected") && err.contains("The checkpoints of this key are removed"), "{err}");
+    let (r, _) = build(&s, 16, &mut Flaky::new(DeviceKind::DiscreteGpu, Fault::None), &dir, &key, &o);
+    let out = r.unwrap();
+    assert_eq!((out.report.xmss_reused, out.report.vrf_reused), (0, 0));
+    assert_eq!(out.pubkey, reference(&s, 16).0);
+    let _ = std::fs::remove_dir_all(&edac);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A stand-in for a level-10 node: any fixed function of `j` does for the passes machinery.
 fn fake_node(j: u64) -> [u8; 20] {
     let mut v = [0u8; 20];

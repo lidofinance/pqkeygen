@@ -86,6 +86,9 @@ the ERC-8517 path, the key's public parameter `P` and its position, so a valid u
 position. Before folding, every unit is read and checked again: no unchecked byte is folded. The unit size is fixed, so
 any backend resumes any other's units.
 
+When a check fails (`VERIFICATION FAILED`), the tool removes the checkpoints of that key, and the next run builds all of it
+again: a check shows that one node is wrong, but not which others are.
+
 The passes resume too, mid-schedule. A unit's first build is its checkpoint file. With two or more passes each unit also
 has a marker next to the units (`xmss-builds-*`, `vrf-builds-*`): a record under the same HMAC scheme and header, with
 its own scheme byte (5 and 6; the old second pass's hash-only markers had 3 and 4 and are not read), whose body is
@@ -110,6 +113,8 @@ A key sealed by the platform to an attested image is not built.
 
 ## Secrets in memory
 
+- The program's allocator wipes every block of up to 64 KiB when it is freed, so that copies of a mnemonic or a password in
+  text helpers do not stay in memory.
 - The mnemonic, passphrase, BIP-39 seed, account seeds and key seeds sit in `Zeroizing` buffers. leanVM's key contexts
   (`crates/backend/src/tree.rs`) wipe their seed copies and the VRF secrets of each subtree; leanVM's
   `LeanXmssExpandedSecretKey` (used for the cache check) wipes its seed and `SK.prf` on drop, its `VrfKey` does not wipe

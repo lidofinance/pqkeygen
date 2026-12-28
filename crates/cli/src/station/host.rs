@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pqkeygen_core::ecc::{self, Ecc};
+use pqkeygen_core::json::printable;
 use sha2::{Digest, Sha256};
 
 use super::bootsector::{FileSystem, Kind, identify};
@@ -38,6 +39,8 @@ pub struct Checks {
 pub struct Disk {
     /// `sdb`, `vdc`, ...
     pub name: String,
+    /// The kernel's number of this disk: another disk that gets the same name later has another one.
+    pub seq: u64,
     pub bytes: u64,
     pub model: String,
     pub usb: bool,
@@ -51,7 +54,7 @@ pub struct Disk {
 impl Disk {
     pub fn describe(&self) -> String {
         let what = match (&self.luks, &self.fs) {
-            (Some(l), _) => format!("LUKS {l}"),
+            (Some(l), _) => format!("LUKS {}", printable(l, 48)),
             (_, Some(f)) => format!("{} {}", f.kind.name(), f.label),
             _ => String::new(),
         };
@@ -59,7 +62,7 @@ impl Disk {
             "{:<8} {:>9}  {:<24} {:<8} {what}",
             self.name,
             human_bytes(self.bytes),
-            self.model,
+            printable(&self.model, 60),
             if self.usb { "USB" } else { "INTERNAL" }
         )
     }
@@ -98,6 +101,8 @@ pub trait Host: Sync {
     fn checks(&self) -> Checks;
     /// Disks the station may use: whole disks, not the boot medium, none of them mounted.
     fn disks(&self) -> Vec<Disk>;
+    /// The disk that has the name of `disk` now is still that disk.
+    fn is_same(&self, disk: &Disk) -> bool;
     /// Erases `disk`, writes [`luks_table`], puts LUKS2 with `label` on the partition with `passphrase` and an ext4 file
     /// system inside, and mounts it. One LUKS stick is open at a time: this closes the one before.
     fn format_keystore(&self, disk: &Disk, label: &str, passphrase: &str) -> Result<PathBuf, String>;
@@ -231,6 +236,41 @@ fn luks_dev(disk: &str) -> Option<PathBuf> {
     partition_dev(disk).filter(|p| luks_label(p).is_some())
 }
 
+/// `diskseq` of a disk, 0 if there is none: a number that the kernel gives to one disk only, until the next boot.
+fn disk_seq(name: &str) -> u64 {
+    sys(Path::new("/sys/block").join(name).join("diskseq")).parse().unwrap_or(0)
+}
+
+/// What the disk `name` is. `None` for an empty drive.
+fn read_disk(name: &str) -> Option<Disk> {
+    let base = Path::new("/sys/block").join(name);
+    let read = |seq: u64| {
+        let bytes = sys(base.join("size")).parse::<u64>().ok()? * 512;
+        if bytes == 0 {
+            return None;
+        }
+        let model =
+            format!("{} {}", sys(base.join("device/vendor")), sys(base.join("device/model"))).trim().to_string();
+        let usb = std::fs::canonicalize(&base).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
+        let luks = luks_dev(name).and_then(|d| luks_label(&d));
+        let fs = fat_dev(name).map(|f| f.1);
+        Some(Disk { luks, fs, name: name.into(), seq, bytes, model, usb })
+    };
+    // The number changes if the disk is swapped, and it can change when a new stick is read for the first time. All of
+    // this must be of one disk. If it is not after a few tries, the station does not erase the disk.
+    let mut seq = disk_seq(name);
+    let mut disk = read(seq);
+    for _ in 0..5 {
+        let now = disk_seq(name);
+        if now == seq {
+            break;
+        }
+        seq = now;
+        disk = read(seq);
+    }
+    disk
+}
+
 fn mounted_sources() -> String {
     std::fs::read_to_string("/proc/mounts").unwrap_or_default()
 }
@@ -305,6 +345,9 @@ impl Linux {
     fn erase(&self, disk: &Disk) -> Result<(), String> {
         if mounted_sources().lines().any(|l| l.starts_with(&dev(disk))) {
             return Err(format!("{} is mounted", disk.name));
+        }
+        if !self.is_same(disk) {
+            return Err(format!("{} is another disk now", disk.name));
         }
         run("wipefs", &["--all", "--force", &dev(disk)], None)?;
         // Old partition signatures stay on the disk past the table wipefs removed; zero the first MiB as well.
@@ -405,21 +448,12 @@ impl Host for Linux {
             .into_iter()
             .filter(|n| !boot.contains(n) && !n.starts_with("sr") && !n.starts_with("fd"))
             .filter(|n| !mounts.lines().any(|l| l.starts_with(&format!("/dev/{n}"))))
-            .filter_map(|name| {
-                let base = Path::new("/sys/block").join(&name);
-                let bytes = sys(base.join("size")).parse::<u64>().ok()? * 512;
-                if bytes == 0 {
-                    return None;
-                }
-                let model = format!("{} {}", sys(base.join("device/vendor")), sys(base.join("device/model")))
-                    .trim()
-                    .to_string();
-                let usb = std::fs::canonicalize(&base).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
-                let luks = luks_dev(&name).and_then(|d| luks_label(&d));
-                let fs = fat_dev(&name).map(|f| f.1);
-                Some(Disk { luks, fs, name, bytes, model, usb })
-            })
+            .filter_map(|name| read_disk(&name))
             .collect()
+    }
+
+    fn is_same(&self, disk: &Disk) -> bool {
+        disk.seq != 0 && disk_seq(&disk.name) == disk.seq
     }
 
     fn format_keystore(&self, disk: &Disk, label: &str, passphrase: &str) -> Result<PathBuf, String> {

@@ -284,8 +284,10 @@ pub struct Entry {
 
 /// The keys of an entry that say who made it and not what it registers. They may differ from what this version writes.
 const NOTES: [&str; 4] = ["network_name", "eip8483_source", "tool", "tool_version"];
-/// The most bytes of a registration file. An entry has about 15 KB.
+/// The most bytes of a registration file.
 pub const MAX_FILE: u64 = 64 << 20;
+/// The most registrations that one file gets, so that it stays below [`MAX_FILE`]. An entry has 10.3 KB.
+pub const MAX_ENTRIES: usize = 5000;
 
 impl Entry {
     /// One entry of the registration file. It has every key of an EthStaker deposit CLI `pq_registration_data`
@@ -361,11 +363,21 @@ impl Entry {
 
     /// The same proof with another sweep threshold, which the proof does not sign.
     pub fn with_sweep_threshold(&self, eth: u16) -> Result<Self, Error> {
+        self.with(eth, self.registration.vrf_root)
+    }
+
+    /// The same proof with the VRF root of the key. The proof does not sign the root, so a changed file can have another.
+    pub fn with_vrf_root(&self, root: [u8; 40]) -> Result<Self, Error> {
+        self.with(self.registration.request.sweep_threshold, root)
+    }
+
+    fn with(&self, eth: u16, root: [u8; 40]) -> Result<Self, Error> {
         check_sweep_threshold(eth)?;
         let mut e = self.clone();
         let reg = &mut e.registration;
         reg.request.sweep_threshold = eth;
-        let pq_data = reg.calldata[48..128].try_into().expect("80 bytes");
+        reg.vrf_root = root;
+        let pq_data: [u8; PQ_DATA_LEN] = [reg.xmss_pubkey, root].concat().try_into().expect("80 bytes");
         reg.calldata = validator_calldata(reg.request.eip8483, &reg.request.bls_pubkey, &pq_data, eth, &reg.signature);
         check_validator_calldata(reg.request.eip8483, reg.request.chain_id.into(), &reg.calldata)?;
         Ok(e)

@@ -1,9 +1,41 @@
 //! Process setup and host checks (Linux and macOS).
 
+use std::alloc::{GlobalAlloc, Layout};
 use std::io::{BufRead, Write};
 use std::os::fd::AsRawFd;
 
 use zeroize::Zeroizing;
+
+/// An allocator that wipes every block of up to [`MAX_WIPED`] bytes before it frees it. Text helpers, the standard library
+/// and other crates make copies of a mnemonic or a password that nobody else wipes. Memory that a GPU library allocates
+/// itself is not covered, nor is the stack.
+pub struct Wiping<A>(pub A);
+
+/// Text, seeds and passwords are far smaller. Larger blocks are tree nodes, and a build frees many gigabytes of them.
+const MAX_WIPED: usize = 64 << 10;
+
+// SAFETY: every call goes to `A` with the caller's own arguments. The default `realloc` allocates, copies and frees, so
+// the old block of a buffer that grows is wiped too.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Wiping<A> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { self.0.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { self.0.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        unsafe {
+            if layout.size() <= MAX_WIPED {
+                p.write_bytes(0, layout.size());
+                // The compiler may drop writes to memory that is freed next. It has to assume that this reads them.
+                std::arch::asm!("/* {0} */", in(reg) p, options(nostack, preserves_flags, readonly));
+            }
+            self.0.dealloc(p, layout)
+        }
+    }
+}
 
 /// No core dumps, files private by default, and on Linux not ptrace-able by other users' processes. macOS has no
 /// PR_SET_DUMPABLE; there only the first two apply.
@@ -212,7 +244,75 @@ pub fn read_secret_file(path: &std::path::Path) -> Result<Zeroizing<String>, Str
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::System;
+    use std::cell::Cell;
+
     use super::*;
+
+    const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    thread_local! {
+        /// Blocks of this thread that were freed with one of the longer words of [`PHRASE`] in them.
+        static LEFT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Looks at every block that is freed.
+    struct Watch;
+
+    unsafe impl GlobalAlloc for Watch {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            if l.size() <= MAX_WIPED {
+                let block = unsafe { std::slice::from_raw_parts(p, l.size()) };
+                if block.windows(7).any(|w| w == b"sausage" || w == b"SAUSAGE") {
+                    let _ = LEFT.try_with(|c| c.set(c.get() + 1));
+                }
+            }
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+
+    /// The tests run on the allocator of the program, with the watch below it.
+    #[global_allocator]
+    static ALLOC: Wiping<Watch> = Wiping(Watch);
+
+    #[test]
+    fn freed_memory_has_no_secret() {
+        // The watch sees a block that is not wiped.
+        let l = Layout::array::<u8>(PHRASE.len()).unwrap();
+        unsafe {
+            let p = Watch.alloc(l);
+            p.copy_from(PHRASE.as_ptr(), PHRASE.len());
+            Watch.dealloc(p, l);
+        }
+        assert_eq!(LEFT.take(), 1);
+
+        let file = std::env::temp_dir().join(format!("pqkeygen-secret-{}", std::process::id()));
+        std::fs::write(&file, PHRASE).unwrap();
+        assert_eq!(read_secret_file(&file).unwrap().len(), PHRASE.len());
+        std::fs::write(&file, [PHRASE.as_bytes(), b"\xff"].concat()).unwrap();
+        assert!(read_secret_file(&file).is_err());
+        std::fs::remove_file(&file).unwrap();
+        // Copies that nothing wipes on its own.
+        let mut line = String::new();
+        std::io::BufReader::new(PHRASE.as_bytes()).read_line(&mut line).unwrap();
+        for _ in 0..9 {
+            line.push_str(&format!(" {}", PHRASE.to_uppercase()));
+        }
+        drop(line);
+        let m = pqkeygen_core::derive::Mnemonic::parse(PHRASE, None).unwrap();
+        assert_eq!(m.to_seed(PHRASE).len(), 64);
+        drop(m);
+        drop(pqkeygen_core::keystore::encode_password(PHRASE));
+        #[cfg(target_os = "linux")]
+        {
+            drop(crate::station::words::parse_typed(&PHRASE.to_uppercase()).unwrap());
+            drop(crate::station::words::grid(PHRASE));
+        }
+        assert_eq!(LEFT.take(), 0);
+    }
 
     fn iface(root: &std::path::Path, name: &str, state: &str, flags: &str) {
         let d = root.join(name);

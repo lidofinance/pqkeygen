@@ -30,6 +30,10 @@ use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::{ecc, hex, output};
 use zeroize::Zeroizing;
 
+#[cfg(not(test))]
+#[global_allocator]
+static ALLOC: sys::Wiping<std::alloc::System> = sys::Wiping(std::alloc::System);
+
 const USAGE: &str = "\
 usage:
   pqkeygen list-backends
@@ -224,6 +228,25 @@ fn secret(file: Option<String>, prompt: &str, confirm: bool) -> Result<Zeroizing
     Ok(a)
 }
 
+/// `--passphrase-file` and `--no-passphrase`.
+fn passphrase_args(args: &mut Args) -> Result<(Option<String>, bool), String> {
+    let (file, none) = (args.value("--passphrase-file")?, args.flag("--no-passphrase"));
+    if file.is_some() && none {
+        return Err("--passphrase-file and --no-passphrase contradict each other".into());
+    }
+    Ok((file, none))
+}
+
+/// The BIP-39 passphrase. A typed one is asked twice: a wrong one gives other keys and no error.
+fn passphrase(file: Option<String>) -> Result<Zeroizing<String>, String> {
+    let typed = file.is_none();
+    let a = secret(file, "BIP-39 passphrase (empty for none): ", false)?;
+    if typed && !a.is_empty() && secret(None, "again: ", false)? != a {
+        return Err("the two entries differ".into());
+    }
+    Ok(a)
+}
+
 struct Common {
     backend: Box<dyn SubtreeBackend>,
     opts: Options,
@@ -400,8 +423,7 @@ fn generate(mut args: Args) -> Result<(), String> {
         .map(|l| l.parse())
         .transpose()
         .map_err(|e| format!("--mnemonic-language: {e}"))?;
-    let passphrase_file = args.value("--passphrase-file")?;
-    let no_passphrase = args.flag("--no-passphrase");
+    let (passphrase_file, no_passphrase) = passphrase_args(&mut args)?;
     let password_file = args.value("--keystore-password-file")?;
     let no_keystore = args.flag("--no-keystore") || b < 32;
     let kdf = match args.value("--kdf")?.as_deref() {
@@ -429,21 +451,24 @@ fn generate(mut args: Args) -> Result<(), String> {
     drop(typed);
     confirm_language(mnemonic.languages(), language.is_some())?;
     c.run.mnemonic_languages = mnemonic.languages().to_vec();
-    let passphrase = if no_passphrase {
-        Zeroizing::new(String::new())
-    } else {
-        secret(passphrase_file, "BIP-39 passphrase (empty for none): ", false)?
-    };
+    let passphrase = if no_passphrase { Zeroizing::new(String::new()) } else { passphrase(passphrase_file)? };
     let seed = mnemonic.to_seed(&passphrase);
     drop((mnemonic, passphrase));
     // The folder's other keys, and a used-leaf file that waits for its key, must be of this mnemonic.
     output::check_mnemonic(&c.out, &seed[..]).map_err(|e| e.to_string())?;
     let before = |path: &Path| {
-        let p = output::public_param(&seed[..], path, b)?;
-        output::before_build(&out, path, force, Some(&gvr), Some(&p))
+        let p = output::public_param(&seed[..], path, b).map_err(|e| e.to_string())?;
+        let done = output::before_build(&out, path, force, Some(&gvr), Some(&p)).map_err(|e| e.to_string())?;
+        if !no_keystore && done.as_ref().is_some_and(|e| e.keystore.is_none()) {
+            return Err(format!(
+                "{path}: this key is finished, but it was made without a keystore. Build it again with --force to get \
+                 one, or pass --no-keystore"
+            ));
+        }
+        Ok(done)
     };
     for path in &paths {
-        before(path).map_err(|e| e.to_string())?;
+        before(path)?;
     }
     c.open_ckpt_key()?;
     let password = if no_keystore {
@@ -459,7 +484,7 @@ fn generate(mut args: Args) -> Result<(), String> {
     let mut built = 0;
     for path in &paths {
         // Again: another process may have finished the key by now.
-        if let Some(e) = before(path).map_err(|e| e.to_string())? {
+        if let Some(e) = before(path)? {
             eprintln!("{} {path}: done already (pubkey {}), skipped", elapsed(t0), e.pubkey);
             continue;
         }

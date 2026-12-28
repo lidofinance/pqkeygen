@@ -41,7 +41,7 @@ pub fn known_genesis_validators_root(chain_id: u32) -> Option<[u8; 32]> {
 }
 
 /// One EIP-8559 file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Interchange {
     genesis_validators_root: [u8; 32],
     /// The `data` items as read, each checked when it was read.
@@ -184,6 +184,30 @@ impl Interchange {
             if known.insert(*r) {
                 self.record_range(pubkey, r.0, r.1);
             }
+        }
+    }
+
+    /// Adds everything `other` records for the key and this file lacks: leaf ranges, blocks and attestations. For a key
+    /// with records in two files.
+    pub fn merge(&mut self, pubkey: &[u8; 40], other: &Self) {
+        let of_key = |item: &&Map<String, Value>| pubkey_of(item).ok().as_ref() == Some(pubkey);
+        if !other.items.iter().any(|item| of_key(&item)) {
+            return;
+        }
+        self.add_key(pubkey);
+        self.add_ranges(pubkey, &other.history(pubkey));
+        for k in ["signed_blocks", "signed_attestations"] {
+            let records = |i: &Self| -> Vec<Value> {
+                i.items
+                    .iter()
+                    .filter(of_key)
+                    .flat_map(|item| item[k].as_array().expect("checked when read").clone())
+                    .collect()
+            };
+            let mut known: std::collections::HashSet<String> = records(self).iter().map(Value::to_string).collect();
+            let new: Vec<Value> = records(other).into_iter().filter(|r| known.insert(r.to_string())).collect();
+            let item = self.items.iter_mut().find(|item| of_key(&&**item)).expect("added above");
+            item[k].as_array_mut().expect("checked when read").extend(new);
         }
     }
 
