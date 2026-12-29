@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Runs the workspace tests in the parts that ci.yml runs side by side.
 #
-# usage: ci/test.sh cli | passes | backend | rest
-#        ci/test.sh check   fail unless the four parts have the tests of the full suite and ci.yml runs all four
+# usage: ci/test.sh cli | passes | backend | station | rest
+#        ci/test.sh check   fail unless the five parts have the tests of the full suite and ci.yml runs all five
 #
-# cli, passes and backend name the slow test files. rest is everything else: a new test file lands there by itself.
+# cli, passes and backend name the slow test files, and station has the unit tests of the program, most of them of the
+# station. rest is everything else: a new test file lands there by itself.
 # Every part selects from the whole workspace, so all parts build the crates with the same features.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -12,7 +13,7 @@ cd "$(dirname "$0")/.."
 cli=(cli)
 passes=(passes)
 backend=(conformance metal_emu)
-parts=(cli passes backend rest)
+parts=(cli passes backend station rest)
 
 # Every integration test file of the workspace, by name. Two crates may use one name; cargo runs both. A file with
 # required-features is left out, as a plain cargo test skips it.
@@ -40,7 +41,8 @@ run() {
     esac
     local select=()
     for f in "${files[@]}"; do select+=(--test "$f"); done
-    if [ "$part" = rest ]; then select+=(--lib --bins); fi
+    if [ "$part" = station ]; then select=(--bins); fi
+    if [ "$part" = rest ]; then select+=(--lib); fi
     cargo test --locked --workspace "${select[@]}" -- "$@"
     if [ "$part" = rest ]; then
         cargo test --locked --workspace --doc -- "$@"
@@ -65,7 +67,7 @@ list() {
 }
 
 case ${1:-} in
-cli | passes | backend | rest) run "$1" ;;
+cli | passes | backend | station | rest) run "$1" ;;
 check)
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -74,7 +76,7 @@ check)
         list "$tmp/$p" run "$p" --list
         echo "$p: $(grep -vc '(runs)$' "$tmp/$p") tests"
     done
-    LC_ALL=C sort "$tmp"/{cli,passes,backend,rest} >"$tmp/parts"
+    LC_ALL=C sort "$tmp"/{cli,passes,backend,station,rest} >"$tmp/parts"
     echo "full suite: $(grep -vc '(runs)$' "$tmp/full") tests in $(grep -c '(runs)$' "$tmp/full") binaries"
     if ! grep -qv '(runs)$' "$tmp/full" || ! grep -q '(runs)$' "$tmp/full"; then
         echo "test: found no tests in cargo's output" >&2
