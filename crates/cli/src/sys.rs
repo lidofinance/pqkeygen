@@ -11,8 +11,10 @@ use zeroize::Zeroizing;
 /// itself is not covered, nor is the stack.
 pub struct Wiping<A>(pub A);
 
-/// Text, seeds and passwords are far smaller. Larger blocks are tree nodes, and a build frees many gigabytes of them.
-const MAX_WIPED: usize = 64 << 10;
+/// The largest blocks with secrets are those of a leanVRF subtree of a full key, 3,670,016 bytes, which leanVM does not
+/// wipe. Text, seeds and passwords are far smaller. Larger blocks are tree nodes, which are public. A CPU build takes less
+/// than 1% longer than with a limit of 64 KiB.
+const MAX_WIPED: usize = 4 << 20;
 
 // SAFETY: every call goes to `A` with the caller's own arguments. The default `realloc` allocates, copies and frees, so
 // the old block of a buffer that grows is wiped too.
@@ -272,6 +274,8 @@ mod tests {
     thread_local! {
         /// Blocks of this thread that were freed with one of the longer words of [`PHRASE`] in them.
         static LEFT: Cell<usize> = const { Cell::new(0) };
+        /// Bytes to look for in the blocks of any size that this thread frees, if they are not zero, and how many had them.
+        static BYTES: Cell<([u8; 32], usize)> = const { Cell::new(([0; 32], 0)) };
     }
 
     /// Looks at every block that is freed.
@@ -286,6 +290,13 @@ mod tests {
                 let block = unsafe { std::slice::from_raw_parts(p, l.size()) };
                 if block.windows(7).any(|w| w == b"sausage" || w == b"SAUSAGE") {
                     let _ = LEFT.try_with(|c| c.set(c.get() + 1));
+                }
+            }
+            let (bytes, n) = BYTES.try_with(Cell::get).unwrap_or_default();
+            if bytes != [0; 32] {
+                let block = unsafe { std::slice::from_raw_parts(p, l.size()) };
+                if block.windows(32).any(|w| w == bytes) {
+                    let _ = BYTES.try_with(|c| c.set((bytes, n + 1)));
                 }
             }
             unsafe { System.dealloc(p, l) }
@@ -330,6 +341,30 @@ mod tests {
             drop(crate::station::words::grid(PHRASE));
         }
         assert_eq!(LEFT.take(), 0);
+    }
+
+    /// The blocks with the leanVRF secrets of a full key are the largest ones that the allocator has to wipe.
+    #[test]
+    fn freed_memory_has_no_vrf_secret() {
+        use pqkeygen_backend::tree::VrfKeyContext;
+        let (seed, node) = ([0x5a; 32], 3u64);
+        let ctx = VrfKeyContext::pruned(seed, 0..=u32::MAX).unwrap();
+        let slots = node << ctx.level()..(node + 1) << ctx.level();
+        let secrets = lean_vrf::internals::subtrees(&seed, &(0..1 << 32), slots, ctx.level()).0;
+        for bytes in [secrets[5000][..32].try_into().unwrap(), seed] {
+            BYTES.set((bytes, 0));
+            drop(vec![bytes; MAX_WIPED / 32 + 1]);
+            assert_eq!(BYTES.get().1, 1, "the watch sees a block that is not wiped");
+            BYTES.set((bytes, 0));
+            ctx.subtree_root(node);
+            assert_eq!(BYTES.replace(([0; 32], 0)).1, 0);
+        }
+        // A proof has the secret of its own slot only, so look for the one beside it.
+        let key = lean_vrf::VrfKey::pruned(seed, 0..=(1 << 22) - 1).unwrap();
+        let other = lean_vrf::internals::subtrees(&seed, &(0..1 << 22), 0..1 << 10, 10).0[7];
+        BYTES.set((other[..32].try_into().unwrap(), 0));
+        key.proof(6).unwrap();
+        assert_eq!(BYTES.replace(([0; 32], 0)).1, 0);
     }
 
     fn iface(root: &std::path::Path, name: &str, state: &str, flags: &str) {

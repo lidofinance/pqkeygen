@@ -13,6 +13,7 @@
 mod lists;
 mod progress;
 mod register;
+mod speed;
 // The station mounts and formats disks with Linux calls; it runs only on the ISO.
 #[cfg(target_os = "linux")]
 mod station;
@@ -65,7 +66,7 @@ generate options:
   --mnemonic-file F          mnemonic from a file instead of the terminal
   --mnemonic-language L      the mnemonic's BIP-39 word list: english, chinese_simplified, chinese_traditional,
                              czech, french, italian, japanese, korean, portuguese or spanish (default: detected)
-  --passphrase-file F        BIP-39 passphrase from a file
+  --passphrase-file F        BIP-39 passphrase from a file, which must not be empty
   --no-passphrase            empty BIP-39 passphrase, no prompt
   --keystore-password-file F ERC-8519 keystore password from a file
   --no-keystore              write no keystore (public bundle only, e.g. on a keygen station)
@@ -263,6 +264,10 @@ fn passphrase_args(args: &mut Args) -> Result<(Option<String>, bool), String> {
 fn passphrase(file: Option<String>) -> Result<Zeroizing<String>, String> {
     let typed = file.is_none();
     let a = secret(file, "BIP-39 passphrase (empty for none): ", false)?;
+    // A command behind /dev/fd/N that fails gives nothing, and the keys would be other ones.
+    if !typed && a.is_empty() {
+        return Err("--passphrase-file is empty. For a mnemonic without a passphrase, use --no-passphrase".into());
+    }
     if typed && !a.is_empty() && secret(None, "again: ", false)? != a {
         return Err("the two entries differ".into());
     }
@@ -490,9 +495,25 @@ fn generate(mut args: Args) -> Result<(), String> {
     drop((mnemonic, passphrase));
     // The folder's other keys, and a used-leaf file that waits for its key, must be of this mnemonic.
     output::check_mnemonic(&c.out, &seed[..]).map_err(|e| e.to_string())?;
+    let registered = register::Old::read(&out)?;
     let before = |path: &Path| {
         let p = output::public_param(&seed[..], path, b).map_err(|e| e.to_string())?;
         let done = output::before_build(&out, path, force, Some(&gvr), Some(&p)).map_err(|e| e.to_string())?;
+        let of_key = |e: &pqkeygen_core::register::Entry| {
+            let r = &e.registration;
+            (r.request.chain_id, e.index) == (chain_id, path.account) && r.xmss_pubkey.starts_with(&p)
+        };
+        if done.is_none()
+            && registered.entries().any(of_key)
+            && !output::has_history(&out, path).map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "{path}: {} has a registration of this key, but the key has no signing_protection file in {}. A new one \
+                 would forget the leaves this key has used. Put your latest copy back. Nothing was changed",
+                register::REG_DIR,
+                output::KEYS_DIR
+            ));
+        }
         if !no_keystore && done.as_ref().is_some_and(|e| e.keystore.is_none()) {
             return Err(format!(
                 "{path}: this key is finished, but it was made without a keystore. Build it again with --force to get \

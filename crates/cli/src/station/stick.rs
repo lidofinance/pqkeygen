@@ -79,6 +79,25 @@ pub struct Run {
     pub folder: String,
     /// The finished keys, or why they cannot be read.
     pub keys: Result<Vec<KeyEntry>, String>,
+    /// The registrations of every contract, or why they cannot be read.
+    pub registered: Result<Vec<Registered>, String>,
+}
+
+/// What a registration says about a key.
+pub struct Registered {
+    pub chain_id: u32,
+    pub index: u32,
+    pub pubkey: [u8; 40],
+    pub leaf: u32,
+}
+
+fn registered(folder: &FsPath) -> Result<Vec<Registered>, String> {
+    let old = Old::read(folder).map_err(|e| printable(&e, 400))?;
+    let of = |e: &pqkeygen_core::register::Entry| {
+        let r = &e.registration;
+        Registered { chain_id: r.request.chain_id, index: e.index, pubkey: r.xmss_pubkey, leaf: r.leaf }
+    };
+    Ok(old.entries().map(of).collect())
 }
 
 /// The names in the top folder, sorted.
@@ -234,7 +253,9 @@ fn other_files(root: &FsPath, names: &[String], skip: &[&str], room: &Cell<u64>,
 
 fn runs(root: &FsPath, names: &[String]) -> Vec<Run> {
     let ours = names.iter().filter(|n| n.starts_with(FOLDER) && printable(n, 100) == **n && root.join(n).is_dir());
-    ours.map(|n| Run { folder: n.clone(), keys: read_keys(&root.join(n)) }).collect()
+    let run =
+        |n: &String| Run { folder: n.clone(), keys: read_keys(&root.join(n)), registered: registered(&root.join(n)) };
+    ours.map(run).collect()
 }
 
 /// The folders of earlier runs alone.

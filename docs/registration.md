@@ -63,14 +63,21 @@ does not know. It never skips an entry.
 - A key that has signed for one validator is never linked to another one. Two validators with one key would sign at the
   same one-time leaves. Give the second validator a key with another index.
 - A validator can get a key with another index. This shows as `CHANGED: ...` too. The contract takes the newest call.
+- Anybody can make a registration that verifies for your validator, and the proof does not sign the VRF root. So
+  `register` compares the whole public key and the VRF root of every old registration with the manifest, also for
+  validators that are not in the list. It stops at another key, and puts a wrong VRF root right.
+- If the manifest does not list the key, `--from-mnemonic` builds the key again before it uses the proof again. A
+  registration of such a key has to be in the list, or `register` stops. So a second batch in a folder without a manifest
+  builds the keys of the first one again. Before it asks anything, `register` says how many keys it builds, how many of
+  them only for that check, and about how long that takes.
 - The leaves of all registration files go into the `signing_protection` file if it lacks them, as an older copy does.
 
 If a key is already in a validator client or signer, export that signer's EIP-8559 file and pass it with
 `--signing-protection`. With no file for a key, `register` lists those keys and asks whether they have never signed.
 
 `register` stops, and signs nothing, if a key has more than one `signing_protection` file in `validator_keys`, if the
-file has another time in its name than the key, or if the manifest names a file that is gone. `--no-history` does not
-change that: put your latest copy back.
+file has another time in its name than the key, if the manifest names a file that is gone, or if the file does not list
+the key and so is of another one. `--no-history` does not change that: put your latest copy back.
 
 ## What is signed
 
@@ -142,7 +149,8 @@ refuses to run with a network interface up unless `--allow-network` is given.
 
 `<out>/pq_registrations/pq_registration_data-<unix time>.json`, rewritten after each validator: a JSON array with one
 entry for each validator that the folder has registered at this contract, old and new. So the newest file is always
-complete. Each entry has `role`, `bls_pubkey`, `xmss_pubkey`, `vrf_root`, `sweep_threshold`, `pq_data`, `signature`,
+complete. `register` names the ones that are not in the list. Do not send one of them if that validator has got a newer key
+since, from another folder: the contract takes the newest call. Each entry has `role`, `bls_pubkey`, `xmss_pubkey`, `vrf_root`, `sweep_threshold`, `pq_data`, `signature`,
 `calldata`, `chain_id`, `network_name`, `leaf_index`, `path`, `eip8483` and `eip8483_source`, `contract`, `value_wei`
 (decimal string), `tool` and `tool_version`.
 

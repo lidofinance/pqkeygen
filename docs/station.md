@@ -54,11 +54,13 @@ the menu at every question before the build or the signature, except at the mnem
 3. If you have a stick with `validators.json` or `network.json`, insert it and type `y`. The station only reads it.
    Compare the list code with the one that `validators-file` printed.
 4. For your own mnemonic, say whether it has made post-quantum keys before. The station then has no default for the
-   first index, and refuses an index that an older folder on your sticks shows as used by this mnemonic. If it finds
-   that only on the PUBLIC stick, the run ends there, and the used indices leave it. "Resume" goes on with the others. If
-   none is left, start again with free indices and another KEYSTORE stick. For the old keys use recover. If a key is
-   finished on this KEYSTORE stick and in an older run too, see [below](#a-key-that-was-made-twice). If the station cannot read an older
-   folder, repair that folder first. Resume only then, or if you know that the indices are free.
+   first index, and refuses an index that an older folder on your sticks shows as used by this mnemonic, by its keys or
+   by its registrations. If a signer's exported used-leaf file (EIP-8559) is on the stick with your files, the new keys
+   get the leaves it lists. If the station finds a used index only on the PUBLIC stick, the run ends there, and the used
+   indices leave it. "Resume" goes on with the others. If none is left, start again with free indices and another
+   KEYSTORE stick. For the old keys use recover. If a key is finished on this KEYSTORE stick and in an older run too,
+   see [below](#a-key-that-was-made-twice). If the station cannot read an older folder, repair that folder first. Resume
+   only then, or if you know that the indices are free.
 5. Give the network, the first validator index, the number of validators and the passes. Enter takes the value of
    your file, or Hoodi without one. If your numbers differ from the file, the station asks for a yes. The default is 2
    passes. Without ECC memory the station suggests 3. For a rehearsal, pick a key height below 32, which builds a small
@@ -177,9 +179,10 @@ both dates, for each such key.
   with the PUBLIC stick of this run and let it finish: that stick gets the note only then. A PUBLIC stick that you used for
   this run before and do not use again keeps the key without the note, so do not recover from it. After `n` or `m` the key
   stays as it is.
-- If the other date is the same or later, or the public key is another one, the key stays as it is too. A date is wrong if
-  the clock of the computer was wrong, so find out yourself which stick had the key first. If it is this one, resume with
-  another PUBLIC stick. If it is the other one, do not sign with this one.
+- If the other date is the same or later, if the other run has only a registration of the key, which has no date, or if
+  the public key is another one, the key stays as it is too. A date is wrong if the clock of the computer was wrong, so
+  find out yourself which stick had the key first. If it is this one, resume with another PUBLIC stick. If it is the
+  other one, do not sign with this one.
 - If you do not know, use recover and give it every PUBLIC stick, and the export of every signer that had the key. The new
   KEYSTORE stick then knows every leaf that these files list. Destroy the other ones.
 
@@ -251,8 +254,9 @@ later.
    file has them too.
 5. Type `yes`. For each key the station writes the used leaf to the KEYSTORE stick first and then signs. A key that has
    signed for this validator before does not sign again.
-6. Write down the sha256 of the registration file. It is in `pq_registrations/` in the station's folder on the PUBLIC
-   stick, and on the KEYSTORE stick.
+6. Write down the sha256 of the registration file. If the file has registrations that are not in your list, the last
+   screen gives their indices. Do not send one of them if that validator has got a newer key since. The file is in
+   `pq_registrations/` in the station's folder on the PUBLIC stick, and on the KEYSTORE stick.
 7. Type `b` to make a [backup](#backup) or to update the ones you have.
 
 If the power goes, start again from the menu. If the PUBLIC stick is full or was pulled out, the station asks for

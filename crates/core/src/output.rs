@@ -723,7 +723,8 @@ pub fn find(out: &FsPath, manifest: &Manifest, path: &Path) -> Result<Found, Err
     )))
 }
 
-/// Fails if the manifest names a used-leaf file for the key and it is gone. A new, empty one would forget leaves.
+/// Fails if the manifest names a used-leaf file for the key and it is gone, or is of another key. A new, empty one would
+/// forget leaves.
 pub fn check_history(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
     if let Some(name) = &e.signing_protection
         && !exists(&out.join(KEYS_DIR).join(name))?
@@ -735,7 +736,34 @@ pub fn check_history(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
             out.join(KEYS_DIR).join(name).display()
         )));
     }
-    Ok(())
+    check_history_key(out, e)
+}
+
+/// Fails if the key's used-leaf file is there and does not list the key. pqkeygen writes each file with its key, so a file
+/// was put under the wrong name, and what the key has used is not known.
+pub fn check_history_key(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
+    let file = out.join(KEYS_DIR).join(e.names().signing_protection());
+    let bytes = match fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r.map_err(io(&file))?,
+    };
+    let h = protection::Interchange::parse_any(&bytes);
+    let h = h.map_err(|e| Error::Folder(format!("{}: {e}", file.display())))?;
+    if h.pubkeys().iter().any(|k| hex::encode(k) == e.pubkey) { Ok(()) } else { Err(wrong_history(&e.path, &file)) }
+}
+
+/// Whether a used-leaf file is there for a key, finished or not.
+pub fn has_history(out: &FsPath, path: &Path) -> Result<bool, Error> {
+    Ok(key_files(out, Some(&key_name(path)))?.iter().any(|n| n.starts_with("signing_protection-")))
+}
+
+/// The used-leaf file `file` of a key does not list the key.
+pub fn wrong_history(path: &str, file: &FsPath) -> Error {
+    Error::Folder(format!(
+        "{path}: {} is of another key. This file has to list the leaves this key has used. Put your latest copy of the \
+         right file back under that name. Nothing was changed or signed",
+        file.display()
+    ))
 }
 
 /// The key files in `validator_keys` that the manifest does not list, without those of a cut run.

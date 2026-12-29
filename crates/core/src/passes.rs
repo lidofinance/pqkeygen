@@ -225,6 +225,8 @@ pub struct TreeCounts {
     pub extra_builds: u64,
     /// Nodes the CPU recomputed.
     pub sampled_nodes: usize,
+    /// SHA-256 of each unit as it was accepted. What is used in the end has to be the same.
+    pub digests: Vec<[u8; 32]>,
     /// CPU checks that gave a wrong value once and were outvoted by two recomputes.
     pub cpu_faults: u64,
     pub secs: f64,
@@ -297,7 +299,7 @@ impl<'a, const L: usize> Tree<'a, L> {
                 .map(|c| ((c + 1) * chunk).min(job.count).div_ceil(UNIT_NODES) - c * chunk / UNIT_NODES)
                 .collect(),
             checked: vec![false; nchunks as usize],
-            c: TreeCounts { units: nunits, ..TreeCounts::default() },
+            c: TreeCounts { units: nunits, digests: vec![[0; 32]; nunits as usize], ..TreeCounts::default() },
             seq: 0,
         };
         let what = job.what;
@@ -332,7 +334,7 @@ impl<'a, const L: usize> Tree<'a, L> {
                 }
             }
             if unit.matches >= job.passes {
-                t.accept_quiet(u);
+                t.accept_quiet(u, &body);
             }
         }
         if t.c.reused > 0 || !t.c.rejected.is_empty() {
@@ -661,13 +663,14 @@ impl<'a, const L: usize> Tree<'a, L> {
     }
 
     fn accept(&mut self, u: u64) {
-        self.accept_quiet(u);
         let unit = &mut self.units[u as usize];
-        unit.stored = None;
         unit.parts.clear();
+        let nodes = unit.stored.take().expect("compared just now");
+        self.accept_quiet(u, nodes.as_flattened());
     }
 
-    fn accept_quiet(&mut self, u: u64) {
+    fn accept_quiet(&mut self, u: u64, body: &[u8]) {
+        self.c.digests[u as usize] = Sha256::digest(body).into();
         let unit = &mut self.units[u as usize];
         if !unit.done {
             unit.done = true;

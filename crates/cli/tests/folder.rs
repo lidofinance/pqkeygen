@@ -646,6 +646,15 @@ fn a_cut_key_resumes_after_another_key() {
 /// A key of another size is another key, so it is not "done already". Neither do two passphrase options go together.
 #[test]
 fn options_that_ask_for_another_key() {
+    let empty = Dir::new("empty-passphrase");
+    let file = empty.secret("passphrase.txt", "");
+    for c in [empty.generate("0"), empty.register(0)] {
+        let args: Vec<_> = c.get_args().filter(|a| *a != "--no-passphrase").map(|a| a.to_owned()).collect();
+        let mut c = Command::new(c.get_program());
+        let o = run(c.args(args).arg("--passphrase-file").arg(&file).stdin(Stdio::null()));
+        assert!(!o.status.success() && !empty.out().join("manifest.json").exists());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--passphrase-file is empty"));
+    }
     let d = Dir::new("other-size");
     ok(&mut d.generate("0"));
     let with = |change: &dyn Fn(&mut Vec<std::ffi::OsString>)| {
@@ -838,4 +847,59 @@ fn a_key_takes_over_the_history_that_waits_for_it() {
     assert_eq!(d.history_file(0), d.out().join(file));
     assert_eq!(std::fs::read(d.history_file(0)).unwrap(), bytes);
     assert_eq!(d.history(0).len(), 1);
+}
+
+/// The used-leaf file of one key under the name of another one. Neither command takes it for a key without used leaves.
+#[test]
+fn a_used_leaf_file_of_another_key() {
+    let d = Dir::new("wrong-sp");
+    ok(&mut d.generate("0..2"));
+    let own = std::fs::read(d.history_file(0)).unwrap();
+    std::fs::copy(d.history_file(1), d.history_file(0)).unwrap();
+    let export = d.0.join("signer.json");
+    std::fs::write(&export, &own).unwrap();
+    let why = "is of another key";
+    refused(&d, d.register(0).arg("--no-history"), why);
+    refused(&d, d.register(0).arg("--signing-protection").arg(&export), why);
+    refused(&d, &mut d.generate("0"), why);
+    refused(&d, d.generate("0").arg("--force"), why);
+    std::fs::write(d.history_file(0), &own).unwrap();
+    ok(&mut d.register(0));
+    // Also when the proof is used again.
+    std::fs::copy(d.history_file(1), d.history_file(0)).unwrap();
+    let before = (d.snapshot(), d.registrations().len());
+    let o = run(&mut d.register(0));
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(why));
+    assert_eq!((d.snapshot(), d.registrations().len()), before);
+
+    // Without a manifest, the mnemonic says which key it is.
+    let d = Dir::new("wrong-sp-new");
+    std::fs::create_dir_all(d.keys()).unwrap();
+    let mut other = Interchange::new(gvr());
+    other.record(&[3; 40], 9);
+    let file = d.keys().join(Names::new(&path(0), 1_700_000_000).signing_protection());
+    protection::write(&file, &other).unwrap();
+    refused(&d, d.register(0).arg("--no-history"), why);
+    std::fs::remove_file(&file).unwrap();
+    let export = d.0.join("signer.json");
+    protection::write(&export, &other).unwrap();
+    refused(&d, d.register(0).arg("--signing-protection").arg(&export), "Pass --no-history");
+    // The operator says that this key has never signed, and the file gets it.
+    ok(d.register(0).arg("--signing-protection").arg(&export).arg("--no-history"));
+    ok(d.register(0).arg("--signing-protection").arg(&export));
+}
+
+/// The registration of a key is there, and its used-leaf file is gone. A new, empty file would forget the leaf.
+#[test]
+fn a_registered_key_without_its_used_leaf_file() {
+    let d = Dir::new("lost-sp");
+    ok(d.register(0).arg("--no-history"));
+    let name = std::fs::read_dir(d.keys()).unwrap().map(|e| e.unwrap().path());
+    let file = name.into_iter().find(|p| p.extension().is_some_and(|x| x == "json")).unwrap();
+    let away = d.0.join("away.json");
+    std::fs::rename(&file, &away).unwrap();
+    refused(&d, &mut d.generate("0..2"), "has no signing_protection file in validator_keys");
+    std::fs::rename(&away, &file).unwrap();
+    ok(&mut d.generate("0..2"));
+    assert_eq!((d.history(0).len(), d.history(1).len()), (1, 0));
 }
