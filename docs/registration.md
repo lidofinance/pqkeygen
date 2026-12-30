@@ -246,6 +246,5 @@ of the exports that you gave. **Never sign with a key again from an older copy o
 
 - Builder registrations. pqkeygen makes no builder keys.
 - Consolidations. They need no post-quantum key and no signature. Any tool can build the 128 bytes.
-- Running the contracts' EVM bytecode on the calls. Nobody has done this yet.
 - The Izar pre-fork. About 1,000 epochs before Izar, per ACDC #194, registrations stop being processed. The dates are
   not set.

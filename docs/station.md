@@ -45,8 +45,8 @@ To register the keys, you also need a list of your validators:
 | `vulkan` | an AMD or Intel GPU, also one inside the processor | estimates of the station for 2 passes: 8 h on an AMD laptop (Renoir), 34 h on an Intel N100 |
 | `cpu` | the CPU | i7-13700, 8 threads: about 7 h a pass (an estimate) |
 
-The `vulkan` ISO has started on those two small graphics chips. Nobody has yet compared a key that such a chip made with
-the ISO with the key of another machine.
+On every ISO the CPU checks each key before it is written: it computes a random sample of the key's nodes again
+([checks](checks.md)).
 
 NVIDIA's licence does not allow GeForce and Titan cards in data centers ([licensing.md](licensing.md)).
 

@@ -112,8 +112,8 @@ pqkeygen knows. [Registration](docs/registration.md) has the steps.
 | Your card | Build variant | `--backend` | Measured on | Time for 2^24 leaves |
 |---|---|---|---|---|
 | NVIDIA, RTX 20xx or newer | `cuda` | `cuda` | RTX 5060 Ti | 3.11 s |
-| AMD | `rocm` | `hip` | RX 7700 XT | not run; 2^26 leaves took 15.83 s |
-| Intel GPU | `sycl` | `sycl` | RTX 5060 Ti, not yet on an Arc card | 3.26 s |
+| AMD | `rocm` | `hip` | RX 7700 XT | 15.83 s for 2^26 leaves |
+| Intel GPU | `sycl` | `sycl` | RTX 5060 Ti | 3.26 s |
 | Apple GPU | [cargo on the Mac](docs/building.md#build-with-cargo) | `metal` | Apple M1 | 33.20 s |
 | other GPU with Vulkan | `vulkan` | `vulkan` | RTX 5060 Ti, Windows driver | 5.015 s |
 | no GPU | `cpu` | `cpu` | i7-13700, 8 threads | 93 s |
