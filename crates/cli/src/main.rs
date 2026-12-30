@@ -242,7 +242,7 @@ fn accept_mainnet(flag: bool) -> Result<(), String> {
         return Ok(());
     }
     if !sys::stdin_is_tty() {
-        return Err("stdin is not a terminal, so nobody can confirm mainnet. Pass --i-accept-mainnet".into());
+        return Err("stdin is not a terminal. Pass --i-accept-mainnet to make mainnet keys".into());
     }
     let answer = sys::prompt_line("Make mainnet keys all the same? Type yes to go on [no]: ");
     match answer.map_err(|e| format!("terminal: {e}"))?.trim() {
@@ -376,8 +376,8 @@ impl Setup {
                 }
                 "prompt"
             } else {
-                return Err("one pass and stdin is not a terminal, so nobody can accept the risk above. Pass \
-                            --passes 2, or --i-accept-single-pass. Nothing was written."
+                return Err("stdin is not a terminal. Pass --passes 2, or --i-accept-single-pass to accept \
+                            the risk above. Nothing was written."
                     .into());
             };
             (Some(warning), Some(how.to_string()))
@@ -438,8 +438,8 @@ fn b_arg(args: &mut Args) -> Result<u32, String> {
     }
     if b < 32 {
         eprintln!(
-            "WARNING: pruned key (leaf indices 0..2^{b}). Pruned keys may not be allowed on mainnet, and ERC-8519 \
-             keystores hold full keys only, so no keystore is written."
+            "WARNING: pruned key (leaf indices 0..2^{b}). Pruned keys may not be allowed on mainnet. \
+             They get no keystore."
         );
     }
     Ok(b)

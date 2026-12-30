@@ -1,128 +1,209 @@
 # Offline station
 
-The station is a bootable ISO (Ubuntu 26.04, no network) that starts `pqkeygen station`, a guided keygen. The operator
-answers questions and types no commands. This is the recommended way.
+The station is a bootable ISO that guides you through key generation. It runs Ubuntu 26.04 from RAM, without a network.
+You answer questions and type no commands. This is the recommended way to make keys.
+
+- [Before you start](#before-you-start)
+- [Write the ISO](#write-the-iso)
+- [Run it](#run-it)
+- [Register the keys](#register-the-keys)
+- [What is on the sticks](#what-is-on-the-sticks), and how to [import the keys](#import-the-keys)
+- [Backup](#backup) and [restore](#restore)
+- [Resume, check and recover](#other-menu-entries)
+- [Build the ISO](#build-the-iso)
 
 ## Before you start
 
-- A PC, better with Secure Boot on and with ECC memory. The `nvidia` ISO uses an NVIDIA GPU, and the
-  `vulkan` ISO an AMD or Intel GPU, also one inside the processor. The `cpu` ISO builds on the CPU, which is slow: about
-  7 h a pass for a full key on 8 threads of an i7-13700 (an estimate). The `vulkan` ISO has started on two small
-  graphics chips. For a full key with 2 passes the station estimated 8 h on an AMD laptop (Renoir) and 34 h on an Intel
-  N100. No key that such a chip made with the ISO has been compared with one of another machine yet.
-- Three USB sticks: one for the ISO, one KEYSTORE stick and one PUBLIC stick. The station erases the KEYSTORE stick. It
-  uses a PUBLIC stick with FAT32 or exFAT as it is and leaves your files on it alone. A full key takes about 90 MB on
-  each.
-- Better a fourth stick for a [backup](#backup) of the KEYSTORE stick. The station erases it too.
-- Two USB ports. The ISO stick can come out after the self-check, and a backup needs one port.
-- To register the keys: `validators.json` in the top folder of the PUBLIC stick or of another one, made on your online
-  computer ([how](registration.md#the-list-of-validators)). Remove validators that have exited before you make the list.
-  A `deposit_data-*.json` works too. For a network that is not built in, put its [`network.json`](usage.md#networks)
-  beside it.
-- Paper for the mnemonic and the hash of the public bundle.
-- Two new passwords that you can type on a keyboard with the US English layout. The station has no other one, whatever is
-  printed on your keys. The letters y and z and most signs are on other keys on many keyboards. A password that you typed
-  with your own layout in mind opens nothing on another computer. Letters and digits that are in the same place on both
-  are the safe choice.
+You need:
+
+- **A PC.** Secure Boot and ECC memory make it safer. [Which ISO](#which-iso) says what each ISO runs on.
+- **Three USB sticks**: one for the ISO, one KEYSTORE stick and one PUBLIC stick. A full key takes about 90 MB on each
+  of the last two. The station erases the KEYSTORE stick. It uses a PUBLIC stick with FAT32 or exFAT as it is, and
+  leaves your files on it alone.
+- **A fourth stick for a [backup](#backup)**, if you can. The station erases it.
+- **Two free USB ports.** You can remove the ISO stick after the self-check. A backup needs one port.
+- **Paper** for the mnemonic and for the hash of the public bundle.
+- **Two new passwords** of 12 characters or more, one for the keystores and one for the USB stick. They must differ.
+
+The station has only the US English keyboard layout. On many keyboards, y, z and most signs are on other keys. Use
+letters and digits that are in the same place on your keyboard and on a US one. Otherwise the password does not open
+anything on another computer.
+
+To register the keys, you also need a list of your validators:
+
+- Remove validators that have exited before you make the list.
+- Make a `validators.json` on your online computer ([how](registration.md#the-list-of-validators)). A
+  `deposit_data-*.json` works too.
+- For a network that is not built in, add its [`network.json`](usage.md#networks).
+- Put the files in the top folder of the PUBLIC stick or of another stick.
+
+### Which ISO
+
+| ISO | Builds the keys on | Time for a full key |
+|---|---|---|
+| `nvidia` | an NVIDIA GPU | RTX 5060 Ti, 2 passes: 28 min 41 s, measured with the command line |
+| `vulkan` | an AMD or Intel GPU, also one inside the processor | estimates of the station for 2 passes: 8 h on an AMD laptop (Renoir), 34 h on an Intel N100 |
+| `cpu` | the CPU | i7-13700, 8 threads: about 7 h a pass (an estimate) |
+
+The `vulkan` ISO has started on those two small graphics chips. Nobody has yet compared a key that such a chip made with
+the ISO with the key of another machine.
 
 NVIDIA's licence does not allow GeForce and Titan cards in data centers ([licensing.md](licensing.md)).
 
-## Build the ISO
+## Write the ISO
 
-`iso/build.sh` takes the output of `container/build.sh` ([building.md](building.md)). It needs Docker, bash and git.
+The [README](../README.md#write-the-iso-to-a-usb-stick) has the commands for Windows, macOS and Linux. Writing erases
+the whole stick. Check twice that you picked the right disk.
 
-    container/build.sh cpu && iso/build.sh                 # out/iso/pqkeygen-cpu.iso
-    container/build.sh cuda && iso/build.sh -v nvidia      # out/iso/pqkeygen-nvidia.iso
-    container/build.sh vulkan && iso/build.sh -v vulkan    # out/iso/pqkeygen-vulkan.iso
+- Check the hash on your other computer, before you write the stick. The station shows a hash on its first screen too,
+  but a changed ISO could show any hash there.
+- On Windows, `Select-String` prints the line of your ISO if the hash is right. It prints nothing if the hash is wrong.
+- In Rufus, pick the stick and the ISO and press START. If Windows offers to format the stick afterwards, say no.
+- If macOS says that it cannot read the disk, click "Ignore".
+- On Linux, `umount` may say that nothing is mounted. You can ignore that.
 
-`iso/test.sh ISO WORKDIR` boots an ISO headless in QEMU, in a container, and makes two trial keys with it.
-[release.md](release.md) says how a release is made and checked.
-
-Check the ISO against its `.sha256` file, then [write it to a stick](../README.md#write-the-iso-to-a-usb-stick).
+To start from the stick, press the key for the boot menu right after power on. On most computers this is F12, F11, F8 or
+Esc.
 
 ## Run it
 
-Every question says which keys it takes, in small or capital letters. After any other key it asks again. `m` goes back to
-the menu at every question before the build or the signature, except at the mnemonic passphrase, which can be an `m`.
+Every question shows the keys that it takes. Small and capital letters both work. After any other key the station asks
+again. `m` goes back to the menu at every question before the build or the signature. The one exception is the mnemonic
+passphrase, which can be an `m`.
 
-1. Boot from the stick. The self-check shows the ISO's sha256, the network, swap, Secure Boot, the GPU, ECC memory and
-   RAM. The hash on this screen comes from the ISO itself, and a changed ISO could show any hash. Only the check on
-   another computer, before you write the stick, is proof. If the station finds a network interface or swap, it only
-   offers to power off. You can now remove the ISO stick, because the system runs from RAM. "Check again" needs it to
-   read the hash once more. Without it the station says so and keeps the first hash.
-2. Pick "create new keys" (the station makes a mnemonic of 24 English words) or "create keys from my mnemonic".
-3. If you have a stick with `validators.json` or `network.json`, insert it and type `y`. The station only reads it.
-   Compare the list code with the one that `validators-file` printed.
-4. For your own mnemonic, say whether it has made post-quantum keys before. The station then has no default for the
-   first index, and refuses an index that an older folder on your sticks shows as used by this mnemonic, by its keys or
-   by its registrations. If a signer's exported used-leaf file (EIP-8559) is on the stick with your files, the new keys
-   get the leaves it lists. If the station finds a used index only on the PUBLIC stick, the run ends there, and the used
-   indices leave it. "Resume" goes on with the others. If none is left, start again with free indices and another
-   KEYSTORE stick. For the old keys use recover. If a key is finished on this KEYSTORE stick and in an older run too,
-   see [below](#a-key-that-was-made-twice). If the station cannot read an older folder, repair that folder first. Resume
-   only then, or if you know that the indices are free.
-5. Give the network, the first validator index, the number of validators and the passes. Enter takes the value of
-   your file, or Hoodi without one. If your numbers differ from the file, the station asks for a yes. The default is 2
-   passes. Without ECC memory the station suggests 3. For a rehearsal, pick a key height below 32, which builds a small
-   trial key.
-6. Choose the keystore password. [Enter] alone at "Again" shows what you typed, on a screen that you then clear with
-   [Enter]. This works for every new password and for the mnemonic passphrase, but not over a serial line, because the
-   other end can keep a log.
-7. Write a new mnemonic on paper. The station then asks for all of it again, one word at a time. The first four
-   letters of a word are enough, and `s` shows the new mnemonic again. An existing mnemonic can be in any BIP-39 word
-   list, you may leave out accents, and it can have a mnemonic passphrase (BIP-39). A new one has none. If you go to the
-   menu before you have typed all words of a new one, the station forgets it. It asks first. Then destroy the paper.
-8. Insert the KEYSTORE stick, type `ERASE` and choose the USB stick password. For a disk that is not a USB stick the
-   station wants the name of the disk instead: it can be the one inside the computer.
-9. Insert the PUBLIC stick. The station shows the free space and the folder it will add. It offers to format the stick
-   only if it cannot use it as it is, or if you ask for it.
-10. The last screen before the build shows the time, the space on both sticks and whether you gave a mnemonic
-    passphrase. Store both passwords now.
-11. Wait for the keys. The screen shows [how far the run is](usage.md#progress). At the end, write down the sha256
-    of the public bundle. Type `r` to [register the keys](#register-the-keys), `b` to make a [backup](#backup), or store
-    the two sticks apart. The very last screen says what is on each stick and what comes next. If you can register now,
-    do that first: it uses a leaf of each key, which an earlier backup does not know.
+1. **Read the self-check.** It shows the hash of the ISO, the network, swap, Secure Boot, the GPU, ECC memory and RAM.
+   If the station finds a network interface or swap, it builds no keys. Pull out USB network adapters and phones, or
+   turn off the network card in the firmware settings. Then type `r` to check again. You can now remove the ISO stick.
+   "Check again" needs that stick to read the hash once more. Without the stick, the station says this and keeps the
+   first hash.
+2. **Pick "create new keys" or "create keys from my mnemonic".** The first one makes a mnemonic of 24 English words.
+3. **Insert the stick with `validators.json` or `network.json`**, if you have one, and type `y`. The station only reads
+   it. Compare the list code with the one that `validators-file` printed.
+4. **Say whether your own mnemonic has made post-quantum keys before.** The station skips this question for a new
+   mnemonic. See [Keys from a mnemonic that you used before](#keys-from-a-mnemonic-that-you-used-before).
+5. **Give the network, the first validator index, the number of validators, the passes and the key height.** Enter takes
+   the value of your file, or Hoodi without a file. If your numbers differ from the file, the station asks for a yes.
+   The default is 2 passes. Take 3 if the station suggests it: then it sees no ECC memory, or ECC that may protect only
+   a part of the memory. For a rehearsal, pick a key height from 10 to 31. This builds a small trial key.
+6. **Choose the keystore password.** At "Again", [Enter] alone shows what you typed. Press [Enter] once more to clear
+   that screen. This works for every new password and for the mnemonic passphrase. It does not work over a serial line,
+   where the other end can keep a log.
+7. **Write down a new mnemonic, or type your own.**
+   - New: write it on paper. The station then asks for all of it, one word at a time. The first four letters of a word
+     are enough, and `s` shows the mnemonic again. A new mnemonic has no passphrase. If you go to the menu before you
+     have typed all words, the station forgets the mnemonic. It asks you first. Then destroy the paper.
+   - Your own: it can be in any BIP-39 word list, and you may leave out accents. It can have a mnemonic passphrase
+     (BIP-39).
+8. **Insert the KEYSTORE stick**, type `ERASE` and choose the USB stick password. If the disk is not a USB stick, the
+   station asks for the name of the disk. Be careful: it can be the disk inside the computer.
+9. **Insert the PUBLIC stick.** The station shows the free space and the folder that it will add. It offers to format
+   the stick only if it cannot use it as it is, or if you ask for it.
+10. **Check the last screen before the build.** It shows the time, the space on both sticks and whether you gave a
+    mnemonic passphrase. Store both passwords now.
+11. **Wait for the keys.** The screen shows [how far the run is](usage.md#progress). At the end, write down the sha256
+    of the public bundle.
+12. **Register, then back up.** Type `r` to [register the keys](#register-the-keys) if you can do it now. Registration
+    uses a leaf of each key, and an earlier backup does not know that leaf. Type `b` to make a [backup](#backup). Then
+    store the sticks apart. The last screen says what is on each stick and what to do next.
 
-The keystore password and the USB stick password need 12 characters or more each, and they must differ. They
-lock the file and the stick and do not change the keys. The mnemonic passphrase does change them.
+The keystore password and the USB stick password lock the files and the stick. They do not change the keys. The mnemonic
+passphrase does change the keys.
+
+### Keys from a mnemonic that you used before
+
+Type a first index above every index that you have used. The station has no default here.
+
+The station looks at the older folders on your sticks. It refuses an index that this mnemonic has already used for a key
+or a registration. If a signer's exported used-leaf file (EIP-8559) is on the stick with your files, the new keys get
+the leaves that it lists.
+
+If a used index shows only when you insert the PUBLIC stick, the run ends there. The station removes the used indices
+from the run.
+
+- To make the others, pick "resume".
+- If none is left, start again with free indices and another KEYSTORE stick.
+- For the old keys, use [recover](#recover).
+- If a key is finished on this KEYSTORE stick and in an older run too, see [A key that was made
+  twice](#a-key-that-was-made-twice).
+
+If the station cannot read an older folder, repair that folder first. Resume only then, or if you know that the indices
+are free.
+
+## Register the keys
+
+The network must have a registration contract that the station knows. Hoodi has none yet. Your keys are fine without it.
+Register them later.
+
+Register before you import the keys into a signer.
+
+Type `r` on the last screen of a run, or pick "register keys" from the menu later. You need both sticks.
+
+1. From the menu, the station first asks for the stick with `validators.json`. The KEYSTORE stick is still closed at
+   that point. Without such a stick it uses the list from the start of the run.
+2. The station asks if you imported any of these post-quantum keys into a validator client or signer. The BLS keys of
+   your validators do not count. If you did, put that signer's exported used-leaf file (EIP-8559) on the same stick. The
+   station does not ask this right after a run with a new mnemonic. It uses every such file on the stick, whatever you
+   answer. It names a file that it cannot read.
+3. For a network from a file, pick the contract that the page of the network names.
+4. Compare the contract, the value and the list code. The station shows every validator with its key, at most 20 on a
+   page. A difference to an older list or registration shows as `CHANGED: ...`. The station then says how many
+   validators changed and asks for the word `CHANGE`. It also shows older registrations that are not in your list. The
+   new file has them too.
+5. Type `yes`. For each key, the station first writes the used leaf to the KEYSTORE stick and then signs. A key that has
+   signed for this validator before does not sign again.
+6. Write down the sha256 of the registration file. The file is in `pq_registrations/` in the station's folder on the
+   PUBLIC stick, and on the KEYSTORE stick. If it has registrations that are not in your list, the last screen gives
+   their indices. Do not send one of them if that validator has got a newer key since.
+7. Type `b` to make a [backup](#backup) or to update the ones you have.
+
+If the power goes, start again from the menu. If the PUBLIC stick is full or was pulled out, the station asks for
+another one. Nothing has to sign again.
+
+On your online computer, run [`check-registration`](registration.md#output) on the file. Then send the calls. After
+that, [import the keys](#import-the-keys) into your signer.
 
 ## What is on the sticks
 
-| Stick | Content |
-|---|---|
-| KEYSTORE | LUKS2 in one partition. `manifest.json` and `validator_keys/` with every file of [output.md](output.md), the encrypted keystores and the `signing_protection` files among them. Beside them are the checkpoints, their key and the run record, `run-record.json` |
-| Backup | LUKS2 like the KEYSTORE stick, with the label `PQBACKUP`. One folder `backup/` with `manifest.json`, the keystores, the `signing_protection` files, `pq_registrations/` and `run-record.json`. No caches and no checkpoints |
-| PUBLIC | FAT32 or exFAT, no secrets. The station writes only to a folder of its own, `pqkeygen-<network>-<time>/`: `manifest.json`, `validator_keys/` with the caches only, `station-summary.txt`, `SHA256SUMS`, and `pq_registrations/` after a registration. No keystore and no `signing_protection` file |
+| Stick | Format | Content |
+|---|---|---|
+| KEYSTORE | LUKS2 in one partition, label `PQKEYSTORE` | `manifest.json` and `validator_keys/` with every file of [output.md](output.md), with the encrypted keystores and the `signing_protection` files. The checkpoints, their key and the run record, `run-record.json` |
+| Backup | LUKS2, label `PQBACKUP` | One folder `backup/` with `manifest.json`, the keystores, the `signing_protection` files, `pq_registrations/` and `run-record.json`. No caches and no checkpoints |
+| PUBLIC | FAT32 or exFAT, no secrets | One folder for each run, `pqkeygen-<network>-<time>/`, with `manifest.json`, `validator_keys/` with the caches only, `station-summary.txt`, `SHA256SUMS`, and `pq_registrations/` after a registration. No keystore and no `signing_protection` file |
 
-The station never writes the mnemonic, the BIP-39 passphrase, the USB stick password or the keystore password to a
-stick.
+- The station never writes the mnemonic, the BIP-39 passphrase, the USB stick password or the keystore password to a
+  stick.
+- **The `signing_protection` files are only on the KEYSTORE stick and its backups.** Make a [backup](#backup), and
+  update it after each registration.
+- All files of a run have the time of its start in their names, also after a power cut.
+- `manifest.json` is on every stick. It has what is known about a key, for example that it is a [second
+  copy](output.md#second-copies).
+- `run-record.json` has what the station needs to resume a run, to register its keys and to keep track of backups.
+- The station does not read a stick of another format version. It says so and changes nothing.
 
-All files of a run have the time of its start in their names, also after a power cut.
+### What the station erases
 
-What is known about a key, for example that it is a [second copy](output.md#second-copies), is in `manifest.json` on every
-stick. `run-record.json` has what the station needs to resume a run, to register its keys and to keep track of backups.
-The station reads no stick of another format version. It says so and changes nothing.
+The station never erases:
 
-**The `signing_protection` files are only on the KEYSTORE stick and its backups.** Make a [backup](#backup), and update it
-after each registration. After you import a key into a signer, only the signer's own export is a valid copy.
+- a KEYSTORE stick or a backup stick. It can hold the only list of used leaves.
+- the stick that your files came from.
+- a PUBLIC stick that has registrations.
 
-The station never erases a KEYSTORE stick or a backup stick, because it can hold the only list of used leaves, and never
-the stick that your files came from. It does not erase a PUBLIC stick that has registrations either, and it takes no
-stick with a `pqkeygen-` folder for the KEYSTORE stick. To use an old one for something else, format it on another computer. If a stick was
-swapped after you confirmed it, the station stops and erases nothing.
+It does not take a stick with a `pqkeygen-` folder as the KEYSTORE stick. To use an old stick for something else, format
+it on another computer. If a stick was swapped after you confirmed it, the station stops and erases nothing.
 
 ### Import the keys
 
 [Register the keys](#register-the-keys) first, if your network has a contract. Then open the KEYSTORE stick on a Linux
 computer. Windows and macOS cannot open it. **If they offer to format or initialize it, say no.**
 
-Find the partition of the stick. It has the type `crypto_LUKS` and the label `PQKEYSTORE`, for example `sdb1`:
+Find the partition with the type `crypto_LUKS` and the label `PQKEYSTORE`, for example `sdb1`:
 
 ```sh
 lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL
 ```
 
-Change `sdXN` in the first line to that name. The second line asks for the USB stick password, and the stick is only read:
+Change `sdXN` in the first line to that name. The second line asks for the USB stick password. These commands only read
+the stick:
 
 ```sh
 PART=sdXN
@@ -135,132 +216,165 @@ sudo umount /mnt/pqkeystore
 sudo cryptsetup close pqkeystore
 ```
 
-Give the `validator_keys` folder to your signer. It asks for the keystore password. Take the `signing_protection` files
-with the keys, as they are after the last registration. From then on only the signer signs with these keys. Delete the
-copy of the folder when the signer has them.
+Give the `validator_keys` folder to your signer. The signer asks for the keystore password. Take the
+`signing_protection` files with the keys, as they are after the last registration. Delete the copy of the folder when
+the signer has the keys.
 
-If `mount` fails, the stick was pulled out or lost power while it was in use. Let "check a key USB" on the station open it
-once, which completes what was cut, and try again.
+From then on, only the signer signs with these keys. Only the signer's own export is a valid copy of the used leaves.
 
-## Other menu entries
-
-- Recover rebuilds the keys from your mnemonic onto a new KEYSTORE stick and compares each public key with an earlier
-  PUBLIC stick. It takes over the registrations on that stick and marks their leaves as used. It asks for more PUBLIC
-  sticks: give it every one that was in when you registered these keys. If a key was in a validator client or signer,
-  put that signer's exported used-leaf file (EIP-8559) in the top folder of the PUBLIC stick. With a backup stick
-  instead, the station asks for another stick that has the export. One of the other sticks can have it too. **It cannot
-  know any other leaf.** If a key signed anything else, copy your latest old `signing_protection` file over the new one
-  before the key signs again. Keep the name of the new file: its number is that of the new keystore. For a network that
-  is not built in, the PUBLIC stick needs the `network.json` in its top folder. A backup stick works in place of the
-  PUBLIC stick, and its used leaves are kept.
-- Check a key USB verifies every file and the keystore password, loads each key from its caches, and looks for missing
-  or extra files. It checks that the leaf of every registration is in the used-leaf file, and compares the PUBLIC stick
-  if you want. It also takes a backup stick, which has no caches: it opens every keystore and checks that its seed gives
-  the first half of the public key. If the keystore password opens nothing, it lets you type it again.
-- Resume finishes a run that lost power, that you left with `m` after the KEYSTORE stick was ready, or that stopped
-  with an error such as a stick that was pulled out. You type the mnemonic again, also when the station made it.
-  Finished keys are kept. The station completes the folder of the run on the PUBLIC stick, or makes it again on another
-  stick.
-
-The export of a signer can have any file name. The station names the files in the top folder that it does not use, so look
-for yours there. It opens no folders other than its own. It reads at most 16 MiB of exports in all, which is enough for
-1,000 keys, and names a file that does not fit.
-
-### A key that was made twice
-
-If you resume a run and the PUBLIC stick has another run with the same keys, the station first takes the indices that are
-not built yet out of this run. That stays so, whatever you answer and whatever stick you take next. The free indices stay.
-
-For a key that is finished on this KEYSTORE stick and in the other run, only the older copy may sign. The station shows
-both dates, for each such key.
-
-- If the other date is earlier, it asks. Type `COPY` if this KEYSTORE stick has the second copy. The station notes that in
-  the manifest of the KEYSTORE stick, and nothing signs with that key any more. Do not import it into a signer. Then resume
-  with the PUBLIC stick of this run and let it finish: that stick gets the note only then. A PUBLIC stick that you used for
-  this run before and do not use again keeps the key without the note, so do not recover from it. After `n` or `m` the key
-  stays as it is.
-- If the other date is the same or later, if the other run has only a registration of the key, which has no date, or if
-  the public key is another one, the key stays as it is too. A date is wrong if the clock of the computer was wrong, so
-  find out yourself which stick had the key first. If it is this one, resume with another PUBLIC stick. If it is the
-  other one, do not sign with this one.
-- If you do not know, use recover and give it every PUBLIC stick, and the export of every signer that had the key. The new
-  KEYSTORE stick then knows every leaf that these files list. Destroy the other ones.
-
-A copy of this run's own folder on the stick is no other run. If the other run has the note that its key is the second copy
-of the one here, the station asks nothing.
-
-If a note is wrong, recover from the PUBLIC stick of the other run, which has the key without the note. Without that stick,
-open `manifest.json` in the run's folder on the PUBLIC stick with a text editor, take the `second_copy_of` field and the
-comma before it out of the entry of the key, and recover from that stick. Give recover every other PUBLIC stick and every
-export too: it is the only way that the key learns the leaves it has used.
+If `mount` fails, the stick was pulled out or lost power while it was in use. Open it once with menu entry 4, "check", on the
+station. This completes what was cut. Then try again.
 
 ## Backup
 
-Type `b` on the last screen of a run or of a registration, or pick "make a backup" from the menu later. The station reads
-the private files of the KEYSTORE stick into memory and closes the stick. Then you can take it out and insert the backup
-stick in the same port. The station erases that stick, encrypts it, writes the files and reads every byte back. Enter
-alone takes the USB stick password of the KEYSTORE stick. You can make several backups, one after the other. The KEYSTORE
-stick keeps a list of them. It gets the entries before the first backup is written, so after an error it can have too many,
-but never too few.
+Type `b` on the last screen of a run or of a registration, or pick "make a backup" from the menu later.
 
-**A backup gets old.** Every registration uses a leaf of each key that signs, and a backup from before does not know it.
-The station then says how many backups are out of date. Type `b` and then `u` to update them. The station writes the new
-content beside the old one and swaps the two in one step, so a power cut leaves one of them complete. It does not update
-a backup of another run, or one that knows more than the KEYSTORE stick. The KEYSTORE stick can be out during an update,
-so it does not note it, and the station repeats the warning after a later registration.
+1. The station reads the private files of the KEYSTORE stick into memory and closes the stick.
+2. Take the KEYSTORE stick out. You can insert the backup stick in the same port.
+3. Choose a password for the backup stick. Enter alone takes the USB stick password of the KEYSTORE stick.
+4. The station erases the backup stick, encrypts it, writes the files and reads every byte back.
+
+You can make several backups, one after the other. The KEYSTORE stick keeps a list of them. It gets the entries before
+the station writes the first backup. After an error the list can have too many entries, but never too few.
 
 A backup never signs. "Register keys" and `pqkeygen register` refuse it.
 
+### Update a backup
+
+**A backup gets old.** Every registration uses a leaf of each key that signs, and a backup from before does not know it.
+The station then says how many backups are out of date. Type `b` and then `u` to update them.
+
+- The station writes the new content beside the old one and swaps the two in one step. After a power cut, one of them is
+  complete.
+- It does not update a backup of another run, or a backup that knows more than the KEYSTORE stick.
+- The KEYSTORE stick can be out during an update and does not get a note about it. The station repeats the warning after
+  a later registration.
+
 ### Restore
 
-Pick "restore a KEYSTORE USB" if the KEYSTORE stick is lost or broken. You need the backup stick, the PUBLIC stick with
-the caches of these keys, every other PUBLIC stick that you used to register them, and a new stick. The backup stick comes out before the others go in. No key is built again.
+Pick "restore a lost KEYSTORE stick" if the KEYSTORE stick is lost or broken. The station builds no key again. You need:
 
-1. Insert the backup stick and type the keystore password.
-2. Say whether you imported a post-quantum key into a validator client or signer. BLS keys do not count. If so, the
+- the backup stick,
+- the PUBLIC stick with the caches of these keys,
+- every other PUBLIC stick that you used to register them,
+- a new stick.
+
+Without the PUBLIC stick, use [recover](#recover) with your mnemonic and the backup stick.
+
+1. Insert the backup stick and type the keystore password. The backup stick comes out before the others go in.
+2. Say whether you imported a post-quantum key into a validator client or signer. BLS keys do not count. If you did, the
    station needs that signer's exported used-leaf file (EIP-8559) in the top folder of the PUBLIC stick.
-3. If you registered with another PUBLIC stick than the one with the caches, or have a signer's export on another stick,
-   insert it when the station asks. The station shows what it found on each stick. You can
-   give it several, one after the other.
+3. If you registered with another PUBLIC stick, or have a signer's export on another stick, insert it when the station
+   asks. You can give it several, one after the other. The station shows what it found on each.
 4. Insert the PUBLIC stick with the caches. The station takes over the registrations on all these sticks that the backup
-   does not have, and marks their leaves as used.
+   does not have. It marks their leaves as used.
 5. Insert the new KEYSTORE stick. The station writes it and checks every key. After a power cut, start the restore again
-   and give it the same stick. It keeps the used leaves that the first try wrote there. Until the restore is complete,
-   that stick does not sign.
+   with the same stick. The station keeps the used leaves that the first try wrote there. The stick does not sign until
+   the restore is complete.
 6. Destroy the old KEYSTORE stick if it turns up. Two sticks that sign with the same keys can use one leaf twice.
 
-The station cannot see a registration that is only on the lost KEYSTORE stick. That happens if the power went before the
-station wrote it to the PUBLIC stick. If that may have happened, make new keys for those validators instead.
+**The station cannot see a registration that is only on the lost KEYSTORE stick.** This happens if the power went before
+the station wrote the registration to the PUBLIC stick. If that may have happened, make new keys for those validators
+instead.
 
-Without the PUBLIC stick, use recover with your mnemonic and the backup stick.
+## Other menu entries
 
-## Register the keys
+### Resume
 
-Type `r` on the last screen of a run, or pick "register keys" from the menu later, with both sticks. The network must
-have a registration contract that the station knows. For Hoodi there is none yet: your keys are fine, and you register
-later.
+Resume finishes a run that lost power, that you left with `m` after the KEYSTORE stick was ready, or that stopped with
+an error, for example a stick that was pulled out.
 
-1. From the menu, the station first asks for the stick with `validators.json`, with the KEYSTORE stick still closed.
-   Without one it uses the list that you gave at the start of the run.
-2. It asks if you imported any of these post-quantum keys into a validator client or signer. The BLS keys of your
-   validators do not count. It does not ask right after a run for which the station made the mnemonic just before. If
-   you did, it needs that signer's exported used-leaf file (EIP-8559) on the same stick. Register first and import after
-   that, then you never need this. The station takes over what every such file on the stick says about your keys,
-   whatever you answer. It names a file that it cannot read.
-3. For a network from a file, pick the contract that the page of the network names.
-4. Compare the contract, the value and the list code. The station shows every validator with its key, at most 20 on a
-   page. What differs from an older list or registration shows as `CHANGED: ...`. The station says how many validators
-   changed and wants the word `CHANGE`. It also shows older registrations that are not in your list, because the new
-   file has them too.
-5. Type `yes`. For each key the station writes the used leaf to the KEYSTORE stick first and then signs. A key that has
-   signed for this validator before does not sign again.
-6. Write down the sha256 of the registration file. If the file has registrations that are not in your list, the last
-   screen gives their indices. Do not send one of them if that validator has got a newer key since. The file is in
-   `pq_registrations/` in the station's folder on the PUBLIC stick, and on the KEYSTORE stick.
-7. Type `b` to make a [backup](#backup) or to update the ones you have.
+Type the mnemonic again, also if the station made it. The station keeps the finished keys. It completes the folder of
+the run on the PUBLIC stick, or makes it again on another stick.
 
-If the power goes, start again from the menu. If the PUBLIC stick is full or was pulled out, the station asks for
-another one, and nothing has to sign again.
+A power cut can damage the file system of the PUBLIC stick. If the station cannot write to that stick, take another one,
+or repair this one on another computer. The keys are safe on the KEYSTORE stick.
 
-On your online computer, run [`check-registration`](registration.md#output) on the file, then send the calls. After
-that, [import the keys](#import-the-keys) into your signer.
+### Check a stick
+
+This checks a KEYSTORE stick:
+
+- every file and the keystore password,
+- that each key loads from its caches,
+- missing and extra files,
+- that the leaf of every registration is in the used-leaf file,
+- the PUBLIC stick against it, if you want.
+
+It also takes a backup stick, which has no caches. It opens every keystore there and checks that the seed gives the
+first half of the public key.
+
+If the keystore password opens nothing, you can type it again.
+
+### Recover
+
+Recover rebuilds the keys from your mnemonic onto a new KEYSTORE stick. It compares each public key with an earlier
+PUBLIC stick or a backup stick. It takes over the registrations on that stick and marks their leaves as used. From a
+backup stick it also keeps the used leaves.
+
+- Give it every PUBLIC stick that was in when you registered these keys. The station asks for more sticks.
+- If a key was in a validator client or signer, put that signer's exported used-leaf file (EIP-8559) in the top folder
+  of the PUBLIC stick or of one of the other sticks. If you start with a backup stick, the station asks for another
+  stick with the export.
+- For a network that is not built in, put its `network.json` in the top folder of the PUBLIC stick.
+
+**Recover cannot know any other leaf.** If a key signed anything else, copy your latest old `signing_protection` file
+over the new one before the key signs again. Keep the name of the new file. Its number is that of the new keystore.
+
+### The export of a signer
+
+The export can have any file name. Put it in the top folder of the stick. The station opens no folders other than its
+own. It names the files in the top folder that it does not use. Look for your export there.
+
+The station reads at most 16 MiB of exports in all. This is enough for 1,000 keys. It names a file that does not fit.
+
+### A key that was made twice
+
+If you resume a run and the PUBLIC stick has another run with the same keys, the station first takes the indices that
+are not built yet out of this run. They stay out, whatever you answer and whatever stick you take next. The free indices
+stay in the run.
+
+A key can also be finished on this KEYSTORE stick and in the other run. Then only the older copy may sign. The station
+shows both dates for each such key.
+
+**The other date is earlier.** The station asks. Type `COPY` if this KEYSTORE stick has the second copy. The station
+notes that in the manifest of the KEYSTORE stick, and nothing signs with that key any more. Do not import it into a
+signer. Then resume with the PUBLIC stick of this run and let the run finish. That stick gets the note only then. An
+earlier PUBLIC stick of this run that you do not use again keeps the key without the note. Do not recover from it. After
+`n` or `m` the key stays as it is.
+
+**The other date is the same or later.** The key stays as it is. The same happens if the other run has only a
+registration of the key, which has no date, or if the public key is another one. A date is wrong if the clock of the
+computer was wrong. Find out yourself which stick had the key first. If it is this one, resume with another PUBLIC
+stick. If it is the other one, do not sign with this one.
+
+**You do not know which one was first.** Use recover. Give it every PUBLIC stick and the export of every signer that had
+the key. The new KEYSTORE stick then knows every leaf that these files list. Destroy the other KEYSTORE sticks.
+
+The station asks nothing if the folder on the stick is a copy of this run's own folder, or if the other run has the note
+that its key is the second copy of the one here.
+
+#### If a note is wrong
+
+Recover from the PUBLIC stick of the other run. It has the key without the note.
+
+Without that stick, edit the note out:
+
+1. Open `manifest.json` in the run's folder on the PUBLIC stick with a text editor.
+2. In the entry of the key, delete the `second_copy_of` field and the comma before it.
+3. Recover from that stick.
+
+In both cases, give recover every other PUBLIC stick and every export too. The key learns the leaves that it has used
+only from them.
+
+## Build the ISO
+
+You need Docker, bash and git. `iso/build.sh` takes the output of `container/build.sh` ([building.md](building.md)).
+
+    container/build.sh cpu && iso/build.sh                 # out/iso/pqkeygen-cpu.iso
+    container/build.sh cuda && iso/build.sh -v nvidia      # out/iso/pqkeygen-nvidia.iso
+    container/build.sh vulkan && iso/build.sh -v vulkan    # out/iso/pqkeygen-vulkan.iso
+
+Check the ISO against its `.sha256` file. Then [write it to a stick](#write-the-iso).
+
+`iso/test.sh ISO WORKDIR` boots an ISO without a screen in QEMU, in a container, and makes two trial keys with it.
+[release.md](release.md) says how a release is made and checked.

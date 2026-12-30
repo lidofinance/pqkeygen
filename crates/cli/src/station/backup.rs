@@ -184,9 +184,9 @@ fn has_all(known: &[(u32, u32)], ranges: &[(u32, u32)]) -> bool {
 /// The run record of a KEYSTORE USB that can be backed up.
 fn finished_run(root: &FsPath) -> Result<State, String> {
     register::may_sign(root)?;
-    let state = State::load(root)?.ok_or("no station run on this USB")?;
+    let state = State::load(root)?.ok_or("no station run on this stick")?;
     if !state.finished {
-        return Err("the run on this USB has not finished. Use 5 to resume it, then make the backup".into());
+        return Err("the run on this stick has not finished. Use 5 to resume it, then make the backup".into());
     }
     Ok(state)
 }
@@ -255,9 +255,7 @@ impl Station<'_> {
         let manifest = read_manifest(&ks.root)?;
         let files = Files::read(&ks.root, &manifest, &state)?;
         self.screen("backup");
-        self.say(
-            "A backup has the keystores, the used leaves, the registrations and the run record. It has no caches.",
-        );
+        self.say("A backup has the keystores, the used leaves, the registrations and the run record. No caches.");
         self.say("It opens with the same keystore password. Make a new one, or update it, after every registration.");
         copies_text(&manifest).iter().for_each(|t| self.say(&format!("\n{t}")));
         let mut update = false;
@@ -318,7 +316,7 @@ impl Station<'_> {
     fn one_backup(&self, files: &Files, state: &State, luks: &str, update: bool, insert: &str) -> Result<(), String> {
         self.screen("backup");
         let before = self.disk_names();
-        self.say("The KEYSTORE stick is closed. Its private files are in memory, so one USB port is enough.");
+        self.say("The KEYSTORE stick is closed. The backup stick can go into the same USB port.");
         self.say(insert);
         if !update {
             self.say("The stick will be erased and encrypted (LUKS2).");
@@ -577,7 +575,7 @@ impl Station<'_> {
         let root = &ks.root;
         let text = |e: pqkeygen_core::ckpt::Error| e.to_string();
         let mounted = || match [root.as_path(), public].iter().find(|d| !self.host.is_mounted(d)) {
-            Some(d) => Err(format!("{} is not mounted any more; was a USB disk pulled?", d.display())),
+            Some(d) => Err(format!("{} is not mounted any more; was a stick pulled?", d.display())),
             None => Ok(()),
         };
         mounted()?;

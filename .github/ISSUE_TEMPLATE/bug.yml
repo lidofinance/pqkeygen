@@ -1,5 +1,5 @@
 name: Problem report
-description: Something does not work, or gives a wrong or confusing result.
+description: Something fails, gives a wrong result or confuses you.
 labels: [bug]
 body:
   - type: markdown
@@ -7,7 +7,7 @@ body:
       value: |
         **Never post a mnemonic, a password, a keystore, `ckpt.key` or a photo that shows one of them.** Nobody from the project will ask for them. If you have posted one, treat those keys as lost and make new ones.
 
-        Do you think that it is a security problem? Then do not open an issue. [Report it privately](https://github.com/lidofinance/pqkeygen/security/advisories/new).
+        For a security problem, do not open an issue. [Report it privately](https://github.com/lidofinance/pqkeygen/security/advisories/new).
   - type: dropdown
     id: how
     attributes:
@@ -26,7 +26,7 @@ body:
     attributes:
       label: Version
       description: The station shows it on its first screen. For the command line, the name of the file you downloaded, or the commit you built.
-      placeholder: 0.1.0-alpha.3
+      placeholder: 0.1.0-alpha.5
     validations:
       required: true
   - type: input

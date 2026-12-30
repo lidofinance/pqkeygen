@@ -393,7 +393,7 @@ fn nothing_is_signed_when_the_leaf_cannot_be_written() {
     let o = run(&mut d.register(0));
     mode(0o700);
     let log = String::from_utf8_lossy(&o.stderr);
-    assert!(!o.status.success() && log.contains("so nothing was signed"), "{log}");
+    assert!(!o.status.success() && log.contains("Nothing was signed"), "{log}");
     assert_eq!(std::fs::read_dir(d.out().join("pq_registrations")).unwrap().count(), 0);
     assert!(d.history(0).is_empty());
 }

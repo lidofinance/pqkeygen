@@ -224,7 +224,7 @@ impl File {
     pub fn list(&self, network: &Network, start: Option<u32>) -> Result<List, String> {
         self.check_network(network)?;
         if self.has_index() && start.is_some() {
-            return Err("the entries have an index, so --start-index does not go with this file".into());
+            return Err("--start-index does not go with this file: its entries have an index".into());
         }
         let start = start.unwrap_or(0);
         let links = self.entries.iter().enumerate().map(|(n, e)| {
