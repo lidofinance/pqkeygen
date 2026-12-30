@@ -455,7 +455,7 @@ fn passes_flag_warnings_ecc_and_manifest() {
     assert!(log.contains("1 pass (default for this device)"), "{log}");
     assert_eq!(log.matches(SINGLE_NO_ECC).count(), 2, "start and end: {log}");
     assert!(!log.contains(NO_ECC), "one banner, not two: {log}");
-    for risk in ["0.007%", "public key", "mnemonic alone is not a full backup", "1,024 leaves", "--passes 2"] {
+    for risk in ["0.006%", "public key", "mnemonic alone is not a full backup", "1,024 leaves", "--passes 2"] {
         assert!(log.contains(risk), "warning lacks {risk:?}: {log}");
     }
     let m = check_account(&dir.join("out"), 12, 0);
@@ -497,7 +497,7 @@ fn passes_flag_warnings_ecc_and_manifest() {
     assert!(log.contains("2 passes (--passes)"), "{log}");
     assert!(!log.contains("SINGLE PASS"), "{log}");
     assert_eq!(log.matches(NO_ECC).count(), 2, "start and end: {log}");
-    for text in ["memory errors are more likely", "repeats in every pass", "--passes 3"] {
+    for text in ["Memory errors are more likely", "repeats in every pass", "--passes 3"] {
         assert!(log.contains(text), "ECC warning lacks {text:?}: {log}");
     }
     let m = check_account(&dir.join("out"), 12, 1);

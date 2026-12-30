@@ -30,28 +30,33 @@ pub const SWEEP_THRESHOLD_RANGE: std::ops::RangeInclusive<u16> = 32..=8192;
 
 const _: () = assert!(VALIDATOR_CALLDATA_LEN == 2394);
 
-/// The version of EIP-8483 a registration follows. The two differ in the proof-of-possession domain, the byte
-/// order of the sweep threshold, the contract address and the fee, so a registration made for one is refused by
-/// the other's contract.
+/// The version of EIP-8483 a registration follows. hegota-devnet-1 differs from the later two in the
+/// proof-of-possession domain, the byte order of the sweep threshold, the contract address and the fee. The later two
+/// differ in the contract address only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Eip8483 {
     /// EIP-8483 at ethereum/EIPs 113fd3392a (spec@113fd339 on the hegota-devnet-1 page; master at ab15ef2 has the
     /// same text), sys-asm 38c6ece0. `POP_DOMAIN = keccak256("leanXMSS registration proof of possession v1")`,
     /// little-endian sweep threshold, contract 0x8874...8483, fee 0.0005 ETH.
     HegotaDevnet1,
-    /// ethereum/EIPs PR 12998 at b50ea91eda (hegota-devnet-2 draft, open), sys-asm PR 64.
+    /// ethereum/EIPs PR 12998 at b50ea91eda (the first hegota-devnet-2 text), sys-asm PR 64 before its merge.
     /// `VALIDATOR_POP_DOMAIN = keccak256("leanXMSS validator registration proof of possession v1")`, big-endian
     /// sweep threshold, contract 0x4971...8483, no fee (ACDC #194).
     Pr12998,
+    /// ethereum/EIPs PR 13058, merged on 2026-12-29 as f47b12ce76, sys-asm 6eedcea1 (PR 64, for hegota-devnet-2). The
+    /// constructor changed, which moved the contract to 0x8b60...8483. Its runtime code and the call are those of
+    /// [`Eip8483::Pr12998`].
+    Pr13058,
 }
 
 impl Eip8483 {
-    pub const ALL: [Eip8483; 2] = [Eip8483::HegotaDevnet1, Eip8483::Pr12998];
+    pub const ALL: [Eip8483; 3] = [Eip8483::HegotaDevnet1, Eip8483::Pr12998, Eip8483::Pr13058];
 
     pub fn name(self) -> &'static str {
         match self {
             Eip8483::HegotaDevnet1 => "hegota-devnet-1",
             Eip8483::Pr12998 => "eip8483-pr12998",
+            Eip8483::Pr13058 => "eip8483-pr13058",
         }
     }
 
@@ -60,6 +65,7 @@ impl Eip8483 {
         match self {
             Eip8483::HegotaDevnet1 => "ethereum/EIPs@113fd3392a EIPS/eip-8483.md",
             Eip8483::Pr12998 => "ethereum/EIPs#12998@b50ea91eda EIPS/eip-8483.md",
+            Eip8483::Pr13058 => "ethereum/EIPs@f47b12ce76 EIPS/eip-8483.md",
         }
     }
 
@@ -67,7 +73,7 @@ impl Eip8483 {
     pub fn pop_domain_string(self) -> &'static str {
         match self {
             Eip8483::HegotaDevnet1 => "leanXMSS registration proof of possession v1",
-            Eip8483::Pr12998 => "leanXMSS validator registration proof of possession v1",
+            Eip8483::Pr12998 | Eip8483::Pr13058 => "leanXMSS validator registration proof of possession v1",
         }
     }
 
@@ -79,7 +85,7 @@ impl Eip8483 {
     pub fn sweep_threshold_bytes(self, eth: u16) -> [u8; 2] {
         match self {
             Eip8483::HegotaDevnet1 => eth.to_le_bytes(),
-            Eip8483::Pr12998 => eth.to_be_bytes(),
+            Eip8483::Pr12998 | Eip8483::Pr13058 => eth.to_be_bytes(),
         }
     }
 
@@ -87,7 +93,7 @@ impl Eip8483 {
     pub fn sweep_threshold_of(self, bytes: [u8; 2]) -> u16 {
         match self {
             Eip8483::HegotaDevnet1 => u16::from_le_bytes(bytes),
-            Eip8483::Pr12998 => u16::from_be_bytes(bytes),
+            Eip8483::Pr12998 | Eip8483::Pr13058 => u16::from_be_bytes(bytes),
         }
     }
 
@@ -95,6 +101,7 @@ impl Eip8483 {
         match self {
             Eip8483::HegotaDevnet1 => "0x8874C93c00294137fc7f76089058d1cdf40A8483",
             Eip8483::Pr12998 => "0x49712d0f0EB49256e45299F9b50F1Df6080A8483",
+            Eip8483::Pr13058 => "0x8b60B223EedAaffD3d87794C0233a8cB540a8483",
         }
     }
 
@@ -102,7 +109,7 @@ impl Eip8483 {
     pub fn value_wei(self) -> u64 {
         match self {
             Eip8483::HegotaDevnet1 => 500_000_000_000_000,
-            Eip8483::Pr12998 => 0,
+            Eip8483::Pr12998 | Eip8483::Pr13058 => 0,
         }
     }
 
@@ -110,7 +117,7 @@ impl Eip8483 {
     pub fn value_text(self) -> &'static str {
         match self {
             Eip8483::HegotaDevnet1 => "0.0005 ETH for each validator (500000000000000 wei)",
-            Eip8483::Pr12998 => "no fee, value 0",
+            Eip8483::Pr12998 | Eip8483::Pr13058 => "no fee, value 0",
         }
     }
 }
@@ -131,7 +138,7 @@ pub enum Error {
     Invalid(String),
     #[error("the OCCASIONAL range of key {0} is used up (ERC-8570): every leaf 0 to {1} is in its EIP-8559 history")]
     UsedUp(String, u32),
-    #[error("storing the EIP-8559 history failed, so nothing was signed: {0}")]
+    #[error("storing the EIP-8559 history failed: {0}. Nothing was signed")]
     Persist(String),
     #[error("VERIFICATION FAILED: {0}")]
     Verify(String),
@@ -324,7 +331,7 @@ impl Entry {
         let o = v.as_object().ok_or("not an object")?;
         let text = |k: &str| o.get(k).and_then(Value::as_str).ok_or_else(|| format!("no text {k}"));
         let eip8483: Eip8483 = text("eip8483")
-            .map_err(|_| "no eip8483, so pqkeygen did not make it".to_string())
+            .map_err(|_| "no eip8483. pqkeygen did not make this file".to_string())
             .and_then(|s| strict_json::printable(s, 40).parse())?;
         let chain_id = o.get("chain_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
         let chain_id = chain_id.ok_or("chain_id is not a chain id")?;

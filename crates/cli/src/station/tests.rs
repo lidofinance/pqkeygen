@@ -153,7 +153,7 @@ impl Host for Fake {
         let open = self.open.lock().unwrap().clone();
         if ["sdb", "sdc"].contains(&d.name.as_str()) {
             assert!(label != BACKUP_LABEL || open.is_empty(), "one port is enough for a backup: {open:?}");
-            assert_eq!(self.spare_luks(&d.name), None, "a KEYSTORE USB or a backup is never erased");
+            assert_eq!(self.spare_luks(&d.name), None, "a KEYSTORE stick or a backup is never erased");
             let _ = std::fs::remove_dir_all(self.root.join(&d.name));
             self.spare(&d.name);
             std::fs::write(self.root.join(format!("{}.luks", d.name)), format!("{label}\n{passphrase}")).unwrap();
@@ -172,7 +172,7 @@ impl Host for Fake {
         };
         match luks.as_deref() {
             Some(p) if p == passphrase => Ok(self.opened(&d.name)),
-            _ => Err("wrong passphrase".into()),
+            _ => Err("wrong USB stick password".into()),
         }
     }
     fn format_public(&self, d: &Disk) -> Result<PathBuf, String> {
@@ -376,7 +376,7 @@ fn create_check_and_resume() {
     let term = Script::new(&["", "4", "", "1", LUKS, PW, "", "", "", "", "p"]);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert!(text.contains("KEYSTORE USB: 2 keys, 0 with problems") && text.contains("Check PASSED"), "{text}");
+    assert!(text.contains("KEYSTORE stick: 2 keys, 0 with problems") && text.contains("Check PASSED"), "{text}");
     assert!(text.contains(&grouped(&hash)));
 
     // A power cut while key 2 was written: some of its files are there, the manifest does not have it, the PUBLIC USB
@@ -611,7 +611,7 @@ fn existing_mnemonic_word_by_word() {
     run(&term, &host).unwrap();
     let text = term.text();
     assert!(text.contains("abaco is not in the english or french word list,"), "{text}");
-    assert!(text.contains("one is wrong or two are swapped"), "{text}");
+    assert!(text.contains("One word is wrong, or two are swapped"), "{text}");
     assert!(text.contains("Word 12 of 12: zoo"), "{text}");
     assert_eq!(text.matches("Word 12 of 12: about").count(), 1, "the second comparison: {text}");
     one_word_a_screen(&text);
@@ -670,7 +670,7 @@ fn blocks_with_a_network_interface() {
         }
     }
     let host = Online(Fake::new("online"));
-    let term = Script::new(&[""]);
+    let term = Script::new(&["r", ""]);
     let mut st = Station {
         term: &term,
         host: &host,
@@ -689,7 +689,24 @@ fn blocks_with_a_network_interface() {
     st.main().unwrap();
     let text = term.text();
     assert!(text.contains("FAIL: network interfaces present: eth0") && text.contains("cannot build keys"), "{text}");
+    assert_eq!(text.matches("Pull out USB network adapters").count(), 2, "r checks again: {text}");
     assert!(*host.0.powered_off.lock().unwrap());
+}
+
+/// After a power cut the PUBLIC stick can be read-only: the operator has to hear that another one helps.
+#[test]
+fn a_public_stick_that_takes_no_files() {
+    let host = Fake::new("readonly");
+    create_from_mnemonic(&host);
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    // Mode bits do not stop root. A folder under the name of the file does.
+    std::fs::create_dir(host.folder().join("manifest.json.tmp")).unwrap();
+    let text = go(&host, &["", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, "", "", "", "", "", "p"]);
+    assert!(text.contains("STOPPED: writing to the PUBLIC stick failed: "), "{text}");
+    assert!(text.contains("Take another PUBLIC stick") && text.contains("pick 5 in the menu"), "{text}");
+    let _ = std::fs::remove_dir_all(&host.root);
 }
 
 #[test]
@@ -1035,7 +1052,7 @@ fn values_of_the_file_and_typed_ones() {
         "{text}"
     );
     assert!(text.contains("WARNING: this is a deposit file"), "{text}");
-    assert!(text.contains("Type a first index above every index you have used"), "{text}");
+    assert!(text.contains("Type a first index above every index that you have used"), "{text}");
     assert_eq!(text.matches("First validator index ([m] menu): ").count(), 3, "{text}");
     assert!(text.contains("WARNING: deposit_data-5.json has 2 validators, but you typed 3 from index 4."), "{text}");
     let state = State::load(&host.ks()).unwrap().unwrap();
@@ -1124,8 +1141,8 @@ fn sticks_that_are_never_erased() {
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
-    let offer = &text[text.rfind("==== KEYSTORE USB").unwrap()..];
-    assert!(offer.contains("Not offered: sdx") && offer.contains("the station never erases it"), "{offer}");
+    let offer = &text[text.rfind("==== KEYSTORE stick").unwrap()..];
+    assert!(offer.contains("Not offered: sdx") && offer.contains("The station never erases it"), "{offer}");
     assert!(offer.contains("Not offered: sdz") && offer.contains("the files from your online computer"), "{offer}");
     assert!(offer.contains("  1  sdy") && !offer.contains("  2  "), "{offer}");
     // The guard holds without the menu too.
@@ -1142,7 +1159,7 @@ fn sticks_that_are_never_erased() {
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert!(text.contains("The validators came from this stick, so the station does not erase it."), "{text}");
+    assert!(text.contains("The station does not erase the stick with your validators."), "{text}");
     assert_eq!(files(&host.stick()).len(), 3, "the two files and the folder");
     // After a power cut too.
     let mut state = State::load(&host.ks()).unwrap().unwrap();
@@ -1150,7 +1167,7 @@ fn sticks_that_are_never_erased() {
     state.save(&host.ks()).unwrap();
     let term = Script::new(&["", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, "", "2", "f", "2", "m", "", "p"]);
     run(&term, &host).unwrap();
-    assert!(term.text().contains("so the station does not erase it."), "{}", term.text());
+    assert!(term.text().contains("The station does not erase the stick with your validators."), "{}", term.text());
     done_with(host);
 }
 
@@ -1349,7 +1366,7 @@ fn check_compares_with_the_keystore_usb() {
     std::fs::write(&cache, vec![7; bytes.len()]).unwrap();
     std::fs::write(host.folder().join(SUMS_FILE), sums_lines(&host.folder()).unwrap()).unwrap();
     let text = check_run(&host, &with_public);
-    assert!(text.contains("a cache on the PUBLIC USB differs") && text.contains("Check FAILED"), "{text}");
+    assert!(text.contains("a cache on the PUBLIC stick differs") && text.contains("Check FAILED"), "{text}");
     std::fs::write(&cache, &bytes).unwrap();
     std::fs::write(host.folder().join(SUMS_FILE), sums_lines(&host.folder()).unwrap()).unwrap();
     let mut st = State::load(&host.ks()).unwrap().unwrap();
@@ -1432,8 +1449,8 @@ fn another_public_stick_when_writing_fails() {
     st.list_stick = None;
     st.save(&host.ks()).unwrap();
     let text = register_run(&host, &["", "yes", "", "", "2", "f", "2", "", "", ""]);
-    assert!(text.contains("The registrations are safe on the KEYSTORE USB"), "{text}");
-    assert!(text.contains("so the station does not erase it"), "{text}");
+    assert!(text.contains("The registrations are safe on the KEYSTORE stick"), "{text}");
+    assert!(text.contains("The station does not erase the stick with your validators"), "{text}");
     let folder = host.stick().join(host.folder().file_name().unwrap());
     assert_eq!(registered(&folder).1, registered(&host.ks()).1);
     assert_eq!(leaves(&host, 0).len(), 1);
@@ -1449,12 +1466,12 @@ fn recover_keeps_the_leaves_of_registrations() {
     let (used, first) = (leaves(&host, 0), registered(&host.ks()));
 
     // Another mnemonic is found out before anything is erased.
-    *host.luks.lock().unwrap() = None; // the old KEYSTORE USB is lost, sdx is a new stick
+    *host.luks.lock().unwrap() = None; // the old KEYSTORE stick is lost, sdx is a new stick
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
     let term = Script::new(&["", "3", "", "2", "n", "n", "", "", "", PW, PW, "12", wrong, "", "", "", "p"]);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert!(text.contains("do not give the key of the earlier PUBLIC USB") && !text.contains("ALL DATA"), "{text}");
+    assert!(text.contains("do not give the key of the earlier PUBLIC stick") && !text.contains("ALL DATA"), "{text}");
 
     // The earlier PUBLIC USB is disk 2; it is not offered as the new KEYSTORE USB.
     let input = [
@@ -1511,7 +1528,7 @@ fn a_kill_while_registering() {
             .unwrap();
         assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{step}: {}", String::from_utf8_lossy(&o.stdout));
         let before = [leaves(&host, 0), leaves(&host, 1)];
-        assert_eq!(before[0].len(), 1, "{step}: the leaf is on the KEYSTORE USB");
+        assert_eq!(before[0].len(), 1, "{step}: the leaf is on the KEYSTORE stick");
         let text = register_run(&host, &SIGN);
         assert!(text.contains("REGISTERED: 2 validators"), "{step}: {text}");
         let (_, bytes, entries) = registered(&host.ks());
@@ -1640,7 +1657,7 @@ fn a_backup_has_the_private_files_only() {
     // Check a key USB takes it.
     let text = go(&host, &["", "4", "", "3", LUKS, PW, "", "p"]);
     assert!(text.contains("This is backup 1 of its run") && text.contains("Backup stick: 2 keys, 0 with"), "{text}");
-    assert!(text.contains("Check PASSED") && !text.contains("Compare with the PUBLIC USB"), "{text}");
+    assert!(text.contains("Check PASSED") && !text.contains("Compare with the PUBLIC stick"), "{text}");
     let k = read_manifest(&sdb.join("backup")).unwrap().keys;
     let file = |i: usize| sdb.join("backup").join(KEYS_DIR).join(k[i].keystore.as_ref().unwrap());
     let good = std::fs::read(file(0)).unwrap();
@@ -1681,7 +1698,7 @@ fn sticks_that_never_become_a_backup() {
     State { finished: false, ..state.clone() }.save(&host.ks()).unwrap();
     let mut input = MENU7.to_vec();
     input.extend(["", "p"]);
-    assert!(go(&host, &input).contains("STOPPED: the run on this USB has not finished"));
+    assert!(go(&host, &input).contains("STOPPED: the run on this stick has not finished"));
     state.save(&host.ks()).unwrap();
     let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
     std::fs::remove_file(host.ks().join(KEYS_DIR).join(k.signing_protection.unwrap())).unwrap();
@@ -1804,7 +1821,7 @@ fn two_backups_in_a_row() {
     let mut input = MENU7.to_vec();
     input.extend(["2", "", "2", "ERASE", "", "", "", "2", "ERASE", "", "", "p"]);
     let text = go(&host, &input);
-    assert_eq!(text.matches("Insert the KEYSTORE USB stick.").count(), 1, "{text}");
+    assert_eq!(text.matches("Insert the KEYSTORE stick.").count(), 1, "{text}");
     assert!(text.contains("BACKUP WRITTEN: backup 1") && text.contains("BACKUP WRITTEN: backup 2"), "{text}");
     let [mut a, mut b] = ["sdb", "sdc"].map(|d| tree(&host.root.join(d).join("backup")));
     assert_ne!(a.remove(state::RUN_RECORD), b.remove(state::RUN_RECORD));
@@ -1964,7 +1981,7 @@ fn restore_refuses_other_sticks_and_damaged_files() {
     let whole = std::fs::read(&file).unwrap();
     std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
     let text = go(&host, &restore_input("n", &["p"]));
-    assert!(text.contains("STOPPED: ") && text.contains("has to know every registration"), "{text}");
+    assert!(text.contains("STOPPED: ") && text.contains("has to read every registration"), "{text}");
     // Another file under the name of one that the backup has.
     std::fs::write(&file, &whole).unwrap();
     std::fs::remove_file(host.root.join("sdx.out")).unwrap();
@@ -2024,7 +2041,7 @@ fn registrations_on_another_public_stick() {
     input[10] = "2";
     input.extend(["", "m", "p"]);
     let text = go(&host, &input);
-    assert!(text.contains("(2 signed now") && text.contains("not the caches of these keys"), "{text}");
+    assert!(text.contains("(2 signed now") && text.contains("The caches of these keys are on another one"), "{text}");
     let (used, reg) = ([leaves(&host, 0), leaves(&host, 1)], registered(&host.ks()).1);
     assert!(!host.folder().join("pq_registrations").exists());
     host.lose_ks();
@@ -2077,7 +2094,8 @@ fn a_stick_with_registrations_is_not_erased() {
     input.extend([PW, PW, "12", wrong, "", "", "", "2", "1", "ERASE", LUKS, LUKS, "", "", "f", "", "m", "", "p"]);
     let text = go(&host, &input);
     assert!(
-        text.contains("sdy has pqkeygen-test-net") && text.contains("Take another stick, or format this"),
+        text.contains("sdy has pqkeygen-test-net")
+            && text.contains("The station does not erase it. Take another stick"),
         "{text}"
     );
     assert!(text.contains("The station does not erase sdy: it has registrations of earlier keys"), "{text}");
@@ -2152,7 +2170,7 @@ fn kills_while_a_backup_is_written_or_restored() {
     let ks = tree(&host.ks());
     killed_at(&host, "leaf recorded", &MENU6);
     let all_old = State::load(&host.ks()).unwrap().unwrap().backups.iter().all(|b| b.old);
-    assert!(all_old, "a leaf is used, so the KEYSTORE USB says that the backups are old");
+    assert!(all_old, "a leaf is used, so the KEYSTORE stick says that the backups are old");
     put_tree(&host.ks(), &ks);
     sign(&host, &["", "m", "p"]);
     let used = [leaves(&host, 0), leaves(&host, 1)];
@@ -2274,7 +2292,7 @@ fn m_goes_to_the_menu_until_the_build() {
     m.extend(["m", "m", "m", "", "p"]);
     let host = fresh(0);
     let text = go(&host, &m);
-    assert!(text.contains("KEYSTORE USB ====") || text.contains("==== KEYSTORE USB"), "{text}");
+    assert!(text.contains("KEYSTORE stick ====") || text.contains("==== KEYSTORE stick"), "{text}");
     let _ = std::fs::remove_dir_all(&host.root);
 }
 
@@ -2355,7 +2373,7 @@ fn a_wrong_word_at_erase_asks_again() {
     input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "m", "", "p"]);
     let text = go(&host, &input);
     assert!(text.contains("sdx has 1.0 MiB, but this run needs") && !text.contains("STOPPED"), "{text}");
-    assert_eq!(text.matches("Disks for the KEYSTORE USB:").count(), 2, "{text}");
+    assert_eq!(text.matches("Disks for the KEYSTORE stick:").count(), 2, "{text}");
     std::fs::remove_file(&small).unwrap();
     let mut input = details_input();
     input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "", "ERAS", "yes", "erase", LUKS, LUKS]);
@@ -2437,8 +2455,8 @@ fn a_stop_says_how_to_go_on() {
     assert!(text.contains(WORDS_GOOD) && !text.contains(RESUME), "{text}");
     // The run record is on the KEYSTORE USB.
     let text = typed(&["", "1", "ERASE", LUKS, LUKS, "m", "", "p"]);
-    let screen = text.split("[clear]").find(|s| s.contains("KEYSTORE USB ready: sdx.")).unwrap();
-    assert!(screen.contains("==== PUBLIC USB") && screen.contains("[Enter] when it is in"), "{text}");
+    let screen = text.split("[clear]").find(|s| s.contains("KEYSTORE stick ready: sdx.")).unwrap();
+    assert!(screen.contains("==== PUBLIC stick") && screen.contains("[Enter] when it is in"), "{text}");
     assert!(text.contains(RESUME) && !text.contains(WORDS_GOOD), "{text}");
     done_with(host);
 
@@ -2891,7 +2909,7 @@ fn a_refused_index_is_not_resumed() {
     let text = run_on("1", &["", "p"]);
     assert!(text.contains("STOPPED: this mnemonic has already made the keys with index 3"), "{text}");
     assert!(text.contains(NOTHING_LEFT) && !text.contains(RESUME), "{text}");
-    assert!(resume(&["", "p"]).contains("STOPPED: no station run on this USB"));
+    assert!(resume(&["", "p"]).contains("STOPPED: no station run on this stick"));
 
     // The run starts with sdz as the PUBLIC USB, which cannot know, and stops after the key 2.
     *host.luks.lock().unwrap() = None;

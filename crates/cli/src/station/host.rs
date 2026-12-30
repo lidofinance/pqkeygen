@@ -542,7 +542,7 @@ impl Host for Linux {
         }
         args.extend([d.as_ref(), KEYSTORE_MAP]);
         run("cryptsetup", &args, Some(passphrase.as_bytes()))
-            .map_err(|e| if e.contains("No key available") { "wrong passphrase".to_string() } else { e })?;
+            .map_err(|e| if e.contains("No key available") { "wrong USB stick password".to_string() } else { e })?;
         let mapped = format!("/dev/mapper/{KEYSTORE_MAP}");
         let mut options = "";
         if read_only {

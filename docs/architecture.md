@@ -4,20 +4,19 @@
 
 pqkeygen follows ERC-8517 for seed derivation, ERC-8519 for the keystore, and the leanVM 0.25 key format (`P | root`,
 big-endian leaf index in signatures) as ERC-8519 and EIP-8483 use it. leanVM is upstream plus one small patch, vendored
-in the repo. [The leanVM dependency](building.md#the-leanvm-dependency) has the details.
+in the repo ([The leanVM dependency](building.md#the-leanvm-dependency)).
 
 ## Crates
 
-Three crates:
-
 - `pqkeygen-backend`: the `SubtreeBackend` trait, the backends and the conformance suite.
-- `pqkeygen-core`: ERC-8517 derivation, ERC-8519 keystore, checkpoints, the key build and its checks, the output directory.
-- `pqkeygen` (`crates/cli`): the command line.
+- `pqkeygen-core`: ERC-8517 derivation, ERC-8519 keystore, checkpoints, the key build and its checks, the output
+  directory.
+- `pqkeygen` (`crates/cli`): the command line and the station.
 
-A backend only computes the expensive bottom of the trees: leanXMSS level-10 nodes (each the root of 1,024 one-time
+A backend computes only the expensive bottom of the trees: leanXMSS level-10 nodes (each the root of 1,024 one-time
 keys) and leanVRF cache-level nodes. The core owns everything else: seeds, scheduling, checkpoints, the fold to the
-public key, the caches and every check of what a backend returns. A backend is trusted with the seed, not with
-correctness.
+public key, the caches and every check of what a backend returns. The core trusts a backend with the seed, but checks
+its results.
 
 ```rust
 pub trait SubtreeBackend: Send {
@@ -32,40 +31,46 @@ pub trait SubtreeBackend: Send {
 }
 ```
 
-`XmssJob` holds the seed (zeroized on drop), `P` and `b`; `VrfJob` the seed and the slot range. Every call carries its
-job, so a backend holds device state but never a key between calls. The core calls `wipe` after every key.
+`XmssJob` holds the seed (zeroized on drop), `P` and `b`. `VrfJob` holds the seed and the slot range. Every call carries
+its job. A backend holds device state but never a key between calls. The core calls `wipe` after every key.
+
+## Backends
+
+`cuda`, `hip` and `sycl` share their Rust side (`crates/backend/src/native.rs`). Each C++ library exports the same eight
+functions under its own prefix, and a binary can hold all of them. `metal` drives Metal through objc2-metal
+(`crates/backend/src/metal.rs`). A backend that the binary lacks fails to open with "not built" and names the feature
+and toolchain that it needs.
+
+To add a backend:
+
+1. Implement the trait behind a cargo feature.
+2. Return it from `pqkeygen_backend::open`.
+3. Run the conformance suite on it (`crates/backend/tests/conformance.rs`, [testing.md](testing.md)).
+
+The core needs no change. [backends.md](backends.md) lists the backends and their speed.
 
 ## Where the VRF runs
 
 `BackendInfo` names the device's kind (CPU, integrated GPU, discrete GPU, other) and whether `--vrf auto` should put the
-VRF on the device (`vrf_auto_on_device`). The CPU VRF runs while the GPU builds leanXMSS, and the GPU VRF runs after it,
-so the hint is set only where the GPU VRF beats the CPU VRF running in parallel: discrete GPUs (every backend but
-`metal` sets it from the device kind). `metal` leaves it off: the M1's GPU VRF is faster than its CPU VRF, but the CPU
-VRF is hidden inside leanXMSS. `--vrf gpu` takes any GPU. On the backend, the VRF runs after the leanXMSS key, on the
-same device.
+VRF on the device (`vrf_auto_on_device`).
 
-The VRF kernel (in `cuda/xmss.cu`, `sycl/xmss.cpp`, `shaders/xmss.comp` and `metal/xmss.metal`) runs one thread per
-unit, a subtree of height min(cache height, 10) inside one secret batch: it squeezes the batch's SHAKE256 stream block
-by block, hashes each leaf as soon as its secret is read and merges upwards keeping one pending node per height, with
-surrogates beside the range's ends. Small kernels then hash the heights above the units up to the cache level. The core
-asks for 16 checkpoint units (4,096 cached nodes) per call on the full tree: with one unit per call the GPU is half
-empty.
+The CPU VRF runs while the GPU builds leanXMSS. The GPU VRF runs after leanXMSS, on the same device. The hint is set
+only where the GPU VRF beats the CPU VRF running in parallel, which is on discrete GPUs. Every backend but `metal` sets
+it from the device kind. `metal` leaves it off: the M1's GPU VRF is faster than its CPU VRF, but the CPU VRF ends before
+leanXMSS does. `--vrf gpu` takes any GPU. [usage.md](usage.md#where-the-vrf-tree-is-built) has the times.
 
-## Backends
+The VRF kernel is in `cuda/xmss.cu`, `sycl/xmss.cpp`, `shaders/xmss.comp` and `metal/xmss.metal`. It runs one thread per
+unit. A unit is a subtree of height min(cache height, 10) inside one secret batch. The thread squeezes the batch's
+SHAKE256 stream block by block and hashes each leaf as soon as its secret is read. It merges upwards and keeps one
+pending node per height, with surrogates beside the range's ends. Small kernels then hash the heights above the units up
+to the cache level.
 
-`cuda`, `hip` and `sycl` share their Rust side (`crates/backend/src/native.rs`): each C++ library exports the same eight
-functions under its own prefix. A binary can hold all of them. `metal` drives Metal through objc2-metal
-(`crates/backend/src/metal.rs`). A backend the binary lacks fails to open with "not built" and the feature and toolchain
-it needs.
-
-To add a backend: implement the trait behind a cargo feature, return it from `pqkeygen_backend::open`, and run the
-conformance suite on it (`crates/backend/tests/conformance.rs`, [testing.md](testing.md)). The core needs no change.
-
-[backends.md](backends.md) lists the backends and their speed.
+The core asks for 16 checkpoint units (4,096 cached nodes) per call on the full tree. With one unit per call the GPU is
+half empty.
 
 ## Not done
 
 - Checkpoint key from a TEE platform, signed manifests, station attestation, GPU attestation.
-- A `verify` command that re-checks an existing output directory against the mnemonic. The station's "recover" does this for a
-  PUBLIC USB stick by rebuilding the keys.
+- A `verify` command that checks an existing output directory against the mnemonic. The station's "recover" does this
+  for a PUBLIC stick by rebuilding the keys.
 - What the backends lack is in [backends.md](backends.md#not-tested-or-not-built-yet).

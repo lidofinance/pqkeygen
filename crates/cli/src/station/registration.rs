@@ -357,12 +357,13 @@ impl Station<'_> {
         brought: &Brought,
         older: &dyn Fn(&FsPath) -> Result<(), String>,
     ) -> Result<Public, String> {
-        self.screen("PUBLIC USB");
+        self.screen("PUBLIC stick");
         // A mounted stick is not in the list, and it would look new after it is closed.
         self.host.close_public()?;
         let before = self.disk_names();
-        self.say("Insert the PUBLIC USB stick. It gets the public keys, the caches and the registrations, no secrets.");
-        self.say("A FAT32 or exFAT stick is used as it is. Leave the KEYSTORE USB in.");
+        self.say("Insert the PUBLIC stick. Leave the KEYSTORE stick in.");
+        self.say("It gets the public keys, the caches and the registrations. No secrets.");
+        self.say("On a FAT32 or exFAT stick your files stay as they are.");
         self.ask_or_menu("[Enter] when it is in")?;
         loop {
             // The stick of the last round is still mounted, and a mounted disk is not in the list.
@@ -405,7 +406,7 @@ impl Station<'_> {
             };
             match answer {
                 "f" if brought.is_stick(&d) || (state.list_stick.is_some() && state.list_stick == id(&d)) => {
-                    self.say("The validators came from this stick, so the station does not erase it.");
+                    self.say("The station does not erase the stick with your validators.");
                 }
                 "f" => {
                     if let Some(why) = self.has_registrations(&d) {
@@ -422,8 +423,8 @@ impl Station<'_> {
                     }
                     let dir = root.join(state.folder());
                     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                    self.say(&format!("PUBLIC USB ready: {} (FAT32, label {}).", d.name, super::PUBLIC_LABEL));
-                    self.note.set(format!("PUBLIC USB ready: {}.", d.name));
+                    self.say(&format!("PUBLIC stick ready: {} (FAT32, label {}).", d.name, super::PUBLIC_LABEL));
+                    self.note.set(format!("PUBLIC stick ready: {}.", d.name));
                     return Ok(Public { root, dir });
                 }
                 _ => {}
@@ -516,7 +517,13 @@ impl Station<'_> {
 
     /// Menu 6.
     pub(super) fn register_menu(&self) -> Result<Next, String> {
-        let mut brought = self.bring("")?;
+        let without: Vec<String> =
+            network::built_in().into_iter().filter(|n| n.contract.is_none()).map(|n| n.name).collect();
+        let mut brought = self.bring(&format!(
+            "No registration contract yet: {}. Your keys are fine. Register later.\n\
+             Without a stick, the station takes the list from the start of the run.",
+            without.join(", ")
+        ))?;
         self.screen("register keys");
         brought.in_signer = self.yes_or_no(IN_SIGNER)?;
         if brought.in_signer {
@@ -529,7 +536,7 @@ impl Station<'_> {
         }
         let ks = self.open_luks(Want::Keystore, false, None)?;
         register::may_sign(&ks.root)?;
-        let mut state = State::load(&ks.root)?.ok_or("no station run on this USB")?;
+        let mut state = State::load(&ks.root)?.ok_or("no station run on this stick")?;
         let net = self.contract(&mut state, &ks.root)?;
         if !brought.in_signer {
             // An export of another chain is no reason to stop, if the keys are in no signer.
@@ -566,7 +573,8 @@ impl Station<'_> {
             None => list_to_sign(&state, &manifest)?
                 .ok_or(format!("no validators: put {LIST_FILE} or a deposit_data file on a stick and start again"))?,
         };
-        let keystore = manifest.keys.iter().find_map(|k| k.keystore.as_ref()).ok_or("no finished keys on this USB")?;
+        let keystore =
+            manifest.keys.iter().find_map(|k| k.keystore.as_ref()).ok_or("no finished keys on this stick")?;
         let password = self.keystore_password(Some(&ks.root.join(KEYS_DIR).join(keystore)), None)?;
         let public = self.public_usb(&ks.disk, &state, registration_need(&list), &brought, &readable_top)?;
         self.register_keys(ks, &public, &mut state, list, &brought, &password)
@@ -599,7 +607,7 @@ impl Station<'_> {
         let none: Vec<u32> = list.indices().into_iter().filter(|&i| entry(i).is_none()).collect();
         if !none.is_empty() {
             return Err(format!(
-                "this KEYSTORE USB has no finished key for index {}. Nothing was signed. The indices of the list must be \
+                "this KEYSTORE stick has no finished key for index {}. Nothing was signed. The indices of the list must be \
                  those of the keys",
                 output::ranges(&none)
             ));
@@ -649,10 +657,8 @@ impl Station<'_> {
         if !not_listed.is_empty() {
             self.say(&format!("Not in list  keys with index {}", output::ranges(&not_listed)));
         }
-        self.say(
-            "\nCompare the contract and the value with the page of the network, and the list code with the one that",
-        );
-        self.say("validators-file printed.");
+        self.say("\nCompare the contract and the value with the page of the network.");
+        self.say("Compare the list code with the one that validators-file printed.");
         let changes = plan.iter().filter(|p| !p.changes.is_empty()).count();
         let changed = format!("{changes} of {} validators CHANGED", plan.len());
         if changes > 0 {
@@ -687,7 +693,7 @@ impl Station<'_> {
         let free = self.host.free_bytes(ks_root)?;
         if free < need {
             return Err(format!(
-                "the KEYSTORE USB has {} free, but {} are needed. Nothing was signed",
+                "the KEYSTORE stick has {} free, but {} are needed. Nothing was signed",
                 human_bytes(free),
                 human_bytes(need)
             ));
@@ -726,15 +732,15 @@ impl Station<'_> {
         let mut load = |p: &pqkeygen_core::derive::Path| register::load_keystore(ks_root, p, password);
         let guard = || match self.host.is_mounted(ks_root) {
             true => Ok(()),
-            false => Err("the KEYSTORE USB is not mounted any more; was it pulled?".to_string()),
+            false => Err("the KEYSTORE stick is not mounted any more; was it pulled?".to_string()),
         };
         let say = |l: &str| self.say(&format!("  {l}"));
         let done = register::carry_out(&job, &old, &plan, &mut load, &guard, &say)?;
 
         let mut other: Option<Public> = None;
         while let Err(e) = copy_registrations(ks_root, &other.as_ref().unwrap_or(public).dir) {
-            self.say(&format!("\nWriting to the PUBLIC USB failed: {e}"));
-            self.say("The registrations are safe on the KEYSTORE USB. Nothing has to be signed again.");
+            self.say(&format!("\nWriting to the PUBLIC stick failed: {e}"));
+            self.say("The registrations are safe on the KEYSTORE stick. Nothing has to be signed again.");
             // No `m` here. If the operator leaves in the next questions, he has to know what is missing.
             self.on_stop.set(Some(NOT_COPIED));
             self.choose("[Enter] take another PUBLIC stick")?;
@@ -753,23 +759,26 @@ impl Station<'_> {
             plan.len() - done.signed
         ));
         self.say(&format!("\n{}\n", register::target(&net, job.eip8483)));
-        self.say(&format!("File on the PUBLIC USB: {}/{REG_DIR}/{name}", state.folder()));
-        self.say("It has every registration of these keys for this contract. Its sha256, write it down:");
+        self.say(&format!("File on the PUBLIC stick: {}/{REG_DIR}/{name}", state.folder()));
+        self.say("It has every registration of these keys for this contract. Write down its sha256:");
         self.say(&grouped(&done.sha256));
         if !kept.is_empty() {
             self.say(register::kept_text(&kept).trim_end());
         }
-        self.say("\nNext, on your online computer: pqkeygen check-registration, then send each calldata from the");
-        self.say("validator's withdrawal address. If a call fails, send the same calldata again. Import the keys into");
-        self.say("your signer after that, with the signing_protection files as they are now on the KEYSTORE USB.");
+        self.say("\nNext, on your online computer:");
+        self.say("  1. Check the file with pqkeygen check-registration.");
+        self.say("  2. Send each calldata from the validator's withdrawal address.");
+        self.say("     If a call fails, send the same calldata again.");
+        self.say("  3. Import the keys into your signer. Take the signing_protection files that are now");
+        self.say("     on the KEYSTORE stick.");
         // Recovered keys have their caches in the folder of an earlier run.
         let has_caches = |r: &Run| {
             let keys = r.keys.as_deref().unwrap_or_default();
             manifest.keys.iter().all(|m| keys.iter().any(|k| k.pubkey == m.pubkey))
         };
         if !stick::read_runs(&other.as_ref().unwrap_or(public).root)?.iter().any(has_caches) {
-            self.say("\nThis PUBLIC stick has the registrations but not the caches of these keys. They are on another one. Keep both:");
-            self.say("a restore needs the caches and every registration.");
+            self.say("\nThis PUBLIC stick has the registrations. The caches of these keys are on another one.");
+            self.say("Keep both. A restore needs the caches and every registration.");
         }
         let what = match state.backups.iter().filter(|b| b.old).count() {
             0 => "make a backup",
@@ -835,7 +844,7 @@ fn registration_need(list: &List) -> u64 {
 pub fn never_erased(d: &Disk) -> Option<&'static str> {
     match d.luks.as_deref() {
         Some(super::KEYSTORE_LABEL) => {
-            Some("a KEYSTORE USB. It can have the only list of used leaves, so the station never erases it")
+            Some("a KEYSTORE stick. The station never erases it. It can have the only list of used leaves")
         }
         Some(super::BACKUP_LABEL) => Some("a backup stick. The station never erases it"),
         _ => None,
@@ -890,7 +899,7 @@ pub fn registration_problems(ks_root: &FsPath, manifest: &Manifest, public: Opti
         for f in &old.files {
             let there = output::read_untrusted(&dir.join(REG_DIR).join(&f.name), f.bytes.len() as u64);
             if there.ok().as_ref() != Some(&f.bytes) {
-                problems.push(format!("PUBLIC USB: {} is missing or differs. Use 6 to write it again", f.name));
+                problems.push(format!("PUBLIC stick: {} is missing or differs. Use 6 to write it again", f.name));
             }
         }
     }
@@ -1068,7 +1077,7 @@ impl Station<'_> {
             }
         }
         let pick = match with_keys.len() {
-            0 => return Err(format!("no folder {FOLDER}* with a {MANIFEST} on that USB")),
+            0 => return Err(format!("no folder {FOLDER}* with a {MANIFEST} on that stick")),
             1 => 0,
             _ => {
                 for (i, (r, k)) in with_keys.iter().enumerate() {
@@ -1091,7 +1100,7 @@ impl Station<'_> {
             _ => {
                 return Err(format!(
                     "the keys are for chain id {chain_id}, which is not built in. Put the network's {NETWORK_FILE} in \
-                     the top folder of that USB"
+                     the top folder of that stick"
                 ));
             }
         };

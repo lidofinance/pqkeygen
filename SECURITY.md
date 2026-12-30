@@ -1,15 +1,15 @@
 # Security policy
 
-For Ethereum devnets and testnets, not for mainnet.
+pqkeygen is for Ethereum devnets and testnets, not for mainnet.
 
 ## Report a vulnerability
 
-The Lido contributors appreciate your efforts to disclose your findings responsibly and will make every effort to acknowledge your contributions.
-
-To report a vulnerability, [open a private security advisory](https://github.com/lidofinance/pqkeygen/security/advisories/new). There is no bug bounty program for this repository.
+[Open a private security advisory](https://github.com/lidofinance/pqkeygen/security/advisories/new). There is no bug
+bounty program for this repository.
 
 > [!IMPORTANT]
-> Please DO NOT file a public issue or pull request on GitHub or disclose the vulnerability publicly in any way before it has been addressed by the Lido contributors.
+> Please do not open a public issue or pull request, and do not disclose the vulnerability in any other way, before the Lido
+> contributors have fixed it.
 
 Please include:
 
@@ -17,6 +17,14 @@ Please include:
 - what an attacker needs (the output directory, the checkpoint key, access to the GPU, nothing),
 - what they get: a seed or mnemonic, a forged signature, a key that does not match its mnemonic,
 - steps or a test that shows it.
+
+Never send a real mnemonic, password or key file.
+
+## What happens next
+
+1. The Lido contributors look at your report. They may ask you for more information.
+2. If they confirm it, they work on a fix.
+3. After the fix is merged, they publish a security advisory. It names you if you want to be credited.
 
 ## Scope
 
@@ -31,10 +39,3 @@ These matter most:
 
 Report bugs in the vendored leanVM code (`third_party/leanvm`) here too if they affect pqkeygen. Its upstream is
 [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM).
-
-## Process
-
-1. Submit your report through the channel above.
-2. The Lido contributors will evaluate your report and may request additional information or clarification.
-3. Once validated, the team will work on a fix.
-4. After the fix is merged, a security advisory will be published, and your contribution will be acknowledged (if you wish to be credited).

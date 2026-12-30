@@ -45,9 +45,10 @@ DIR for this contract, old and new.
 register options:
   --network NAME             as for generate. Refused if pqkeygen does not know the network's registration contract.
   --network-file FILE        as for generate, for another network
-  --registration-contract NAME  with --network-file: the network has the contract of hegota-devnet-1 (0x8874...8483,
-                             fee 0.0005 ETH) or of the hegota-devnet-2 draft (0x4971...8483, no fee). Take it from the
-                             page of your network.
+  --registration-contract NAME  with --network-file: the contract of your network. The network's page names it.
+                             hegota-devnet-1: 0x8874...8483, fee 0.0005 ETH
+                             hegota-devnet-2: 0x8b60...8483, no fee
+                             hegota-devnet-2-old: 0x4971...8483, no fee, the address until 2026-12-29
   --from-json FILE           the validators: a validators.json (see validators-file) or a deposit_data-*.json.
                              Required.
   --start-index N            the key index of the first validator in a file without indices (default 0)
@@ -158,7 +159,7 @@ impl Old {
             let shown = pqkeygen_core::json::printable(&name, 80);
             let bad = |why: String| {
                 format!(
-                    "{}: {why}. pqkeygen has to know every registration of these keys, so nothing was signed. If this \
+                    "{}: {why}. Nothing was signed. pqkeygen has to read every registration of these keys. If this \
                      file is not from pqkeygen, move it away",
                     dir.join(&shown).display()
                 )
@@ -191,8 +192,8 @@ impl Old {
             let path = Path::validator(job.network.chain_id, e.index).map_err(|e| e.to_string())?;
             let key = manifest.get(&path).ok_or_else(|| {
                 format!(
-                    "{path}: a registration file has this index, but {} does not list the key, so nobody can check the \
-                     registration. Finish the run that makes the key, or use --from-mnemonic with this validator in the \
+                    "{path}: a registration file has this index, but {} does not list the key. Finish the run that makes \
+                     the key, or use --from-mnemonic with this validator in the \
                      list. Nothing was signed",
                     output::MANIFEST
                 )
@@ -694,11 +695,9 @@ pub fn may_sign(out: &FsPath) -> Result<(), String> {
         return Err(other_record(&v["version"].to_string()));
     }
     if !v["backup"].is_null() {
-        return Err(
-            "this is a backup. It may not know every leaf that the keys have used, so it never signs. Restore \
+        return Err("this is a backup. It never signs: it may not know every leaf that the keys have used. Restore \
                     it to a KEYSTORE stick first (8 in the station's menu). Nothing was signed"
-                .into(),
-        );
+            .into());
     }
     if v["restoring"] == true {
         return Err(
@@ -723,7 +722,7 @@ fn confirm(question: &str, want: &str, answered: bool, flag: &str) -> Result<(),
         return Ok(());
     }
     if !sys::stdin_is_tty() {
-        return Err(format!("stdin is not a terminal, so nobody can confirm that. Pass {flag}. Nothing was signed."));
+        return Err(format!("stdin is not a terminal. Pass {flag} to confirm that. Nothing was signed."));
     }
     let answer = sys::prompt_line(&format!("{question} Type {want} to go on [no]: "));
     if answer.map_err(|e| format!("terminal: {e}"))?.trim() == want {
@@ -847,7 +846,7 @@ fn say_builds(c: &mut super::Common, source: &Source, plan: &[Planned]) -> Resul
     eprintln!("\nKeys to build  {builds}, about {} each, {} in all (rough)", hms(one), hms(one * builds as f64));
     if check > 0 {
         eprintln!(
-            "{check} of them signed before. {} does not list them, so only a build can check their\nold registrations.",
+            "{check} of them signed before. {} does not list them. The build checks their old\nregistrations.",
             output::MANIFEST
         );
     }

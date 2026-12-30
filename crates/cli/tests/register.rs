@@ -546,7 +546,7 @@ fn lists_that_are_refused() {
     // A registration file that pqkeygen did not write could hold leaves of these keys.
     std::fs::create_dir_all(out.join("pq_registrations")).unwrap();
     std::fs::write(out.join("pq_registrations/pq_registration_data-5.json"), "[{\"role\":\"validator\"}]").unwrap();
-    refused(&mut register_list(&dir, &out, good, &extra), &out, "pqkeygen did not make it");
+    refused(&mut register_list(&dir, &out, good, &extra), &out, "pqkeygen did not make this file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -675,9 +675,15 @@ fn networks_without_a_known_contract() {
         (&["--network", "mainnet"], "chain id 1 (mainnet): refused"),
         (&["--network", "hegota-devnet-1"], "use --network-file"),
         (&["--network", "latest"], "unknown network \"latest\""),
-        (&["--network", "hoodi", "--registration-contract", "hegota-devnet-1"], "hoodi is built in"),
+        (
+            &["--network", "hoodi", "--registration-contract", "hegota-devnet-1"],
+            "does not go with hoodi, which is built in",
+        ),
         (&["--network-file", net], "name its contract with --registration-contract"),
-        (&["--network-file", net, "--registration-contract", "latest"], "hegota-devnet-1 or hegota-devnet-2"),
+        (
+            &["--network-file", net, "--registration-contract", "latest"],
+            "hegota-devnet-1 or hegota-devnet-2 or hegota-devnet-2-old",
+        ),
         (&["--network-file", net, "--network", "hoodi"], "not both"),
         (&[], "--network NAME or --network-file FILE is required"),
         (&["--chain-id", "31337", "--eip8483", "hegota-devnet-1"], "--network NAME or --network-file FILE is required"),
@@ -747,7 +753,7 @@ fn full_test_key_from_its_treecache() {
     assert!(o.status.success(), "{}", stderr(&o));
     let regs = registrations(&dir);
     let calldata = hex::decode(regs[0]["calldata"].as_str().unwrap()).unwrap();
-    let leaf = register::check_validator_calldata(Eip8483::Pr12998, CHAIN.into(), &calldata).unwrap();
+    let leaf = register::check_validator_calldata(Eip8483::Pr13058, CHAIN.into(), &calldata).unwrap();
     assert!(leaf < 1 << 20);
     assert_eq!(calldata[128..130], [0x08, 0x00], "big-endian sweep threshold");
     let f = protection::read(&file, &gvr()).unwrap().unwrap();
@@ -987,7 +993,7 @@ fn a_changed_vrf_root_without_a_manifest() {
     let both = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }, { "pubkey": BLS[1], "index": 1 }]);
     let o = run(register_bare(&dir, &out, both, &mnemonic));
     let text = stderr(&o);
-    assert!(!o.status.success() && text.contains("so nobody can confirm that. Pass --yes"), "{text}");
+    assert!(!o.status.success() && text.contains("Pass --yes to confirm that"), "{text}");
     assert!(text.contains("signed before, built again to check it") && !text.contains("not again"), "{text}");
     assert!(text.contains("Keys to build  2, about ") && text.contains("1 of them signed before."), "{text}");
     assert!(!text.contains("rebuilding b="), "{text}");

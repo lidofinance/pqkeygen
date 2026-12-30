@@ -35,8 +35,14 @@ const BUILT_IN: [(&str, u32, &str, &str); 3] = [
 /// The networks whose contract is known. Their chain id and genesis validators root were not published on 2026-12-26
 /// (notes.ethereum.org/@ethpandaops/hegota-devnet-1, github.com/ethpandaops/hegota-devnets): they come from a network
 /// file until they are, and then belong in [`BUILT_IN`].
-const RULES: [(&str, Eip8483); 2] =
-    [("hegota-devnet-1", Eip8483::HegotaDevnet1), ("hegota-devnet-2", Eip8483::Pr12998)];
+///
+/// hegota-devnet-2 has the contract of ethereum/sys-asm PR 64 and of EIP-8483 since PR 13058. The address before that
+/// stays under a name of its own, for registrations that were made for it.
+const RULES: [(&str, Eip8483); 3] = [
+    ("hegota-devnet-1", Eip8483::HegotaDevnet1),
+    ("hegota-devnet-2", Eip8483::Pr13058),
+    ("hegota-devnet-2-old", Eip8483::Pr12998),
+];
 
 /// The names [`Network::with_rules`] takes, with the contract version of each.
 pub fn rules() -> &'static [(&'static str, Eip8483)] {
@@ -159,7 +165,7 @@ impl Network {
     pub fn with_rules(mut self, like: &str) -> Result<Self, String> {
         let names: Vec<&str> = RULES.iter().map(|r| r.0).collect();
         if self.is_built_in() {
-            return Err(format!("{} is built in, so --registration-contract does not go with it", self.name));
+            return Err(format!("--registration-contract does not go with {}, which is built in", self.name));
         }
         let rule = RULES.iter().find(|r| r.0 == like).ok_or_else(|| {
             format!("--registration-contract {:?}: {}", printable(like, NAME_LEN), names.join(" or "))
@@ -184,7 +190,7 @@ impl Network {
 }
 
 /// Why chain id 1 is refused.
-pub const MAINNET_REFUSED: &str = "chain id 1 (mainnet): refused. EIP-8483 is a draft and its two versions differ \
+pub const MAINNET_REFUSED: &str = "chain id 1 (mainnet): refused. EIP-8483 is a draft and its versions differ \
                                    in domain, byte order, contract and fee; pqkeygen signs mainnet registrations only \
                                    once EIP-8483 is final. Your keys are fine. Nothing was signed";
 
@@ -227,8 +233,9 @@ mod tests {
         assert_eq!((n.name.as_str(), n.chain_id, n.genesis_validators_root), ("my-devnet", 7011, [0x21; 32]));
         assert!(n.registration().unwrap_err().contains("Register later"));
         assert_eq!(n.clone().with_rules("hegota-devnet-1").unwrap().registration(), Ok(Eip8483::HegotaDevnet1));
-        assert_eq!(n.clone().with_rules("hegota-devnet-2").unwrap().registration(), Ok(Eip8483::Pr12998));
-        for bad in ["latest", "hoodi", "", "eip8483-pr12998"] {
+        assert_eq!(n.clone().with_rules("hegota-devnet-2").unwrap().registration(), Ok(Eip8483::Pr13058));
+        assert_eq!(n.clone().with_rules("hegota-devnet-2-old").unwrap().registration(), Ok(Eip8483::Pr12998));
+        for bad in ["latest", "hoodi", "", "eip8483-pr12998", "eip8483-pr13058"] {
             assert!(n.clone().with_rules(bad).is_err(), "{bad}");
         }
     }

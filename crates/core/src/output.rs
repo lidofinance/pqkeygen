@@ -77,7 +77,7 @@ mnemonic.",
     format!(
         "{head}
 One memory error during keygen can make a level-10 node wrong. The sampled checks find one wrong node with only
-about 0.007% chance (by default 258 of a full key's 4,194,304 nodes).
+about 0.006% chance (by default 258 of a full key's 4,194,304 nodes).
   - A wrong node changes the public key. The key you register then does NOT match the key the mnemonic gives.
   - If the cache files are lost, rebuilding from the mnemonic gives a different key, and that validator key is
     lost for good. The mnemonic alone is not a full backup.
@@ -90,9 +90,9 @@ about 0.007% chance (by default 258 of a full key's 4,194,304 nodes).
 pub fn no_ecc_warning(passes: u32) -> String {
     let consider = if passes < 3 { "--passes 3 or a machine with ECC memory" } else { "a machine with ECC memory" };
     format!(
-        "WARNING: NO ECC MEMORY SHOWN. This machine shows no ECC memory (EDAC: unknown),
-so memory errors are more likely. The {passes} passes compare builds of every node to catch them, but a fault
-that repeats in every pass would not be caught. For important keys, consider {consider}."
+        "WARNING: NO ECC MEMORY SHOWN. This machine shows no ECC memory (EDAC: unknown).
+Memory errors are more likely. The {passes} passes compare the builds of every node. They do not catch a fault
+that repeats in every pass. For important keys, use {consider}."
     )
 }
 
@@ -609,8 +609,8 @@ pub fn read_manifest(out: &FsPath) -> Result<Manifest, Error> {
                 return Error::Folder(format!("{}: {e}. Nothing was changed", file.display()));
             }
             Error::Folder(format!(
-                "{} is damaged: {e}. It says which keys are finished, so nothing was changed. Put back a good copy \
-                 (the station's PUBLIC USB has one), or use another directory",
+                "{} is damaged: {e}. Nothing was changed. Put back a good copy \
+                 (the station's PUBLIC stick has one), or use another directory",
                 file.display()
             ))
         }),

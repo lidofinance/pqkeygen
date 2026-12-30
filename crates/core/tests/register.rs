@@ -32,9 +32,22 @@ fn pop_domains_are_the_eips() {
         hex::encode(&Eip8483::HegotaDevnet1.pop_domain()),
         "2fe199f0484c92004a7143682fc0a7d76126031eb8591245f6db46fed8589497"
     );
+    for v in [Eip8483::Pr12998, Eip8483::Pr13058] {
+        assert_eq!(hex::encode(&v.pop_domain()), "b9052fef9c1d7bf181bb4b7cc035611927d16315c98efa9cb0ab1b20d9ce5333");
+    }
+}
+
+/// The addresses and the fee as the EIP texts have them.
+#[test]
+fn contracts_are_the_eips() {
+    let all = Eip8483::ALL.map(|v| (v.name(), v.validator_contract(), v.value_wei()));
     assert_eq!(
-        hex::encode(&Eip8483::Pr12998.pop_domain()),
-        "b9052fef9c1d7bf181bb4b7cc035611927d16315c98efa9cb0ab1b20d9ce5333"
+        all,
+        [
+            ("hegota-devnet-1", "0x8874C93c00294137fc7f76089058d1cdf40A8483", 500_000_000_000_000),
+            ("eip8483-pr12998", "0x49712d0f0EB49256e45299F9b50F1Df6080A8483", 0),
+            ("eip8483-pr13058", "0x8b60B223EedAaffD3d87794C0233a8cB540a8483", 0),
+        ]
     );
 }
 
@@ -163,7 +176,8 @@ fn the_occasional_range_by_key_size() {
 #[test]
 fn sweep_threshold_byte_order_follows_the_version() {
     let sk = key(10, 6);
-    for (v, bytes) in [(Eip8483::HegotaDevnet1, [0x00, 0x08]), (Eip8483::Pr12998, [0x08, 0x00])] {
+    let big = [0x08, 0x00];
+    for (v, bytes) in [(Eip8483::HegotaDevnet1, [0x00, 0x08]), (Eip8483::Pr12998, big), (Eip8483::Pr13058, big)] {
         let req = Request { sweep_threshold: 2048, ..request(v) };
         let reg = register::register(&sk, &VRF_ROOT, &req, &mut Interchange::new(GVR), |_| Ok(())).unwrap();
         assert_eq!(reg.calldata[128..130], bytes, "{}", v.name());
