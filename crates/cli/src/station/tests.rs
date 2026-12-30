@@ -1380,6 +1380,9 @@ fn a_changed_vrf_root_is_put_right() {
         text.contains("from before, not in the list") && text.contains("(0 signed now, 1 signed before)"),
         "{text}"
     );
+    // The last screen says it again.
+    let last = &text[text.find("==== registered").unwrap()..text.find("[b] ").unwrap()];
+    assert!(last.contains("The file also has 1 registration from before, not in your list: index 1."), "{last}");
     let now = registered(&host.ks()).2;
     assert_eq!(now.len(), 2);
     for (a, b) in now.iter().zip(&entries) {
@@ -3497,5 +3500,116 @@ fn a_run_record_of_another_version_is_refused() {
         }
         assert_eq!(tree(&host.ks()), before);
     }
+    done_with(host);
+}
+
+/// A PUBLIC USB from after a recover has the registrations of a key and not its manifest. They show that the index is used,
+/// for a new run and for one that is resumed.
+#[test]
+fn a_registration_alone_shows_a_used_index() {
+    let host = with_list("only-registered", &[(1, Some(3), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    let old = host.folder();
+    for f in files(&old).iter().filter(|f| *f != "pq_registrations") {
+        let f = old.join(f);
+        if f.is_dir() { std::fs::remove_dir_all(f).unwrap() } else { std::fs::remove_file(f).unwrap() }
+    }
+    let used = "STOPPED: this mnemonic has already made the keys with index 3 (folder pqkeygen-test";
+    bring(&host, &[(9, Some(3), 0), (2, Some(4), 0)]);
+    let text = second_run(&host, "1", &["", "p"]);
+    assert!(text.contains(used), "{text}");
+    assert_eq!(accounts(&host), (vec![4], vec![4]));
+    // The key was finished with another PUBLIC USB, and its file does not have that leaf.
+    let text = second_run(&host, "2", &["", "", "", ""]);
+    assert!(text.contains("DONE: 2 validator keys"), "{text}");
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    let text = resume_with(&host, false, "1", &["", "p"]);
+    assert!(text.contains("made a key twice") && text.contains("only a registration, without a date"), "{text}");
+    assert!(text.contains("STOPPED: index 3 is finished on this KEYSTORE stick and in another run"), "{text}");
+    // Another mnemonic has its own indices.
+    let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    *host.luks.lock().unwrap() = None;
+    let mut input = brought_details();
+    *input.iter_mut().find(|l| **l == MNEMONIC).unwrap() = wrong;
+    input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "", "", "", ""]);
+    let text = go(&host, &input);
+    assert!(text.contains("DONE: 2 validator keys"), "{text}");
+    // A registration file that is damaged could show a used index. sdz is no PUBLIC USB any more.
+    let sdz = files(&host.stick()).into_iter().find(|f| f.starts_with(stick::FOLDER)).unwrap();
+    std::fs::remove_dir_all(host.stick().join(sdz)).unwrap();
+    let file = old.join("pq_registrations").join(files(&old.join("pq_registrations")).pop().unwrap());
+    std::fs::write(&file, "{").unwrap();
+    let text = second_run(&host, "1", &["", "p"]);
+    assert!(text.contains("on the stick cannot be read") && text.contains(NOT_READABLE), "{text}");
+    done_with(host);
+}
+
+/// The registrations in a copy of this run's folder are its own.
+#[test]
+fn a_copy_of_the_folder_with_registrations_is_no_other_run() {
+    let host = with_list("copy-registered", &[(1, Some(3), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    let copy = host.public_dir().join(format!("{} (1)", host.folder().file_name().unwrap().to_str().unwrap()));
+    std::fs::create_dir(&copy).unwrap();
+    put_tree(&copy, &tree(&host.folder()));
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    let text = resume_with(&host, false, "1", &["", "", "", ""]);
+    assert!(text.contains("DONE: 1 validator keys") && !text.contains("twice"), "{text}");
+    done_with(host);
+}
+
+/// A signer's export on the first stick is in the used-leaf file of a new key from the start.
+#[test]
+fn a_new_key_has_the_leaves_of_an_export() {
+    let host = with_list("export-first", &[(1, Some(0), 0), (2, Some(1), 0)]);
+    let keys = read_manifest(&host.ks()).unwrap().keys;
+    let mut export = protection::Interchange::new([0x21; 32]);
+    export.record(&pqkeygen_core::hex::decode_array(&keys[0].pubkey).unwrap(), 5);
+    std::fs::write(host.stick().join("signer.json"), with_records(&export)).unwrap();
+    std::fs::remove_dir_all(host.folder()).unwrap();
+    let text = second_run(&host, "1", &["", "", "", ""]);
+    assert!(text.contains("DONE: 2 validator keys"), "{text}");
+    assert_eq!((leaves(&host, 0), leaves(&host, 1)), (vec![(5, 5)], vec![]));
+    assert_eq!(records_in(&host.ks(), 0), (1, 1));
+    // Also after a stop at the PUBLIC USB and a resume, which reads no export.
+    std::fs::remove_dir_all(host.folder()).unwrap();
+    let mut input = brought_details();
+    *host.luks.lock().unwrap() = None;
+    input.extend(["", "1", "ERASE", LUKS, LUKS, "m", "", "p"]);
+    assert!(go(&host, &input).contains(RESUME));
+    assert!(resume_with(&host, true, "1", &["", "", "", ""]).contains("DONE: 2 validator keys"));
+    assert_eq!((leaves(&host, 0), leaves(&host, 1)), (vec![(5, 5)], vec![]));
+    // The PUBLIC USB shows that index 0 is used. No file of it stays, and the rest of the run is good.
+    let old = host.folder();
+    let manifest = std::fs::read(old.join(MANIFEST)).unwrap();
+    let mut m = Manifest::from_json(&manifest).unwrap();
+    m.keys.truncate(1);
+    std::fs::write(old.join(MANIFEST), m.to_json()).unwrap();
+    assert!(second_run(&host, "1", &["", "p"]).contains("already made the keys with index 0"));
+    assert!(resume_with(&host, true, "1", &["", "", "", ""]).contains("DONE: 1 validator keys"));
+    assert!(check_run(&host, &["s", "", "p"]).contains("Check PASSED"));
+    done_with(host);
+}
+
+/// The used-leaf file of one key under the name of another one: no key of the list signs, and the file stays wrong.
+#[test]
+fn a_used_leaf_file_of_another_key_stops_the_registration() {
+    let host = with_list("wrong-history", &[(1, Some(0), 0), (2, Some(1), 0)]);
+    let m = read_manifest(&host.ks()).unwrap();
+    let file = |i: usize| host.ks().join(KEYS_DIR).join(m.keys[i].names().signing_protection());
+    let right = std::fs::read(file(1)).unwrap();
+    std::fs::copy(file(0), file(1)).unwrap();
+    let text = register_run(&host, &STOPPED);
+    assert!(text.contains("STOPPED: m/5326/3600/31337/0/1") && text.contains("is of another key"), "{text}");
+    assert!(leaves(&host, 0).is_empty() && !host.ks().join("pq_registrations").exists());
+    let text = check_run(&host, &["s", "", "p"]);
+    assert_eq!(text.matches("is of another key").count(), 1, "{text}");
+    assert!(text.contains("Check FAILED"), "{text}");
+    std::fs::write(file(1), right).unwrap();
+    assert!(register_run(&host, &SIGN).contains("(2 signed now"));
     done_with(host);
 }

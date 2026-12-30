@@ -83,7 +83,9 @@ core); a fault that repeats on every build is what the sampled checks find.
 The level-10 nodes go to checkpoint units of 256 nodes (5 KiB; VRF 10 KiB), one file each, written atomically. A killed
 run resumes from the valid units. Each unit carries HMAC-SHA256 over a header that binds it to the scheme, the range,
 the ERC-8517 path, the key's public parameter `P` and its position, so a valid unit cannot move to another key or
-position. Before folding, every unit is read and checked again: no unchecked byte is folded. The unit size is fixed, so
+position. Before folding, every unit is read and its HMAC checked again: no unchecked byte is folded. At the end, the
+SHA-256 of every unit in the finished caches must be the one it had when its builds agreed. So neither a memory fault in
+between nor a second process that writes the same checkpoints can put another node into the key. The unit size is fixed, so
 any backend resumes any other's units.
 
 When a check fails (`VERIFICATION FAILED`), the tool removes the checkpoints of that key, and the next run builds all of it
@@ -113,8 +115,8 @@ A key sealed by the platform to an attested image is not built.
 
 ## Secrets in memory
 
-- The program's allocator wipes every block of up to 64 KiB when it is freed, so that copies of a mnemonic or a password in
-  text helpers do not stay in memory.
+- The program's allocator wipes every block of up to 4 MiB when it is freed, so that copies of a mnemonic or a password in
+  text helpers do not stay in memory, nor the secrets of a leanVRF subtree, whose largest block has 3.7 MB.
 - The mnemonic, passphrase, BIP-39 seed, account seeds and key seeds sit in `Zeroizing` buffers. leanVM's key contexts
   (`crates/backend/src/tree.rs`) wipe their seed copies and the VRF secrets of each subtree; leanVM's
   `LeanXmssExpandedSecretKey` (used for the cache check) wipes its seed and `SK.prf` on drop, its `VrfKey` does not wipe

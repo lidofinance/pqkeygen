@@ -109,6 +109,9 @@ pqkeygen never guesses about files it cannot explain. It changes nothing and say
 - `validator_keys` has files of a key that the manifest does not list, for example keys of another tool.
 - A key has a second `signing_protection` file or keystore, or one with another time in its name.
 - The manifest names a `signing_protection` file that is gone. An empty new one would forget used leaves.
+- A `signing_protection` file has the name of a key and does not list it, so it is of another key.
+- `pq_registrations` has a registration of a key that has no `signing_protection` file, and `generate` would make an
+  empty one.
 
 `manifest.json.writing` exists only while a key is written and after a cut. It names that key, so that the next run can
 tell the files of a cut run from files whose manifest was lost. Do not delete it.

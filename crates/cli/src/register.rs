@@ -28,6 +28,8 @@ use super::{
     Args, b_arg, common, confirm_language, elapsed, kill_point, network_arg, passphrase, passphrase_args, secret, sys,
     test_mode,
 };
+use crate::progress::hms;
+use crate::speed::Speed;
 
 pub const USAGE: &str = "\
   pqkeygen register --network NAME --from-json FILE --out DIR [options]
@@ -176,15 +178,46 @@ impl Old {
         self.files.iter().flat_map(|f| &f.entries)
     }
 
-    /// The newest registration of every validator for the job's chain and contract, with the VRF roots of the manifest.
-    fn current(&self, job: &Job) -> Result<Vec<Entry>, String> {
+    /// The newest registration of every validator for the job's chain and contract. Those that `links` does not name go
+    /// into the new file as they are, so they have to be of the manifest's keys, and they get its VRF roots. [`plan`] and
+    /// [`carry_out`] check the others.
+    fn current(&self, job: &Job, links: &[Link]) -> Result<Vec<Entry>, String> {
         let manifest = output::read_manifest(job.out).map_err(|e| e.to_string())?;
         let mut now = Vec::new();
         for e in self.entries().filter(|e| job.has(e)) {
-            put(&mut now, own_root(e, &manifest)?.unwrap_or_else(|| e.clone()));
+            put(&mut now, e.clone());
+        }
+        for e in now.iter_mut().filter(|e| !names(links, e)) {
+            let path = Path::validator(job.network.chain_id, e.index).map_err(|e| e.to_string())?;
+            let key = manifest.get(&path).ok_or_else(|| {
+                format!(
+                    "{path}: a registration file has this index, but {} does not list the key, so nobody can check the \
+                     registration. Finish the run that makes the key, or use --from-mnemonic with this validator in the \
+                     list. Nothing was signed",
+                    output::MANIFEST
+                )
+            })?;
+            if key.pubkey != hex::encode(&e.registration.xmss_pubkey) {
+                return Err(format!("{}. Nothing was signed", another_key(&path, e)));
+            }
+            if let Some(own) = own_root(e, &manifest)? {
+                *e = own;
+            }
         }
         Ok(now)
     }
+}
+
+/// `links` has the index or the validator of `e`.
+fn names(links: &[Link], e: &Entry) -> bool {
+    links.iter().any(|l| l.index == e.index || l.bls_pubkey == e.registration.request.bls_pubkey)
+}
+
+fn another_key(path: &Path, e: &Entry) -> String {
+    format!(
+        "{path}: a registration file has another key for this index (pubkey {})",
+        hex::encode(&e.registration.xmss_pubkey)
+    )
 }
 
 /// `e` with the VRF root that the manifest has for its key, if `e` has another one.
@@ -225,6 +258,8 @@ pub struct Planned {
     pub link: Link,
     /// The registration whose proof is used again. `None`: the key signs.
     pub old: Option<Entry>,
+    /// The manifest does not list the key of `old`, so it is built again to check `old`.
+    pub rebuild: bool,
     /// How this differs from an older registration or list, for the operator.
     pub changes: Vec<String>,
     /// Leaves the key has used, from registration files.
@@ -245,12 +280,9 @@ pub type IsKey<'a> = dyn Fn(&Path, &[u8; 40]) -> Result<bool, String> + 'a;
 /// the same leaves. A validator can move to a new key, which the operator has to confirm.
 pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &IsKey) -> Result<Vec<Planned>, String> {
     let chain_id = job.network.chain_id;
-    let current = old.current(job)?;
+    let current = old.current(job, list.links())?;
     let manifest = output::read_manifest(job.out).map_err(|e| e.to_string())?;
-    let in_list = |e: &&Entry| {
-        list.links().iter().any(|l| l.index == e.index || l.bls_pubkey == e.registration.request.bls_pubkey)
-    };
-    let kept = current.iter().filter(|e| !in_list(e)).count();
+    let kept = current.iter().filter(|e| !names(list.links(), e)).count();
     if kept + list.links().len() > register::MAX_ENTRIES {
         return Err(format!(
             "the registration file would have {} validators, and {} are the most. Use a second output directory. Nothing \
@@ -269,7 +301,7 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
                 link.index, older.folder
             ));
         }
-        let mut p = Planned { path, link: *link, old: None, changes: Vec::new(), leaves: Vec::new() };
+        let mut p = Planned { path, link: *link, old: None, rebuild: false, changes: Vec::new(), leaves: Vec::new() };
         for e in old.entries().filter(|e| e.registration.request.chain_id == chain_id && e.index == link.index) {
             let r = &e.registration;
             if r.request.bls_pubkey != link.bls_pubkey {
@@ -284,10 +316,7 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
                 ));
             }
             if !is_key(&path, &r.xmss_pubkey)? {
-                return Err(format!(
-                    "{path}: a registration file has another key for this index (pubkey {}). Nothing was signed",
-                    hex::encode(&r.xmss_pubkey)
-                ));
+                return Err(format!("{}. Nothing was signed", another_key(&path, e)));
             }
             p.leaves.push((r.leaf, r.leaf));
             if r.request.eip8483 == job.eip8483 {
@@ -305,6 +334,7 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
             ));
             p.old = Some(own);
         }
+        p.rebuild = p.old.is_some() && manifest.get(&path).is_none();
         for e in current.iter().filter(|e| e.registration.request.bls_pubkey == link.bls_pubkey) {
             if e.index != link.index {
                 p.changes.push(format!("the key of this validator was index {}, now {}", e.index, link.index));
@@ -336,21 +366,33 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
     Ok(plan)
 }
 
-/// The registrations that the new file has too, because the older files have them and `list` does not. Empty if none.
-pub fn kept(job: &Job, old: &Old, list: &List) -> Result<Vec<String>, String> {
+/// The registrations that the new file has too, because the older files have them and `list` does not: their indices and a
+/// line for each. Empty if none.
+pub fn kept(job: &Job, old: &Old, list: &List) -> Result<Vec<(u32, String)>, String> {
     let mut lines = Vec::new();
-    for e in old.current(job)? {
+    for e in old.current(job, list.links())?.iter().filter(|e| !names(list.links(), e)) {
         let r = &e.registration;
-        if list.links().iter().any(|l| l.index == e.index || l.bls_pubkey == r.request.bls_pubkey) {
-            continue;
-        }
         let sweep = match r.request.sweep_threshold {
             0 => String::new(),
             n => format!("  sweep {n} ETH"),
         };
-        lines.push(format!("{:>6}  {}{sweep}  from before, not in the list", e.index, short(&r.request.bls_pubkey)));
+        let line = format!("{:>6}  {}{sweep}  from before, not in the list", e.index, short(&r.request.bls_pubkey));
+        lines.push((e.index, line));
     }
     Ok(lines)
+}
+
+/// What the operator reads at the end about the registrations of [`kept`]. Empty if there are none.
+pub fn kept_text(indices: &[u32]) -> String {
+    match indices.len() {
+        0 => String::new(),
+        n => format!(
+            "The file also has {n} registration{} from before, not in your list: index {}.\n\
+             Do not send one of them if that validator has got a newer key since.\n",
+            if n == 1 { "" } else { "s" },
+            output::ranges(indices)
+        ),
+    }
 }
 
 /// One line for each validator: index, BLS public key, what happens; then its changes.
@@ -360,7 +402,11 @@ pub fn lines(p: &Planned, pubkey: Option<&str>) -> String {
         0 => String::new(),
         n => format!("  sweep {n} ETH"),
     };
-    let old = if p.old.is_some() { "  signed before, not again" } else { "" };
+    let old = match &p.old {
+        None => "",
+        Some(_) if p.rebuild => "  signed before, built again to check it",
+        Some(_) => "  signed before, not again",
+    };
     let changes: Vec<String> = p.changes.iter().map(|c| format!("\n        CHANGED: {c}")).collect();
     format!("{:>6}  {}{key}{sweep}{old}{}", p.link.index, short(&p.link.bls_pubkey), changes.concat())
 }
@@ -419,14 +465,15 @@ pub fn load_keystore(out: &FsPath, path: &Path, password: &str) -> Result<Loaded
 
 /// Finds the validator's EIP-8559 files: the one to read and to update, and the key's own if that is another. The key's
 /// own file is the one with the key's time in its name. Fails if there is another one for the key, if the manifest names it
-/// and it is gone, or if the key was never finished.
+/// and it is gone, if it is of another key, or if the key was never finished.
 fn history_files(job: &Job, path: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
     let text = |e: output::Error| e.to_string();
     let manifest = output::read_manifest(job.out).map_err(text)?;
     let time = match output::find(job.out, &manifest, path).map_err(text)? {
         Found::Done(e) => {
-            if job.given_file.is_none() {
-                output::check_history(job.out, &e).map_err(text)?;
+            match job.given_file {
+                None => output::check_history(job.out, &e).map_err(text)?,
+                Some(_) => output::check_history_key(job.out, &e).map_err(text)?,
             }
             e.time
         }
@@ -475,6 +522,16 @@ fn with_history<T>(
     let empty = || Interchange::new(*gvr);
     let main_before = read(&main)?;
     let own = own.map(|f| read(&f).map(|h| (f, h))).transpose()?;
+    // The key's own file has the key from the start. The operator has said that a given file may lack it.
+    let own_file = match &own {
+        Some((f, h)) => Some((f, h)),
+        None => job.given_file.is_none().then_some((&main, &main_before)),
+    };
+    if let Some((f, Some(h))) = own_file
+        && !h.pubkeys().contains(pubkey)
+    {
+        return Err(output::wrong_history(&path.to_string(), f).to_string());
+    }
     let mut used = main_before.clone().unwrap_or_else(empty);
     let others = own.iter().filter_map(|(_, h)| h.as_ref()).chain(job.exports.iter().map(|(_, h)| h));
     others.for_each(|h| used.merge(pubkey, h));
@@ -549,7 +606,7 @@ pub fn carry_out(
 ) -> Result<Done, String> {
     let dir = job.out.join(REG_DIR);
     ckpt::create_private_dir(&dir).map_err(|e| e.to_string())?;
-    let mut entries = old.current(job)?;
+    let mut entries = old.current(job, &plan.iter().map(|p| p.link).collect::<Vec<_>>())?;
     // The newest file for this contract, if it already has all of that.
     let last = old.files.iter().rfind(|f| f.entries.iter().any(|e| job.has(e)));
     let is_last = |entries: &[Entry]| {
@@ -564,6 +621,21 @@ pub fn carry_out(
         guard()?;
         let entry = match &p.old {
             Some(e) => {
+                let mut e = e.clone();
+                // Only the key itself says whether the file is right about it.
+                if p.rebuild {
+                    let key = load(&p.path)?;
+                    if key.sk.public_key().to_bytes() != e.registration.xmss_pubkey {
+                        return Err(format!("{}. Move that file away", another_key(&p.path, &e)));
+                    }
+                    if key.vrf_root != e.registration.vrf_root {
+                        say(&format!(
+                            "{}: CHANGED: the registration file had a VRF root that is not of this key",
+                            p.path
+                        ));
+                        e = e.with_vrf_root(key.vrf_root).map_err(|e| e.to_string())?;
+                    }
+                }
                 remember(job, &e.registration.xmss_pubkey, p)?;
                 say(&format!("{}: signed before at leaf {}, the proof is used again", p.path, e.registration.leaf));
                 e.with_sweep_threshold(p.link.sweep_threshold).map_err(|e| format!("{}: {e}", p.path))?
@@ -760,6 +832,28 @@ struct Answers {
     no_history: bool,
 }
 
+/// Says before the questions how many keys `--from-mnemonic` builds, why, and how long that takes.
+fn say_builds(c: &mut super::Common, source: &Source, plan: &[Planned]) -> Result<(), String> {
+    let Source::Mnemonic { b, .. } = source else { return Ok(()) };
+    let check = plan.iter().filter(|p| p.rebuild).count();
+    let builds = check + plan.iter().filter(|p| p.old.is_none()).count();
+    if builds == 0 {
+        eprintln!("\nNo key is built.");
+        return Ok(());
+    }
+    let speed = Speed::measure(c.backend.as_mut(), c.opts.vrf, c.opts.threads)?;
+    let passes = c.opts.passes.unwrap_or_else(|| keygen::passes_default(&c.backend.info()));
+    let one = speed.key_secs(*b, passes);
+    eprintln!("\nKeys to build  {builds}, about {} each, {} in all (rough)", hms(one), hms(one * builds as f64));
+    if check > 0 {
+        eprintln!(
+            "{check} of them signed before. {} does not list them, so only a build can check their\nold registrations.",
+            output::MANIFEST
+        );
+    }
+    Ok(())
+}
+
 fn sign_all(
     job: &Job,
     list: &List,
@@ -813,7 +907,8 @@ fn sign_all(
                 let m = output::read_manifest(bundle).map_err(text)?;
                 Ok(m.keys.iter().any(|k| k.pubkey == hex::encode(pubkey)))
             }
-            (Source::Mnemonic { b, .. }, Some(seed)) => {
+            // The public parameter is only a half of the key, and others can make a key with it.
+            (Source::Mnemonic { b, .. }, Some(seed)) if manifest.get(path).is_none() => {
                 Ok(pubkey.starts_with(&output::public_param(&seed[..], path, *b).map_err(text)?))
             }
             _ => Ok(manifest.get(path).is_some_and(|k| k.pubkey == hex::encode(pubkey))),
@@ -826,8 +921,12 @@ fn sign_all(
     for p in &plan {
         eprintln!("{}", lines(p, manifest.get(&p.path).map(|k| k.pubkey.as_str())));
     }
-    for l in kept(job, &old, list)? {
-        eprintln!("{l}");
+    let kept = kept(job, &old, list)?;
+    for (_, line) in &kept {
+        eprintln!("{line}");
+    }
+    if let Some(c) = build.as_mut() {
+        say_builds(c, &source, &plan)?;
     }
     if plan.iter().any(|p| !p.changes.is_empty()) {
         confirm(
@@ -855,13 +954,25 @@ fn sign_all(
     let mut missing = Vec::new();
     let gvr = &job.network.genesis_validators_root;
     for p in &to_sign {
-        let (main, _) = history_files(job, &p.path)?;
-        let listed = match (protection::read(&main, gvr).map_err(|e| e.to_string())?, manifest.get(&p.path)) {
-            (None, _) => false,
-            (Some(h), Some(k)) if job.given_file.is_some() => h.pubkeys().iter().any(|pk| hex::encode(pk) == k.pubkey),
-            (Some(_), _) => true,
+        let (main, own) = history_files(job, &p.path)?;
+        // Whether a file lists the key. `None`: there is no file.
+        let lists = |f: &FsPath| -> Result<Option<bool>, String> {
+            let Some(h) = protection::read(f, gvr).map_err(|e| e.to_string())? else { return Ok(None) };
+            for pk in h.pubkeys() {
+                if is_key(&p.path, &pk)? {
+                    return Ok(Some(true));
+                }
+            }
+            Ok(Some(false))
         };
-        if !listed {
+        // Its own file, before a key is built.
+        let own = if job.given_file.is_none() { Some(&main) } else { own.as_ref() };
+        if let Some(f) = own
+            && lists(f)? == Some(false)
+        {
+            return Err(output::wrong_history(&p.path.to_string(), f).to_string());
+        }
+        if lists(&main)? != Some(true) {
             missing.push(format!("{}: {}", p.path, main.display()));
         }
     }
@@ -902,7 +1013,7 @@ fn sign_all(
         c.backend.wipe().map_err(|e| e.to_string())?;
     }
     eprintln!(
-        "{} done: {} signed, {} signed before\n{}\nFile         {}\nsha256       {}\nThe file has every registration \
+        "{} done: {} signed, {} signed before\n{}\nFile         {}\nsha256       {}\n{}The file has every registration \
          for this contract. Send each calldata from the validator's withdrawal address. If a call fails, send the same \
          calldata again.\nThen import each key's EIP-8559 file, as it is now, into the signer together with the key. \
          After that only the signer's own export is a valid copy.",
@@ -911,7 +1022,8 @@ fn sign_all(
         plan.len() - done.signed,
         target(job.network, job.eip8483),
         done.file.display(),
-        done.sha256
+        done.sha256,
+        kept_text(&kept.iter().map(|k| k.0).collect::<Vec<_>>())
     );
     Ok(())
 }

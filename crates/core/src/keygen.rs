@@ -17,8 +17,9 @@
 //! The passes (`--passes N`, default [`passes_default`]) build every cached node of both trees N times on the same
 //! backend, interleaved by chunk, each pass with its own node-to-slot layout, and accept a unit only when all N
 //! builds agree or, after a mismatch, a strict majority of all its builds does ([`crate::passes`]). A one-time
-//! fault (a bit flip on a machine without ECC, a stuck memory cell) then cannot reach the public key. The EDAC
-//! error counters are read before and after the build; an uncorrected error in between fails the key.
+//! fault (a bit flip on a machine without ECC, a stuck memory cell) then cannot reach the public key. The SHA-256 of each
+//! accepted unit is kept, and the finished caches, which leanVM has loaded under the public key and the root, must have the
+//! same units. The EDAC error counters are read before and after the build; an uncorrected error in between fails the key.
 
 use std::collections::BTreeSet;
 use std::path::{Path as FsPath, PathBuf};
@@ -30,6 +31,7 @@ use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
 use pqkeygen_backend::cpu::{Cpu, par_fill};
 use pqkeygen_backend::tree::{VrfKeyContext, XmssKeyContext};
 use pqkeygen_backend::{BackendInfo, DeviceKind, SubtreeBackend, VrfJob, XmssJob};
+use sha2::{Digest, Sha256};
 
 use crate::ckpt::{self, CkptKey, Scheme, UnitStore};
 use crate::derive::{KeySeeds, Path};
@@ -301,6 +303,20 @@ fn read_units<const L: usize>(store: &UnitStore, first: u64, count: u64) -> Resu
     Ok(nodes)
 }
 
+/// Fails unless the nodes of `L` bytes in `cache`, after its two indices, are the units that the build accepted. The last
+/// checks sample a few nodes only, so a fault in memory since then would pass, and so would a unit file that another process
+/// with the same checkpoint key has replaced.
+fn check_accepted<const L: usize>(what: &str, cache: &[u8], digests: &[[u8; 32]]) -> Result<(), Error> {
+    let units = cache[8..].chunks(UNIT_NODES as usize * L);
+    let same = units.len() == digests.len() && units.zip(digests).all(|(u, d)| Sha256::digest(u)[..] == d[..]);
+    if same {
+        return Ok(());
+    }
+    Err(Error::Verify(format!(
+        "a {what} node changed after it was checked: a memory fault, or another process uses the same checkpoints"
+    )))
+}
+
 /// Builds and verifies one validator's leanXMSS key and leanVRF tree. Checkpoints go under `ckpt_root`; the
 /// caller removes them ([`remove_checkpoints`]) once the output is stored.
 ///
@@ -483,6 +499,8 @@ fn build_and_verify(
         "vrf: verified ({} nodes recomputed, {} proofs, cache loads under root)",
         verification.vrf_sampled_nodes, verification.vrf_proofs
     ));
+    check_accepted::<20>("leanXMSS", &xmss_cache, &xc.digests)?;
+    check_accepted::<40>("leanVRF", &vrf_cache, &vc.digests)?;
     report.verify_s = tv.elapsed().as_secs_f64();
 
     if cpu_faults > 0 {

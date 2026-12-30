@@ -2,6 +2,7 @@
 
 use std::path::{Path as FsPath, PathBuf};
 
+use pqkeygen_core::derive::Path;
 use pqkeygen_core::json::printable;
 use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, KEYS_DIR, MANIFEST, Manifest};
@@ -125,14 +126,27 @@ pub fn used_before<'a>(
     seed: &[u8],
 ) -> Result<Vec<u32>, String> {
     let mut used = Vec::new();
-    for k in runs.filter_map(|r| r.keys.as_ref().ok()).flatten() {
-        if k.chain_id != chain_id || k.role != 0 || !accounts.contains(&k.account) {
-            continue;
+    for run in runs {
+        for k in run.keys.iter().flatten() {
+            if k.chain_id != chain_id || k.role != 0 || !accounts.contains(&k.account) {
+                continue;
+            }
+            let path = k.key_path().map_err(|e| e.to_string())?;
+            let p = output::public_param(seed, &path, k.b).map_err(|e| e.to_string())?;
+            if k.pubkey.starts_with(&hex::encode(&p)) {
+                used.push(k.account);
+            }
         }
-        let path = k.key_path().map_err(|e| e.to_string())?;
-        let p = output::public_param(seed, &path, k.b).map_err(|e| e.to_string())?;
-        if k.pubkey.starts_with(&hex::encode(&p)) {
-            used.push(k.account);
+        // After a recover a folder has registrations and no manifest. They do not say how high the key is.
+        for r in run.registered.iter().flatten() {
+            if r.chain_id != chain_id || !accounts.contains(&r.index) || used.contains(&r.index) {
+                continue;
+            }
+            let path = Path::validator(chain_id, r.index).map_err(|e| e.to_string())?;
+            let of_seed = |b: u32| output::public_param(seed, &path, b).is_ok_and(|p| r.pubkey.starts_with(&p));
+            if (0..=32).any(of_seed) {
+                used.push(r.index);
+            }
         }
     }
     used.sort_unstable();
@@ -142,7 +156,7 @@ pub fn used_before<'a>(
 
 /// Fails if the folder of a run cannot be read.
 pub fn readable(run: &Run) -> Result<(), String> {
-    let e = run.keys.as_ref().err();
+    let e = run.keys.as_ref().err().or(run.registered.as_ref().err());
     let text =
         |e| format!("{} on the stick cannot be read: {e}. It may say which indices this mnemonic has used", run.folder);
     e.map_or(Ok(()), |e| Err(text(e)))
@@ -166,6 +180,49 @@ pub fn check_older<'a>(
                 output::ranges(&used),
                 run.folder
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Puts what the signers' exports say about the keys of a new run into used-leaf files that wait for the keys, which then
+/// take them over. Without this the leaves would be known only after a registration.
+pub fn leaves_first(
+    ks_root: &FsPath,
+    state: &State,
+    seed: &[u8],
+    exports: &[(String, Interchange)],
+) -> Result<(), String> {
+    let gvr = state.net()?.genesis_validators_root;
+    let dir = ks_root.join(KEYS_DIR);
+    for &a in &state.accounts {
+        let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
+        let p = output::public_param(seed, &path, state.b).map_err(|e| e.to_string())?;
+        let mut h = Interchange::new(gvr);
+        for (_, e) in exports.iter().filter(|(_, e)| e.check_chain(&gvr).is_ok()) {
+            e.pubkeys().iter().filter(|k| k.starts_with(&p)).for_each(|k| h.merge(k, e));
+        }
+        if h.pubkeys().is_empty() {
+            continue;
+        }
+        pqkeygen_core::ckpt::create_private_dir(&dir).map_err(|e| e.to_string())?;
+        let name = output::Names::new(&path, state.started_unix).signing_protection();
+        protection::write(&dir.join(name), &h).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Removes the used-leaf files of [`leaves_first`] for keys that this run does not build any more. A file without its key
+/// would look like one of a lost key. The export itself is on the operator's stick.
+pub fn forget_waiting(ks_root: &FsPath, chain_id: u32, accounts: &[u32]) -> Result<(), String> {
+    let manifest = read_manifest(ks_root)?;
+    let dir = ks_root.join(KEYS_DIR);
+    for &a in accounts {
+        let path = Path::validator(chain_id, a).map_err(|e| e.to_string())?;
+        if let output::Found::History(time) = output::find(ks_root, &manifest, &path).map_err(|e| e.to_string())? {
+            let file = dir.join(output::Names::new(&path, time).signing_protection());
+            std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            output::sync_dir(&dir).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -559,6 +616,8 @@ impl Station<'_> {
         }
         let mut unknown = Vec::new();
         for p in &plan {
+            // Now, and not after some of the keys have signed.
+            output::check_history(ks_root, entry(p.path.account).expect("checked")).map_err(|e| e.to_string())?;
             let pubkey = hex::decode_array::<40>(&entry(p.path.account).expect("checked").pubkey).expect("checked");
             let has = exports.iter().any(|(_, e)| e.pubkeys().contains(&pubkey));
             if brought.in_signer && !has && p.old.is_none() {
@@ -608,7 +667,8 @@ impl Station<'_> {
             self.say("\n index  validator (BLS)");
             page.iter().for_each(|l| self.say(l));
         }
-        for page in pages(register::kept(&job, &old, &list)?, size) {
+        let (kept, kept_lines): (Vec<u32>, Vec<String>) = register::kept(&job, &old, &list)?.into_iter().unzip();
+        for page in pages(kept_lines, size) {
             self.ask_or_menu("[Enter] show registrations from before, which the new file has too")?;
             page.iter().for_each(|l| self.say(l));
         }
@@ -696,6 +756,9 @@ impl Station<'_> {
         self.say(&format!("File on the PUBLIC USB: {}/{REG_DIR}/{name}", state.folder()));
         self.say("It has every registration of these keys for this contract. Its sha256, write it down:");
         self.say(&grouped(&done.sha256));
+        if !kept.is_empty() {
+            self.say(register::kept_text(&kept).trim_end());
+        }
         self.say("\nNext, on your online computer: pqkeygen check-registration, then send each calldata from the");
         self.say("validator's withdrawal address. If a call fails, send the same calldata again. Import the keys into");
         self.say("your signer after that, with the signing_protection files as they are now on the KEYSTORE USB.");

@@ -7,7 +7,7 @@ use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
 use pqkeygen_backend::cpu::Cpu;
 use pqkeygen_backend::{BackendInfo, DeviceKind, SubtreeBackend, VrfJob, VrfValue, XmssDigest, XmssJob};
-use pqkeygen_core::ckpt::CkptKey;
+use pqkeygen_core::ckpt::{CkptKey, Scheme, UnitStore};
 use pqkeygen_core::derive::{KeySeeds, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
 
@@ -266,4 +266,70 @@ fn build_key_runs_the_vrf_where_the_choice_says() {
     assert!(err.to_string().contains("--vrf gpu"), "{err}");
     assert!(!dir.join("1-0-0").exists(), "no unit built");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Changes a unit after it was accepted, as another process with the same checkpoint key can: a leanXMSS unit when the
+/// leanVRF tree is built, or the first leanVRF unit when the second one is.
+struct Replaces {
+    inner: Cpu,
+    scheme: Scheme,
+    store: Option<UnitStore>,
+}
+
+impl SubtreeBackend for Replaces {
+    fn info(&self) -> BackendInfo {
+        info(DeviceKind::DiscreteGpu, true)
+    }
+
+    fn xmss_subtree_roots(
+        &mut self,
+        job: &XmssJob,
+        js: Range<u32>,
+        out: &mut [XmssDigest],
+    ) -> pqkeygen_backend::Result<()> {
+        self.inner.xmss_subtree_roots(job, js, out)
+    }
+
+    fn vrf_subtree_roots(
+        &mut self,
+        job: &VrfJob,
+        js: Range<u64>,
+        out: &mut [VrfValue],
+    ) -> pqkeygen_backend::Result<()> {
+        if (self.scheme == Scheme::Xmss || js.start >= 256)
+            && let Some(store) = self.store.take()
+        {
+            let mut unit = store.load(0, 256).unwrap().unwrap();
+            unit[100 * 20] ^= 1;
+            store.store(0, 256, &unit).unwrap();
+        }
+        self.inner.vrf_subtree_roots(job, js, out)
+    }
+
+    fn wipe(&mut self) -> pqkeygen_backend::Result<()> {
+        Ok(())
+    }
+}
+
+/// The fold and the checks after it use the same nodes, so a node that changed before them gives a wrong key that passes.
+#[test]
+fn a_node_that_changes_after_its_checks_fails_the_key() {
+    let (s, b) = (seeds(21), 19);
+    for (scheme, what) in [(Scheme::Xmss, "leanXMSS"), (Scheme::Vrf, "leanVRF")] {
+        let dir = tmp("replaced");
+        let spec = KeySpec { path: Path::validator(1, 0).unwrap(), b };
+        let key_file = dir.with_extension("key");
+        let _ = std::fs::remove_file(&key_file);
+        let key = CkptKey::create_file(&key_file).unwrap();
+        let p = *XmssJob::new(&s.xmss, b).unwrap().public_param();
+        let store = UnitStore::new(&dir, &key, scheme, &spec.path, (0, (1 << b) - 1), p).unwrap();
+        let mut backend = Replaces { inner: Cpu::new(0), scheme, store: Some(store) };
+        // No random leaf or slot, which could land on the node. The CPU check of a chunk is done before the next one.
+        let o = Options { auth_paths: 0, vrf_proofs: 0, passes: Some(1), chunk_units: 1, ..opts() };
+        let r = keygen::build_key(&s, &spec, &mut backend, &dir, &key, &o, &|_| {});
+        let e = r.err().expect("a changed node must fail the key").to_string();
+        assert!(backend.store.is_none() && e.contains(&format!("a {what} node changed after it was checked")), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&key_file);
+    }
 }

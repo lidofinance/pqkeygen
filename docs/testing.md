@@ -9,7 +9,7 @@ CI has no GPU. If you change a kernel or a GPU backend, run the conformance suit
                                                                  # all ten lists, from tests/vectors/;
                                                                  # core/tests/passes.rs injects faults; the
                                                                  # yes/no test runs the CLI on a pty with `script`)
-    ci/test.sh passes                                            # one of the four parts CI runs side by side
+    ci/test.sh passes                                            # one of the five parts CI runs side by side
     cargo test -p pqkeygen-backend --features cuda               # CUDA conformance, wipe check, image named
     ci/check-cuda-archs.sh target/release/pqkeygen               # cuobjdump: SASS per CUDA target, newest PTX
     VK_ICD_FILENAMES=.../dzn_icd.x86_64.json \

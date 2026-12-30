@@ -359,8 +359,9 @@ fn refusals() {
     let mut mn_hist = vec!["--no-history"];
     mn_hist.extend(mn.iter().map(String::as_str));
     // An EIP-8559 file of another chain.
-    let other = Interchange::new([0x99; 32]);
+    let mut other = Interchange::new([0x99; 32]);
     let f0 = sp(&out, 0);
+    other.add_key(&hex::decode_array(&entry(&out, 0).pubkey).unwrap());
     protection::write(&f0, &other).unwrap();
     fails(&mut register_cmd(&dir, &out, &mn_hist), "another chain");
 
@@ -874,4 +875,126 @@ fn a_second_copy_is_refused() {
     let o = run(register_list(&dir, &out, list, &mnemonic.iter().map(String::as_str).collect::<Vec<_>>()));
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(registrations(&out).len(), 1);
+}
+
+/// A registration that verifies, for a key that somebody else made with the public parameter `pp` of ours.
+fn planted(pp: [u8; 20], bls: &str, index: u32) -> register::Entry {
+    use lean_xmss::internals as x;
+    let leaf = 5;
+    let secrets: [[u8; 20]; x::V] = std::array::from_fn(|i| [i as u8; 20]);
+    let at = |i: usize, steps: usize| x::chain(&pp, leaf, i, 0, steps, secrets[i]);
+    let path = [[0x55; 20]; 32];
+    let mut root = x::wots_pk(&pp, leaf, &std::array::from_fn(|i| at(i, x::CHAIN_LEN - 1)));
+    for (level, sibling) in path.iter().enumerate() {
+        let j = leaf >> level;
+        let children = if j % 2 == 0 { [root, *sibling] } else { [*sibling, root] };
+        root = x::node(&pp, level + 1, j >> 1, &children);
+    }
+    let xmss_pubkey: [u8; 40] = [pp, root].concat().try_into().unwrap();
+    let bls_pubkey = hex::decode_array(bls).unwrap();
+    let message = register::pop_message(Eip8483::HegotaDevnet1, CHAIN.into(), &bls_pubkey, &xmss_pubkey);
+    let codeword = |c: u64| {
+        let mut r = [0; 20];
+        r[..8].copy_from_slice(&c.to_be_bytes());
+        x::codeword(&x::message_digest(&r, &pp, &root, leaf, &message)).map(|d| (r, d))
+    };
+    let (r, digits) = (0..).find_map(codeword).unwrap();
+    let values: Vec<[u8; 20]> = digits.iter().enumerate().map(|(i, d)| at(i, usize::from(*d))).collect();
+    let signature = [&leaf.to_be_bytes()[..], &r, values.as_flattened(), path.as_flattened()].concat();
+    let signature: [u8; lean_xmss::SIG_SIZE] = signature.try_into().unwrap();
+    let vrf_root = [0x99; 40];
+    let pq_data = [xmss_pubkey, vrf_root].concat().try_into().unwrap();
+    let calldata = register::validator_calldata(Eip8483::HegotaDevnet1, &bls_pubkey, &pq_data, 0, &signature);
+    let request =
+        register::Request { eip8483: Eip8483::HegotaDevnet1, chain_id: CHAIN, bls_pubkey, sweep_threshold: 0 };
+    let registration = register::Registration { request, xmss_pubkey, vrf_root, leaf, signature, calldata };
+    register::Entry { index, network_name: "pqkeygen-test".into(), registration }
+}
+
+fn plant(out: &Path, e: register::Entry) {
+    let dir = out.join("pq_registrations");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pq_registration_data-1700000000.json"), register::write_entries(&[e])).unwrap();
+}
+
+/// Anybody can make a registration that verifies for a validator. One that is not of the folder's key never gets into the
+/// new file, whatever the list has and wherever the keys come from.
+#[test]
+fn a_registration_of_a_foreign_key_is_refused() {
+    let dir = tmp("foreign");
+    let (out, pw) = with_keystores(&dir);
+    let mnemonic = from_mnemonic(&dir);
+    let mnemonic: Vec<&str> = mnemonic.iter().map(String::as_str).collect();
+    let keystore = ["--keystore-password-file", pw.as_str()];
+    let own = hex::decode_array::<40>(&entry(&out, 0).pubkey).unwrap();
+    let ours: [u8; 20] = own[..20].try_into().unwrap();
+    let list = |a: usize| serde_json::json!([{ "pubkey": BLS[a], "index": a }]);
+    for pp in [ours, [7; 20]] {
+        plant(&out, planted(pp, BLS[0], 0));
+        for listed in [0, 1] {
+            for extra in [&keystore[..], &mnemonic] {
+                refused(&mut register_list(&dir, &out, list(listed), extra), &out, "another key for this index");
+            }
+        }
+    }
+    // Without a manifest only a rebuild can tell.
+    let new = dir.join("new");
+    plant(&new, planted(ours, BLS[0], 0));
+    let before = files(&new);
+    for (listed, why) in [(0, "Move that file away"), (1, "manifest.json does not list the key")] {
+        let o = run(register_list(&dir, &new, list(listed), &mnemonic).arg("--no-history"));
+        assert!(!o.status.success() && stderr(&o).contains(why), "want {why:?} in {}", stderr(&o));
+        assert_eq!(files(&new), before, "{why}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The end of a run names the registrations that the file has and the list does not.
+#[test]
+fn registrations_outside_the_list_are_named() {
+    let dir = tmp("outside");
+    let (out, pw) = with_keystores(&dir);
+    let keystore = ["--keystore-password-file", pw.as_str()];
+    let o = run(&mut register_cmd(&dir, &out, &keystore));
+    assert!(o.status.success() && !stderr(&o).contains("from before"), "{}", stderr(&o));
+    let list = serde_json::json!([{ "pubkey": BLS[1], "index": 1 }]);
+    let o = run(&mut register_list(&dir, &out, list, &keystore));
+    let end = stderr(&o).split(" done: ").nth(1).unwrap().to_string();
+    assert!(end.contains("The file also has 1 registration from before, not in your list: index 0."), "{end}");
+    assert_eq!(newest(&out).len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The proof does not sign the VRF root. Without a manifest the rebuilt key says what it is.
+#[test]
+fn a_changed_vrf_root_without_a_manifest() {
+    let dir = tmp("root-no-manifest");
+    let out = dir.join("new");
+    let list = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    let mnemonic = from_mnemonic(&dir);
+    let mnemonic: Vec<&str> = mnemonic.iter().map(String::as_str).collect();
+    let o = run(register_list(&dir, &out, list.clone(), &mnemonic).arg("--no-history"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    // One key to sign with, and nothing to check.
+    assert!(
+        stderr(&o).contains("Keys to build  1, about ") && !stderr(&o).contains("signed before."),
+        "{}",
+        stderr(&o)
+    );
+    let right = newest(&out).remove(0);
+    // Before the question, a second batch says that the first key is built again.
+    let both = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }, { "pubkey": BLS[1], "index": 1 }]);
+    let o = run(register_bare(&dir, &out, both, &mnemonic));
+    let text = stderr(&o);
+    assert!(!o.status.success() && text.contains("so nobody can confirm that. Pass --yes"), "{text}");
+    assert!(text.contains("signed before, built again to check it") && !text.contains("not again"), "{text}");
+    assert!(text.contains("Keys to build  2, about ") && text.contains("1 of them signed before."), "{text}");
+    assert!(!text.contains("rebuilding b="), "{text}");
+    plant(&out, right.with_vrf_root([0xee; 40]).unwrap());
+    let o = run(&mut register_list(&dir, &out, list, &mnemonic));
+    assert!(o.status.success() && stderr(&o).contains("a VRF root that is not of this key"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("0 signed, 1 signed before"), "{}", stderr(&o));
+    assert_eq!(newest(&out)[0].registration.calldata, right.registration.calldata);
+    let _ = std::fs::remove_dir_all(&dir);
 }

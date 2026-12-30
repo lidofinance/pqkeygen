@@ -30,10 +30,8 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path as FsPath, PathBuf};
-use std::time::Instant;
 
-use pqkeygen_backend::cpu::Cpu;
-use pqkeygen_backend::{DeviceKind, Kind, Spec, SubtreeBackend, VrfJob, XmssJob};
+use pqkeygen_backend::{Kind, Spec, SubtreeBackend, VrfJob, XmssJob};
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
@@ -46,9 +44,11 @@ use zeroize::Zeroizing;
 
 use crate::MAINNET_WARNING;
 use crate::progress::{self, View, hms};
+use crate::speed::Speed;
 use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use registration::{
-    Brought, IN_SIGNER, Public, check_older, never_erased, readable, registration_problems, root_problems, used_before,
+    Brought, IN_SIGNER, Public, check_older, forget_waiting, leaves_first, never_erased, readable,
+    registration_problems, root_problems, used_before,
 };
 use state::{CKPT_DIR, CKPT_KEY, Expected, Mode, NetworkRecord, RUN_RECORD_VERSION, SUMMARY_FILE, SUMS_FILE, State};
 use term::Term;
@@ -167,26 +167,6 @@ fn display_adapters() -> Vec<String> {
     }
     found.sort();
     found
-}
-
-/// Seconds per node, from a short build on this machine.
-#[derive(Clone, Copy, Debug)]
-struct Speed {
-    xmss: f64,
-    vrf: f64,
-    /// The VRF runs on its own CPU threads while the GPU builds leanXMSS.
-    vrf_parallel: bool,
-}
-
-impl Speed {
-    /// Seconds for one key of height `b` with `passes` passes, checks included (a rough 10%).
-    fn key_secs(&self, b: u32, passes: u32) -> f64 {
-        let x = (1u64 << (b - 10)) as f64 * self.xmss;
-        let job = VrfJob::new(&[0; 32], 0..=((1u64 << b) - 1) as u32).expect("non-empty");
-        let v = (job.nodes().end() - job.nodes().start() + 1) as f64 * self.vrf;
-        let pass = if self.vrf_parallel { x.max(v) } else { x + v };
-        pass * f64::from(passes) * 1.1
-    }
 }
 
 /// What the details screen settles.
@@ -754,31 +734,7 @@ impl<'a> Station<'a> {
 
     fn measure(&self) -> Result<Speed, String> {
         let mut backend = pqkeygen_backend::open(self.spec, 0).map_err(|e| e.to_string())?;
-        let info = backend.info();
-        let gpu = info.device_kind != DeviceKind::Cpu;
-        let vrf_on_device = keygen::vrf_on_backend(VrfChoice::Auto, &info).map_err(|e| e.to_string())?;
-        let time = |f: &mut dyn FnMut() -> Result<(), String>| -> Result<f64, String> {
-            f()?; // the first call loads kernels and buffers
-            let t = Instant::now();
-            f()?;
-            Ok(t.elapsed().as_secs_f64())
-        };
-        let xjob = XmssJob::new(&[7; 32], if gpu { 22 } else { 16 }).expect("b in range");
-        let xn = if gpu { backend.preferred_xmss_nodes().min(xjob.nodes()) } else { 8 };
-        let mut xout = vec![[0u8; 20]; xn as usize];
-        let tx = time(&mut || backend.xmss_subtree_roots(&xjob, 0..xn, &mut xout).map_err(|e| e.to_string()))?;
-        let vjob = VrfJob::new(&[7; 32], 0..=(1 << 20) - 1).expect("non-empty");
-        let v0 = *vjob.nodes().start();
-        let vn = 8u64;
-        let mut vout = vec![[0u8; 40]; vn as usize];
-        let tv = if vrf_on_device {
-            time(&mut || backend.vrf_subtree_roots(&vjob, v0..v0 + vn, &mut vout).map_err(|e| e.to_string()))?
-        } else {
-            let mut cpu = Cpu::new(0);
-            time(&mut || cpu.vrf_subtree_roots(&vjob, v0..v0 + vn, &mut vout).map_err(|e| e.to_string()))?
-        };
-        backend.wipe().map_err(|e| e.to_string())?;
-        Ok(Speed { xmss: tx / f64::from(xn), vrf: tv / vn as f64, vrf_parallel: gpu && !vrf_on_device })
+        Speed::measure(backend.as_mut(), VrfChoice::Auto, 0)
     }
 
     /// Network, first index and count, with the values of the stick as suggestions. `None`: ask again.
@@ -1472,7 +1428,10 @@ impl<'a> Station<'a> {
         let n = p.accounts.len();
         let ks = self.new_keystore_usb(&password, keystore_need(p.b, n), &brought)?;
         let state = self.state(mode, &p, &secret, &brought);
-        // Before the PUBLIC USB: a run that stops there can be resumed.
+        // Before the PUBLIC USB: a run that stops there can be resumed. The leaves come first, so that it has them.
+        if !secret.made_here {
+            leaves_first(&ks.root, &state, &secret.seed[..], &brought.exports)?;
+        }
         state.save(&ks.root)?;
         self.on_stop.set(Some(RESUME));
         let public = self.public_for_build(&ks, &state, &secret, &brought)?;
@@ -1503,10 +1462,24 @@ impl<'a> Station<'a> {
             let other_keys = |keys: Vec<KeyEntry>| {
                 keys.into_iter().filter(|k| here(k.account).is_none_or(|h| another(k, h))).collect()
             };
+            // A leaf that the used-leaf file here has is no news, as in a copy of this run's folder.
+            let gvr = state.net()?.genesis_validators_root;
+            let known = |r: &stick::Registered, h: &KeyEntry| {
+                let file = ks.root.join(KEYS_DIR).join(h.names().signing_protection());
+                let used = protection::read(&file, &gvr).ok().flatten().map(|i| i.history(&r.pubkey));
+                used.is_some_and(|u| u.iter().any(|l| l.0 <= r.leaf && r.leaf <= l.1))
+            };
+            let other_registered = |v: Vec<stick::Registered>| {
+                v.into_iter().filter(|r| here(r.index).is_none_or(|h| !known(r, h))).collect()
+            };
             let others: Vec<stick::Run> = runs
                 .into_iter()
                 .filter(|r| r.folder != state.folder())
-                .map(|r| stick::Run { folder: r.folder, keys: r.keys.map(other_keys) })
+                .map(|r| stick::Run {
+                    folder: r.folder,
+                    keys: r.keys.map(other_keys),
+                    registered: r.registered.map(other_registered),
+                })
                 .collect();
             // What is known to be a second copy is settled.
             let mut accounts = state.accounts.clone();
@@ -1515,7 +1488,7 @@ impl<'a> Station<'a> {
             // First of all, and whatever else is wrong: no way through 5 may build these.
             let unbuilt: Vec<u32> = used.iter().copied().filter(|&a| here(a).is_none()).collect();
             if unbuilt.is_empty() || self.leave_out(&ks.root, state, &unbuilt)? {
-                if let Some(r) = others.iter().find(|r| r.keys.is_err()) {
+                if let Some(r) = others.iter().find(|r| readable(r).is_err()) {
                     self.on_stop.set(Some(NOT_READABLE));
                     return readable(r);
                 }
@@ -1541,6 +1514,10 @@ impl<'a> Station<'a> {
             self.say(&format!("\nIndex {}, on this KEYSTORE stick: {}", h.account, backup::date(h.time)));
             let mut older: Option<OlderKey> = None;
             for r in others {
+                let has_key = r.keys.iter().flatten().any(|k| k.path == h.path);
+                if !has_key && r.registered.iter().flatten().any(|e| e.index == h.account) {
+                    self.say(&format!("  in {}: only a registration, without a date", r.folder));
+                }
                 for k in r.keys.iter().flatten().filter(|k| k.path == h.path) {
                     self.say(&format!("  in {}: {}", r.folder, backup::date(k.time)));
                     if k.pubkey != h.pubkey {
@@ -1593,6 +1570,7 @@ impl<'a> Station<'a> {
             let file = state::path(ks_root);
             std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             output::sync_dir(ks_root).map_err(|e| e.to_string())?;
+            forget_waiting(ks_root, state.chain_id, unbuilt)?;
             self.on_stop.set(Some(NOTHING_LEFT));
             return Ok(false);
         }
@@ -1602,6 +1580,7 @@ impl<'a> Station<'a> {
             state.validators = if links.is_empty() { None } else { Some(List::new(state.chain_id, links)?.to_json()) };
         }
         state.save(ks_root)?;
+        forget_waiting(ks_root, state.chain_id, unbuilt)?;
         self.on_stop.set(Some(WITHOUT_USED));
         Ok(true)
     }
@@ -2221,13 +2200,10 @@ fn key_problems(
     check(m.key_path().and_then(|p| output::find(out, manifest, &p)).map(|_| ()).map_err(text));
     check(output::check_history(out, m).map_err(text));
     if let (Some(name), Some(gvr)) = (&m.signing_protection, gvr) {
-        check(match protection::read(&out.join(KEYS_DIR).join(name), gvr) {
-            Ok(Some(h)) if !h.pubkeys().iter().any(|k| pqkeygen_core::hex::encode(k) == m.pubkey) => {
-                Err(format!("{name} is of another key"))
-            }
-            Ok(_) => Ok(()), // a missing file is reported above
-            Err(e) => Err(e.to_string()),
-        });
+        // The rest is checked above.
+        let other =
+            std::fs::read(out.join(KEYS_DIR).join(name)).ok().and_then(|b| protection::Interchange::parse_any(&b).ok());
+        check(other.map_or(Ok(()), |h| h.check_chain(gvr)).map_err(|e| format!("{name}: {e}")));
     }
     if caches {
         check(output::check_caches(out, m).map_err(text));
