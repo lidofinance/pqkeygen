@@ -125,7 +125,7 @@ from the run.
 
 - To make the others, pick "resume".
 - If none is left, start again with free indices and another KEYSTORE stick.
-- For the old keys, use [recover](#recover).
+- For the old keys, use the KEYSTORE stick that had them first. Only if it is lost, use [recover](#recover).
 - If a key is finished on this KEYSTORE stick and in an older run too, see [A key that was made
   twice](#a-key-that-was-made-twice).
 
@@ -348,21 +348,35 @@ are not built yet out of this run. They stay out, whatever you answer and whatev
 stay in the run.
 
 A key can also be finished on this KEYSTORE stick and in the other run. Then only the older copy may sign. The station
-shows both dates for each such key.
+shows both dates for each such key. It also shows which other copies have a registration.
 
 **The other date is earlier.** The station asks. Type `COPY` if this KEYSTORE stick has the second copy. The station
 notes that in the manifest of the KEYSTORE stick, and nothing signs with that key any more. Do not import it into a
 signer. Then resume with the PUBLIC stick of this run and let the run finish. That stick gets the note only then. An
-earlier PUBLIC stick of this run that you do not use again keeps the key without the note. Do not recover from it. After
-`n` or `m` the key stays as it is.
+earlier PUBLIC stick of this run that you do not use again keeps the key without the note. Do not recover from it. Sign
+with the KEYSTORE stick that had the key first. If it is lost, or if the second copy has registered or signed, use
+recover: the first stick does not know the leaves that the second copy used. Do it as below, under "You do not know
+which one was first". After `n` or `m` the key stays as it is.
 
 **The other date is the same or later.** The key stays as it is. The same happens if the other run has only a
 registration of the key, which has no date, or if the public key is another one. A date is wrong if the clock of the
-computer was wrong. Find out yourself which stick had the key first. If it is this one, resume with another PUBLIC
-stick. If it is the other one, do not sign with this one.
+computer was wrong. Find out yourself which stick had the key first. If it is the other one, do not sign with this one.
+If this one has registered or signed, use recover in the same way.
+
+**This KEYSTORE stick had the key first.** Go on with it only if the other copy never registered or signed. This stick
+does not know the leaves that the other copy used.
+
+1. Take the other KEYSTORE stick. First check that it has no other keys. Then destroy it.
+2. Resume with another PUBLIC stick.
+
+If the other copy has registered or signed, or you do not know, use recover as below.
 
 **You do not know which one was first.** Use recover. Give it every PUBLIC stick and the export of every signer that had
-the key. The new KEYSTORE stick then knows every leaf that these files list. Destroy the other KEYSTORE sticks.
+the key. The new KEYSTORE stick then knows every leaf that these files list. Take each other KEYSTORE
+stick. First check that it has no other keys. Then destroy it.
+
+**The other KEYSTORE stick has other keys too.** Keep it, and never register or import the double key from it. The
+station can note that with 5 and `COPY` only while the run on that stick is not finished.
 
 The station asks nothing if the folder on the stick is a copy of this run's own folder, or if the other run has the note
 that its key is the second copy of the one here.

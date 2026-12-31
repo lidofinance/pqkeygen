@@ -180,6 +180,15 @@ pub fn readable(run: &Run) -> Result<(), String> {
     e.map_or(Ok(()), |e| Err(text(e)))
 }
 
+/// Says so if `run` has a key from this BIP-39 seed, of any height, with one of the indices.
+pub fn made_in(run: &Run, chain_id: u32, accounts: &[u32], seed: &[u8]) -> Result<Option<String>, String> {
+    let used = used_before(std::iter::once(run), chain_id, accounts, seed)?;
+    let made = || {
+        format!("this mnemonic has already made the keys with index {} (folder {})", output::ranges(&used), run.folder)
+    };
+    Ok((!used.is_empty()).then(made))
+}
+
 /// Fails if a key of `runs` has one of the indices and comes from this BIP-39 seed. Its used-leaf file is on another
 /// stick, and a second file for the same key would not know those leaves.
 pub fn check_older<'a>(
@@ -190,17 +199,13 @@ pub fn check_older<'a>(
 ) -> Result<(), String> {
     for run in runs {
         // First the used indices: the registrations show some of them also if the manifest is damaged.
-        let used = used_before(std::iter::once(run), chain_id, accounts, seed)?;
-        if used.is_empty() {
-            readable(run)?;
-        } else {
+        if let Some(made) = made_in(run, chain_id, accounts, seed)? {
             return Err(format!(
-                "this mnemonic has already made the keys with index {} (folder {}). They may have used one-time leaves \
-                 that a new file would not know. Take indices that are free, or use recover for the old keys",
-                output::ranges(&used),
-                run.folder
+                "{made}. They may have used one-time leaves that a new file would not know. Take indices that are free. \
+                 For the old keys, use the KEYSTORE stick that had them first. Only if it is lost, use recover"
             ));
         }
+        readable(run)?;
     }
     Ok(())
 }
