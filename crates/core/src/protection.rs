@@ -1,10 +1,14 @@
 //! EIP-8559 signing protection files and ERC-8570 leaf choice for occasional signers.
 //!
 //! An EIP-8559 file (interchange format version 6) lists, per leanXMSS public key, the leaf ranges the key may have
-//! signed at. ERC-8570 (ethereum/ERCs PR 2401) splits a key's leaves: `0..2^20` for occasional signers such as the
-//! EIP-8483 proof of possession, `2^20..2^32` for validator clients and signers. An occasional signer signs at
-//! `sha256(message) mod 2^20`, or the next leaf up (wrapping) that the key's history does not list, and refuses when
-//! every leaf of the range is used.
+//! signed at. ERC-8570 (ethereum/ERCs PR 2401) splits a key's leaves: `OCCASIONAL`, 0 to 31,743, for occasional signers
+//! such as the EIP-8483 proof of possession, `DEDICATED`, 31,744 to 32,767, for messages with a leaf of their own (now only
+//! the voluntary exit, at 32,767), and `GENERAL`, from 32,768, for validator clients and signers. An occasional signer
+//! signs at `sha256(message) mod 31744`. If the key's history lists that leaf, it hashes the digest again until a leaf is
+//! free. It refuses when every leaf of the range is used.
+//!
+//! pqkeygen up to 0.1.0-alpha.5 took leaves up to 2^20 - 1. A history can have such a leaf in `GENERAL`: it counts as used
+//! like every other one.
 //!
 //! The file is read strictly: anything this module does not understand is refused instead of guessed at, because a
 //! misread range would let a leaf be signed twice. Records of blocks and attestations, and items of other keys, are
@@ -22,8 +26,10 @@ use crate::{hex, json as strict_json, network};
 
 /// `interchange_format_version` of EIP-8559.
 pub const INTERCHANGE_FORMAT_VERSION: &str = "6";
-/// Leaves `0..OCCASIONAL_COUNT` are ERC-8570's `OCCASIONAL` range.
-pub const OCCASIONAL_COUNT: u32 = 1 << 20;
+/// Leaves `0..OCCASIONAL_COUNT` are ERC-8570's `OCCASIONAL` range. The `DEDICATED` range follows, where pqkeygen never signs.
+pub const OCCASIONAL_COUNT: u32 = (1 << 15) - (1 << 10);
+/// The smallest height of a key that ERC-8570 supports: a key of 2^15 leaves has no `GENERAL` range.
+pub const MIN_B: u32 = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -249,39 +255,27 @@ impl Interchange {
     }
 }
 
-/// ERC-8570's `occasional_leaf` over the first `count` leaves (`min(2^20, the key's leaves)`): `sha256(message)`
-/// as a big-endian integer modulo `count`, or the next leaf up, wrapping within the range, that no range of
-/// `history` holds. `None` when every leaf of the range is used. `message` is the exact message passed to leanXMSS
-/// signing.
-pub fn occasional_leaf(message: &[u8], history: &[(u32, u32)], count: u32) -> Option<u32> {
-    assert!(count.is_power_of_two() && count <= OCCASIONAL_COUNT, "count {count}");
-    let d = Sha256::digest(message);
-    // A power of two divides 2^256, so the low bits of the digest are the integer modulo `count`.
-    let start = u32::from_be_bytes(d[28..32].try_into().unwrap()) & (count - 1);
-    // The used leaves inside the range, as sorted, merged ranges.
-    let mut used: Vec<(u32, u32)> = history
-        .iter()
-        .filter(|&&(first, _)| first < count)
-        .map(|&(first, last)| (first, last.min(count - 1)))
-        .collect();
-    used.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(used.len());
-    for (first, last) in used {
-        match merged.last_mut() {
-            Some(m) if first <= m.1.saturating_add(1) => m.1 = m.1.max(last),
-            _ => merged.push((first, last)),
-        }
+/// ERC-8570's `occasional_leaf`: `sha256(message)` as a big-endian integer modulo [`OCCASIONAL_COUNT`]. While a range of
+/// `history` holds the leaf, the digest is hashed again, so that messages do not share the first free leaf after a block of
+/// used ones. `None` when every leaf of the range is used. `message` is the exact message passed to leanXMSS signing.
+pub fn occasional_leaf(message: &[u8], history: &[(u32, u32)]) -> Option<u32> {
+    let mut used = vec![false; OCCASIONAL_COUNT as usize];
+    for &(first, last) in history.iter().filter(|r| r.0 < OCCASIONAL_COUNT) {
+        used[first as usize..=last.min(OCCASIONAL_COUNT - 1) as usize].fill(true);
     }
-    let used: u64 = merged.iter().map(|&(first, last)| u64::from(last - first) + 1).sum();
-    if used == u64::from(count) {
+    if used.iter().all(|&u| u) {
         return None;
     }
-    // A free leaf exists, and each step jumps past one used range, so this ends.
-    let mut leaf = start;
-    while let Some(&(_, last)) = merged.iter().find(|&&(first, last)| first <= leaf && leaf <= last) {
-        leaf = if last == count - 1 { 0 } else { last + 1 };
+    // A free leaf exists, and the leaves of the digests are as good as random: this ends.
+    let mut digest = Sha256::digest(message);
+    loop {
+        // Below 2^15 * 2^8, so it fits.
+        let leaf = digest.iter().fold(0, |rest, &byte| (rest * 256 + u32::from(byte)) % OCCASIONAL_COUNT);
+        if !used[leaf as usize] {
+            return Some(leaf);
+        }
+        digest = Sha256::digest(digest);
     }
-    Some(leaf)
 }
 
 /// The lock file next to an EIP-8559 file. It is never removed: the file itself is replaced on every write, and a

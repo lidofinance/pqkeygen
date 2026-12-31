@@ -56,6 +56,22 @@ fn suite(backend: &mut dyn SubtreeBackend, scale: u32, vrf_full: bool) {
     pass("wipe then work", conformance::wipe_then_work(backend));
 }
 
+/// leanVM's header of a full key's cache, and the one of ERC-8519.
+#[test]
+fn headers_of_a_full_cache() {
+    let range = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    let nodes = vec![7; 40 << 16];
+    let file = |header: &[u8]| conformance::full_cache(&[header, &nodes].concat(), 40, 16);
+    assert_eq!(file(&range), Some((8, 16)));
+    assert_eq!(file(&[&[1, 16], &range[..]].concat()), Some((10, 16)));
+    // Another version, level or range, and no range.
+    for bad in [[2, 16, 0, 0, 0, 0, 255, 255, 255, 255], [1, 15, 0, 0, 0, 0, 255, 255, 255, 255]] {
+        assert_eq!(file(&bad), None);
+    }
+    assert_eq!(file(&[1, 16, 0, 0, 0, 0, 255, 255, 0, 0]), None);
+    assert_eq!(file(&[1, 16]), None);
+}
+
 #[test]
 fn cpu_conformance() {
     let mut cpu = pqkeygen_backend::open(Spec { kind: Kind::Cpu, device: None }, 0).unwrap();

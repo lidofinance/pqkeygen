@@ -184,7 +184,7 @@ note "same pubkey and vrf root on $GPU (vrf cpu and gpu, 2 and 3 passes) and cpu
 
 echo
 echo "--- online refusal (no --allow-network)"
-"$PQ" generate --network hoodi --validators 0 --b 12 --pruned --no-keystore --i-accept-single-pass \
+"$PQ" generate --network hoodi --validators 0 --b 16 --pruned --no-keystore --i-accept-single-pass \
   --backend "$GPU" --mnemonic-file "$RUN/test-mnemonic.txt" --passphrase-file "$RUN/test-pass.txt" \
   --out "$RUN/online-test" < /dev/null
 rc=$?

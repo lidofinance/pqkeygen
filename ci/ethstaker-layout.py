@@ -8,7 +8,9 @@ runs on OUT/validator_keys with --pq_keystores_folder: it has to find the keysto
 leaf in pqkeygen's signing_protection file. CHAIN_JSON is its --devnet_chain_setting, BLS_PUBKEYS its --bls_pubkeys.
 
 With CHAIN_JSON "full" OUT holds one full mainnet test key, passphrase TREZOR: the names, then EthStaker's check of the
-keystore and the .treecache. Nothing is signed.
+keystore and the .xmsscache. Nothing is signed.
+
+EthStaker at 1006268c has older forms of ERC-8517 and ERC-8519, so this fails until it has the present ones.
 
 crates/cli/tests/register.rs runs it when PQKEYGEN_ETHSTAKER and PQKEYGEN_ETHSTAKER_PYTHON are set.
 """
@@ -22,6 +24,9 @@ import tempfile
 def main() -> int:
     checkout, out, mnemonic_file, password_file, chain_json, bls_pubkeys = sys.argv[1:7]
     sys.path.insert(0, checkout)
+    # EthStaker at afc4a20 has the OCCASIONAL range of an earlier draft of ERC-8570.
+    from ethstaker_deposit import signing_protection
+    signing_protection.POP_LEAF_REGION = 2**15 - 2**10
     from click.testing import CliRunner
     from ethstaker_deposit.cli.pq_registration import _find_pq_keystores
     from ethstaker_deposit.credentials import CredentialList
@@ -55,7 +60,7 @@ def main() -> int:
         assert os.path.basename(path) == key['keystore'], (path, key['keystore'])
         assert os.path.basename(signing_protection_path(path)) == key['signing_protection']
         if full:
-            assert os.path.basename(LeanXmssKeystore.cache_path(path)) == key['treecache']['file']
+            assert os.path.basename(LeanXmssKeystore.cache_path(path)) == key['xmss_cache']['file']
         else:
             # The name EthStaker gives its own keystore of this key at this time, and the files it writes with it.
             with tempfile.TemporaryDirectory() as tmp:
@@ -70,7 +75,7 @@ def main() -> int:
         print(f"{key['path']}: names as EthStaker's, keystore opens")
     assert credentials.verify_keystores(found, password, pq=True)
     if full:
-        print('EthStaker loads the full key from the .treecache')
+        print('EthStaker loads the full key from the .xmsscache')
         return 0
 
     with tempfile.TemporaryDirectory() as tmp:

@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 
 use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
-use pqkeygen_core::derive::{self, KeySeeds, Path as KeyPath};
+use pqkeygen_core::cache;
+use pqkeygen_core::derive::{self, KeySeeds, Path as KeyPath, Role};
 use pqkeygen_core::hex;
+use pqkeygen_core::keystore::Keystore;
 use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry};
+use pqkeygen_core::signer::SigningKey;
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 /// The binary under test: this build's, or PQKEYGEN_BIN (e.g. one built by container/build.sh).
@@ -81,7 +84,10 @@ fn expected_from(seed: &[u8], b: u32, account: u32) -> (String, String, Vec<u8>,
     let seeds = KeySeeds::from_account_seed(&derive::account_seed(seed, &path).unwrap());
     let sk = LeanXmssExpandedSecretKey::pruned(&seeds.xmss, b).unwrap();
     let vrf = VrfKey::pruned(*seeds.vrf, 0..=((1u64 << b) - 1) as u32).unwrap();
-    (hex::encode(&sk.public_key().to_bytes()), hex::encode(&vrf.root()), sk.cache_to_bytes(), vrf.cache_to_bytes())
+    let pk = sk.public_key();
+    let xmss = SigningKey::from_leanvm_cache(&seeds.xmss, &pk, &sk.cache_to_bytes()).unwrap().cache_file();
+    let vrf_file = cache::vrf_file(b, &vrf.cache_to_bytes());
+    (hex::encode(&pk.to_bytes()), hex::encode(&vrf.root()), xmss, vrf_file)
 }
 
 /// The key's entry in the manifest of `out`, if it is finished.
@@ -95,9 +101,9 @@ fn check_account(out: &Path, b: u32, account: u32) -> KeyEntry {
     let (pk, vrf_root, xcache, vcache) = expected(b, account);
     assert_eq!(m.pubkey, pk, "account {account} pubkey");
     assert_eq!(m.vrf_root, vrf_root, "account {account} vrf root");
-    assert!(m.treecache.is_none(), "a pruned key gets no .treecache");
-    assert_eq!(std::fs::read(out.join(KEYS_DIR).join(m.names().xmsscache())).unwrap(), xcache);
-    assert_eq!(std::fs::read(out.join(KEYS_DIR).join(m.names().vrfcache())).unwrap(), vcache);
+    assert!(m.pruned && m.b == b);
+    assert_eq!(std::fs::read(out.join(KEYS_DIR).join(&m.names().caches()[0])).unwrap(), xcache);
+    assert_eq!(std::fs::read(out.join(KEYS_DIR).join(&m.names().caches()[1])).unwrap(), vcache);
     m
 }
 
@@ -144,15 +150,58 @@ fn end_to_end_b16_and_b20() {
     }
 }
 
+/// A trial key has a keystore as a full key has, with its height. The run and the file say what the key is for.
+#[test]
+fn a_trial_key_gets_a_keystore() {
+    let dir = tmp("trial-keystore");
+    let pw = dir.join("pw.txt");
+    std::fs::copy(secrets(&dir).0, &pw).unwrap(); // mode 0600
+    std::fs::write(&pw, "a public test password\n").unwrap();
+    let extra = ["--kdf", "pbkdf2", "--keystore-password-file", pw.to_str().unwrap()];
+    let command = |b: u32, network: &str| {
+        let c = generate(&dir, "cpu", b, "0", &extra);
+        let args = c.get_args().filter(|a| *a != "--no-keystore").map(|a| match a.to_str() {
+            Some("hoodi") => network.into(),
+            _ => a.to_owned(),
+        });
+        let mut new = Command::new(bin());
+        new.args(args).stdin(Stdio::null());
+        new
+    };
+    // Never on mainnet, also without a keystore. Nothing is built or written.
+    for extra in [&["--i-accept-mainnet"][..], &["--i-accept-mainnet", "--no-keystore"]] {
+        let mut c = command(16, "mainnet");
+        c.args(extra);
+        let o = run(c);
+        let text = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && text.contains("never for mainnet (chain id 1)"), "{text}");
+        assert!(!text.contains("building b=") && !dir.join("out").exists(), "{text}");
+    }
+
+    let o = run(command(16, "hoodi"));
+    let text = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && text.contains("TRIAL KEYS of height 16, for development networks only"), "{text}");
+    let m = check_account(&dir.join("out"), 16, 0);
+    let file = dir.join("out").join(KEYS_DIR).join(m.keystore.as_ref().unwrap());
+    let json = std::fs::read_to_string(file).unwrap();
+    let ks = Keystore::from_json(&json).unwrap();
+    assert!(m.has_heights_of(&ks) && ks.heights() == (16, Some(16)), "{json}");
+    assert!(ks.description.ends_with("trial key of height 16, for development networks only"), "{json}");
+    let seeds = ks.seeds("a public test password", 560048, Role::Validator).unwrap();
+    let [pk, root] = [&m.pubkey, &m.vrf_root].map(|h| hex::decode_array(h).unwrap());
+    output::load_key(&dir.join("out"), &m, &seeds, &pk, &root).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn finished_validators_are_skipped() {
     let dir = tmp("skip");
-    assert!(run(generate(&dir, "cpu", 12, "0", &[])).status.success());
-    let again = run(generate(&dir, "cpu", 12, "0..=1", &[]));
+    assert!(run(generate(&dir, "cpu", 16, "0", &[])).status.success());
+    let again = run(generate(&dir, "cpu", 16, "0..=1", &[]));
     assert!(again.status.success());
     let log = String::from_utf8_lossy(&again.stderr);
-    assert!(log.contains("m/5326/3600/560048/0/0: done already"), "{log}");
-    check_account(&dir.join("out"), 12, 1);
+    assert!(log.contains("m/5326/3600/560048/0/0/0: done already"), "{log}");
+    check_account(&dir.join("out"), 16, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -257,6 +306,9 @@ fn refuses_unsafe_invocations() {
     });
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--pruned"));
+    // ERC-8570 needs more than 2^15 leaves.
+    let out = run(generate(&dir, "cpu", 15, "0", &[]));
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--b must be 16 to 32"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -291,7 +343,7 @@ fn refuses_to_run_online_by_default() {
     let dir = tmp("online");
     let (m, p) = secrets(&dir);
     let mut c = Command::new(bin());
-    c.args(["generate", "--network", "hoodi", "--validators", "0", "--b", "12", "--pruned", "--no-keystore"])
+    c.args(["generate", "--network", "hoodi", "--validators", "0", "--b", "16", "--pruned", "--no-keystore"])
         .arg("--i-accept-single-pass")
         .arg("--mnemonic-file")
         .arg(&m)
@@ -317,7 +369,7 @@ fn refuses_to_run_online_by_default() {
 fn an_unknown_option_stops_the_run() {
     let dir = tmp("unknown");
     for option in ["--no-treecache", "--treecache"] {
-        let o = run(generate(&dir, "cpu", 12, "0", &[option]));
+        let o = run(generate(&dir, "cpu", 16, "0", &[option]));
         let log = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success() && log.contains(&format!("unknown argument \"{option}\"")), "{log}");
     }
@@ -337,23 +389,23 @@ fn vrf_flag_picks_where_the_vrf_runs() {
 
     let dir = tmp("vrf");
     // Default: auto, which on the cpu backend is the CPU.
-    let out = run(generate(&dir, "cpu", 12, "0", &[]));
+    let out = run(generate(&dir, "cpu", 16, "0", &[]));
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("vrf auto: cpu"));
-    let m = check_account(&dir.join("out"), 12, 0);
+    let m = check_account(&dir.join("out"), 16, 0);
     assert_eq!((m.vrf_choice.as_str(), m.vrf_backend.as_str()), ("auto", "cpu"));
     // --vrf cpu, recorded as asked.
-    assert!(run(generate(&dir, "cpu", 12, "1", &["--vrf", "cpu"])).status.success());
-    let m = check_account(&dir.join("out"), 12, 1);
+    assert!(run(generate(&dir, "cpu", 16, "1", &["--vrf", "cpu"])).status.success());
+    let m = check_account(&dir.join("out"), 16, 1);
     assert_eq!((m.vrf_choice.as_str(), m.vrf_backend.as_str()), ("cpu", "cpu"));
     // --vrf gpu on the cpu backend: refused, nothing written.
-    let out = run(generate(&dir, "cpu", 12, "2", &["--vrf", "gpu"]));
+    let out = run(generate(&dir, "cpu", 16, "2", &["--vrf", "gpu"]));
     assert!(!out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("--vrf gpu") && log.contains("not a GPU"), "{log}");
     assert!(done(&dir.join("out"), &KeyPath::validator(560048, 2).unwrap()).is_none());
     // An unknown value.
-    let out = run(generate(&dir, "cpu", 12, "2", &["--vrf", "fast"]));
+    let out = run(generate(&dir, "cpu", 16, "2", &["--vrf", "fast"]));
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--vrf fast: cpu, gpu or auto"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -401,25 +453,25 @@ fn edac_dir_needs_test_mode() {
     let ignored = "PQKEYGEN_EDAC_DIR ignored";
 
     // Without PQKEYGEN_ALLOW_TEST_SEEDS=1 the tool reads the real EDAC and says it ignored the variable.
-    let mut c = generate(&dir, "cpu", 12, "0", &[]);
+    let mut c = generate(&dir, "cpu", 16, "0", &[]);
     c.env("PQKEYGEN_EDAC_DIR", &fake).env_remove("PQKEYGEN_ALLOW_TEST_SEEDS");
     let out = run(c);
     assert!(out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains(ignored) && log.contains("PQKEYGEN_ALLOW_TEST_SEEDS=1"), "{log}");
     assert!(!log.contains("987654"), "the fake counts must not be read: {log}");
-    let m = check_account(&dir.join("out"), 12, 0);
+    let m = check_account(&dir.join("out"), 16, 0);
     assert_ne!(m.ecc_corrected, Some(987654));
 
     // In test mode it reads the fake directory, without the warning.
-    let mut c = generate(&dir, "cpu", 12, "1", &[]);
+    let mut c = generate(&dir, "cpu", 16, "1", &[]);
     c.env("PQKEYGEN_EDAC_DIR", &fake).env("PQKEYGEN_ALLOW_TEST_SEEDS", "1");
     let out = run(c);
     assert!(out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(!log.contains(ignored), "{log}");
     assert!(log.contains("ECC memory (EDAC): present, 987654 corrected errors since boot"), "{log}");
-    let m = check_account(&dir.join("out"), 12, 1);
+    let m = check_account(&dir.join("out"), 16, 1);
     assert_eq!((m.ecc.as_str(), m.ecc_corrected), ("present", Some(987654)));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -449,16 +501,16 @@ fn passes_flag_warnings_ecc_and_manifest() {
 
     // The cpu backend, no ECC shown: one pass by default. The banner puts the missing ECC first, shows at the
     // start and again at the end, and goes into the manifest. The flag lets a non-interactive run go on.
-    let out = run(with_edac(generate(&dir, "cpu", 12, "0", &[]), &unknown));
+    let out = run(with_edac(generate(&dir, "cpu", 16, "0", &[]), &unknown));
     assert!(out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("1 pass (default for this device)"), "{log}");
     assert_eq!(log.matches(SINGLE_NO_ECC).count(), 2, "start and end: {log}");
     assert!(!log.contains(NO_ECC), "one banner, not two: {log}");
-    for risk in ["0.006%", "public key", "mnemonic alone is not a full backup", "1,024 leaves", "--passes 2"] {
+    for risk in ["0.006%", "public key", "mnemonic alone is not a full backup", "8,192 leaves", "--passes 2"] {
         assert!(log.contains(risk), "warning lacks {risk:?}: {log}");
     }
-    let m = check_account(&dir.join("out"), 12, 0);
+    let m = check_account(&dir.join("out"), 16, 0);
     assert_eq!((m.passes.passes, m.passes.chosen_by.as_str()), (1, "default"));
     assert_eq!(m.ecc, "unknown");
     assert!(m.ecc_warning);
@@ -472,7 +524,7 @@ fn passes_flag_warnings_ecc_and_manifest() {
     let bare = dir.join("bare");
     std::fs::create_dir_all(&bare).unwrap();
     let key = bare.join("ckpt.key");
-    let keyed = generate_bare(&bare, "cpu", 12, "0", &["--checkpoint-key-file", key.to_str().unwrap()]);
+    let keyed = generate_bare(&bare, "cpu", 16, "0", &["--checkpoint-key-file", key.to_str().unwrap()]);
     let out = run(with_edac(keyed, &unknown));
     assert!(!out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
@@ -480,18 +532,18 @@ fn passes_flag_warnings_ecc_and_manifest() {
     assert!(!bare.join("out").exists() && !bare.join("ckpt").exists() && !key.exists(), "nothing written");
 
     // --passes 1 with ECC memory: the single-pass banner without the ECC alarm.
-    let out = run(with_edac(generate(&dir, "cpu", 12, "2", &["--passes", "1"]), &present));
+    let out = run(with_edac(generate(&dir, "cpu", 16, "2", &["--passes", "1"]), &present));
     assert!(out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("1 pass (--passes)"), "{log}");
     assert_eq!(log.matches(SINGLE).count(), 2, "{log}");
     assert!(!log.contains("NO ECC"), "{log}");
-    let m = check_account(&dir.join("out"), 12, 2);
+    let m = check_account(&dir.join("out"), 16, 2);
     assert_eq!((m.passes.chosen_by.as_str(), m.ecc.as_str(), m.ecc_warning), ("flag", "present", false));
 
     // --passes 2 without ECC: no question even without a terminal, every node of both trees compared, and the
     // ECC warning at the start and the end.
-    let out = run(with_edac(generate_bare(&dir, "cpu", 12, "1", &["--passes", "2"]), &unknown));
+    let out = run(with_edac(generate_bare(&dir, "cpu", 16, "1", &["--passes", "2"]), &unknown));
     assert!(out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("2 passes (--passes)"), "{log}");
@@ -500,23 +552,23 @@ fn passes_flag_warnings_ecc_and_manifest() {
     for text in ["Memory errors are more likely", "repeats in every pass", "--passes 3"] {
         assert!(log.contains(text), "ECC warning lacks {text:?}: {log}");
     }
-    let m = check_account(&dir.join("out"), 12, 1);
+    let m = check_account(&dir.join("out"), 16, 1);
     let ps = &m.passes;
     assert_eq!((ps.passes, ps.chosen_by.as_str()), (2, "flag"));
-    assert_eq!((ps.xmss_nodes_compared, ps.vrf_nodes_compared), (4, 64));
+    assert_eq!((ps.xmss_nodes_compared, ps.vrf_nodes_compared), (64, 256));
     assert!(ps.mismatches.is_empty() && ps.warning.is_none() && ps.single_pass_accepted_by.is_none());
     assert!(m.ecc_warning);
 
     // --passes 3 with ECC: no warning at all.
-    let out = run(with_edac(generate_bare(&dir, "cpu", 12, "3", &["--passes", "3"]), &present));
+    let out = run(with_edac(generate_bare(&dir, "cpu", 16, "3", &["--passes", "3"]), &present));
     assert!(out.status.success());
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(!log.contains("NO ECC") && !log.contains("SINGLE PASS"), "{log}");
-    let m = check_account(&dir.join("out"), 12, 3);
+    let m = check_account(&dir.join("out"), 16, 3);
     assert_eq!((m.passes.passes, m.ecc_warning), (3, false));
 
     for bad in ["0", "6", "two"] {
-        let out = run(generate(&dir, "cpu", 12, "4", &["--passes", bad]));
+        let out = run(generate(&dir, "cpu", 16, "4", &["--passes", bad]));
         assert!(!out.status.success(), "--passes {bad}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("--passes"), "--passes {bad}");
     }
@@ -557,7 +609,7 @@ fn a_single_pass_asks_yes_or_no_on_a_terminal() {
     let dir = tmp("ask");
     let unknown = fake_edac(&dir, false);
     let bare = |accounts: &str, extra: &[&str]| {
-        let mut c = generate_bare(&dir, "cpu", 12, accounts, extra);
+        let mut c = generate_bare(&dir, "cpu", 16, accounts, extra);
         c.env("PQKEYGEN_EDAC_DIR", &unknown).env("PQKEYGEN_ALLOW_TEST_SEEDS", "1");
         c
     };
@@ -581,7 +633,7 @@ fn a_single_pass_asks_yes_or_no_on_a_terminal() {
     assert!(yes.status.success(), "{text}");
     assert_eq!(text.matches("Type yes to go on").count(), 1, "asked once per run");
     for a in [0, 1] {
-        let m = check_account(&dir.join("out"), 12, a);
+        let m = check_account(&dir.join("out"), 16, a);
         assert_eq!(m.passes.single_pass_accepted_by.as_deref(), Some("prompt"));
     }
 
@@ -598,7 +650,7 @@ fn a_single_pass_asks_yes_or_no_on_a_terminal() {
 fn progress_view_on_a_terminal_only() {
     let dir = tmp("progress");
     let cmd = |out: &str, term: &str, extra: &[&str]| {
-        let mut c = generate(&dir.join(out), "cpu", 12, "0..2", extra);
+        let mut c = generate(&dir.join(out), "cpu", 16, "0..2", extra);
         c.env("TERM", term);
         c
     };
@@ -630,7 +682,7 @@ fn progress_view_on_a_terminal_only() {
     assert!(text.contains("key 1 of 2") && text.contains("key 2 of 2"), "{text}");
     assert!(!text.contains("units accepted"), "{text}");
     for a in [0, 1] {
-        assert!(text.contains(&format!("pubkey {} vrf_root", check_account(&dir.join("live/out"), 12, a).pubkey)));
+        assert!(text.contains(&format!("pubkey {} vrf_root", check_account(&dir.join("live/out"), 16, a).pubkey)));
     }
     let (view, end) = text.rsplit_once("\x1b[J").unwrap();
     assert!(view.contains("index 1   OK") && end.contains("done: 2 built, 0 skipped"), "{text}");
@@ -653,18 +705,18 @@ fn mnemonic_languages() {
     let dir = tmp("lang");
     let path = KeyPath::validator(560048, 0).unwrap();
     // Japanese, detected and printed; the manifest records it and the key comes from the Japanese seed.
-    let out = run(with_mnemonic(&dir, generate(&dir, "cpu", 12, "0", &[]), JAPANESE));
+    let out = run(with_mnemonic(&dir, generate(&dir, "cpu", 16, "0", &[]), JAPANESE));
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("mnemonic language: japanese (detected)"), "{log}");
     let m = done(&dir.join("out"), &path).unwrap();
     assert_eq!(m.mnemonic_language, "japanese");
     let seed = derive::mnemonic_to_seed(JAPANESE, "TREZOR").unwrap();
-    assert_eq!(m.pubkey, expected_from(&seed[..], 12, 0).0);
+    assert_eq!(m.pubkey, expected_from(&seed[..], 16, 0).0);
     std::fs::remove_dir_all(dir.join("out")).unwrap();
 
     // Valid in two lists: accepted with a note, both lists in the manifest, the seed the same in either.
-    let out = run(with_mnemonic(&dir, generate(&dir, "cpu", 12, "0", &[]), EN_FR));
+    let out = run(with_mnemonic(&dir, generate(&dir, "cpu", 16, "0", &[]), EN_FR));
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("mnemonic language: english or french (valid in both; the key is the same)"), "{log}");
@@ -673,11 +725,11 @@ fn mnemonic_languages() {
     let en = derive::Mnemonic::parse(EN_FR, Some(derive::MnemonicLanguage::English)).unwrap().to_seed("TREZOR");
     let fr = derive::Mnemonic::parse(EN_FR, Some(derive::MnemonicLanguage::French)).unwrap().to_seed("TREZOR");
     assert_eq!(en[..], fr[..]);
-    assert_eq!(m.pubkey, expected_from(&en[..], 12, 0).0);
+    assert_eq!(m.pubkey, expected_from(&en[..], 16, 0).0);
     let pubkey = m.pubkey;
     std::fs::remove_dir_all(dir.join("out")).unwrap();
     // --mnemonic-language still picks one list.
-    let out = run(with_mnemonic(&dir, generate(&dir, "cpu", 12, "0", &["--mnemonic-language", "french"]), EN_FR));
+    let out = run(with_mnemonic(&dir, generate(&dir, "cpu", 16, "0", &["--mnemonic-language", "french"]), EN_FR));
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("mnemonic language: french (--mnemonic-language)"), "{log}");
@@ -685,9 +737,9 @@ fn mnemonic_languages() {
     assert_eq!((m.mnemonic_language.as_str(), m.pubkey), ("french", pubkey));
 
     // The wrong list named, and a name that is no list.
-    let out = run(generate(&dir, "cpu", 12, "1", &["--mnemonic-language", "french"]));
+    let out = run(generate(&dir, "cpu", 16, "1", &["--mnemonic-language", "french"]));
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("french word list"));
-    let out = run(generate(&dir, "cpu", 12, "1", &["--mnemonic-language", "English"]));
+    let out = run(generate(&dir, "cpu", 16, "1", &["--mnemonic-language", "English"]));
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--mnemonic-language"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -696,7 +748,7 @@ fn mnemonic_languages() {
 fn a_detected_language_is_confirmed_on_a_terminal() {
     let dir = tmp("lang-ask");
     let cmd = |extra: &[&str]| {
-        let c = generate(&dir, "cpu", 12, "0", extra);
+        let c = generate(&dir, "cpu", 16, "0", extra);
         with_mnemonic(&dir, c, JAPANESE)
     };
     let Some(no) = on_terminal(&cmd(&[]), "n\n") else {
@@ -717,7 +769,7 @@ fn a_detected_language_is_confirmed_on_a_terminal() {
     assert!(named.status.success() && !text.contains("Right?"), "{text}");
     // A mnemonic valid in two lists is not asked about either: the note names both, and either gives the key.
     std::fs::remove_dir_all(dir.join("out")).unwrap();
-    let both = on_terminal(&with_mnemonic(&dir, generate(&dir, "cpu", 12, "0", &[]), EN_FR), "").unwrap();
+    let both = on_terminal(&with_mnemonic(&dir, generate(&dir, "cpu", 16, "0", &[]), EN_FR), "").unwrap();
     let text = String::from_utf8_lossy(&both.stdout);
     assert!(both.status.success() && !text.contains("Right?") && text.contains("english or french"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -728,7 +780,7 @@ fn a_detected_language_is_confirmed_on_a_terminal() {
 fn a_typed_mnemonic_never_shows_on_the_terminal() {
     use std::io::{Read, Write};
     let dir = tmp("typed");
-    let args = "generate --network hoodi --validators 0 --b 12 --pruned --no-keystore --no-passphrase \
+    let args = "generate --network hoodi --validators 0 --b 16 --pruned --no-keystore --no-passphrase \
                 --allow-network --i-accept-single-pass --mnemonic-language english";
     let line = format!("'{}' {args} --out '{}'", bin(), dir.join("out").display());
     if !cfg!(target_os = "linux") {
@@ -756,6 +808,6 @@ fn a_typed_mnemonic_never_shows_on_the_terminal() {
     assert!(script.wait().unwrap().success(), "{text}");
     assert!(!text.contains("abandon"), "the mnemonic showed: {text}");
     let m = done(&dir.join("out"), &KeyPath::validator(560048, 0).unwrap()).unwrap();
-    assert_eq!(m.pubkey, expected_from(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], 12, 0).0);
+    assert_eq!(m.pubkey, expected_from(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], 16, 0).0);
     let _ = std::fs::remove_dir_all(&dir);
 }

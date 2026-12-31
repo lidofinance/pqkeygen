@@ -13,10 +13,11 @@ Both fail if a text is missing. A crate that ships no licence file needs one in
 
 ## In the source tree
 
-- `third_party/leanvm`: leanVM, MIT or Apache-2.0. The licence files there are upstream's. The patch in `patches/` is a
-  change to that code.
-- `crates/core/tests/vectors`: test vectors from three projects, listed with their licences in the README there.
-- `crates/core/tests/keystore.rs`: the two test keystores of ERC-8519. ERC texts are CC0.
+- `third_party/leanvm`: leanVM, MIT or Apache-2.0. The licence files there are upstream's. The patches in `patches/` are
+  changes to that code.
+- `crates/core/tests/vectors`: test vectors from four projects, listed with their licences in the README there. The
+  three `erc8519-*.json` files are the test keystores of ERC-8519. ERC texts are CC0.
+- `crates/core/tests/keystore.rs`: more test values from the text of ERC-8519.
 
 ## In every binary
 

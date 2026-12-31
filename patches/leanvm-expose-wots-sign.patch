@@ -1,0 +1,27 @@
+From ac3af188d17d9ec8375bab5e74c78a5ffbda535d Mon Sep 17 00:00:00 2001
+From: Ivan Pe <ivanp@lido.fi>
+Date: Wed, 30 Dec 2026 20:09:51 +0000
+Subject: [PATCH] feat(lean_xmss): expose wots_sign under internals
+
+A signer that keeps the tree at another level than CACHED_LEVEL computes the authentication path itself. With
+wots_sign it still takes the randomizer and the chain values from the code behind sign. Visibility only.
+---
+ crates/lean_xmss/src/wots.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/lean_xmss/src/wots.rs b/crates/lean_xmss/src/wots.rs
+index 7387342fb8..eab01cc011 100644
+--- a/crates/lean_xmss/src/wots.rs
++++ b/crates/lean_xmss/src/wots.rs
+@@ -135,7 +135,7 @@ pub(crate) fn wots_open(pp: &PublicParam, seed: &SecretKey, e: LeafIndex, x: &[u
+ /// `Ots.sign`: the randomizer of the least admissible trial `R_0 + c` ([`least_trial`]), `R_0` the
+ /// [`first_randomizer`], and the chain value each digit opens.
+ #[cfg(feature = "std")]
+-pub(crate) fn wots_sign(
++pub fn wots_sign(
+     pp: &PublicParam,
+     root: &Digest,
+     seed: &SecretKey,
+-- 
+2.43.0
+

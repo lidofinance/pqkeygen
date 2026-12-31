@@ -7,9 +7,11 @@ use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
 use pqkeygen_backend::cpu::Cpu;
 use pqkeygen_backend::{BackendInfo, DeviceKind, SubtreeBackend, VrfJob, VrfValue, XmssDigest, XmssJob};
+use pqkeygen_core::cache;
 use pqkeygen_core::ckpt::{CkptKey, Scheme, UnitStore};
 use pqkeygen_core::derive::{KeySeeds, Path};
 use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
+use pqkeygen_core::signer::SigningKey;
 
 fn seeds(tag: u8) -> KeySeeds {
     KeySeeds::from_account_seed(&[tag; 32])
@@ -36,10 +38,11 @@ fn same_key_and_caches_as_leanvm() {
             keygen::build_key(&s, &spec, &mut backend, &dir, &CkptKey::random().unwrap(), &opts(), &|_| {}).unwrap();
         let sk = LeanXmssExpandedSecretKey::pruned(&s.xmss, b).unwrap();
         assert_eq!(out.pubkey, sk.public_key().to_bytes(), "b={b} pk");
-        assert_eq!(out.xmss_cache, sk.cache_to_bytes(), "b={b} xmss cache");
+        let own = SigningKey::from_leanvm_cache(&s.xmss, &sk.public_key(), &sk.cache_to_bytes()).unwrap();
+        assert_eq!(out.xmss_cache, own.cache_file(), "b={b} xmss cache");
         let vrf = VrfKey::pruned(*s.vrf, 0..=((1u64 << b) - 1) as u32).unwrap();
         assert_eq!(out.vrf_root, vrf.root(), "b={b} vrf root");
-        assert_eq!(out.vrf_cache, vrf.cache_to_bytes(), "b={b} vrf cache");
+        assert_eq!(out.vrf_cache, cache::vrf_file(b, &vrf.cache_to_bytes()), "b={b} vrf cache");
         let v = &out.verification;
         assert_eq!(v.xmss_sampled_nodes, 1 << (b - 10), "every node sampled when there are few");
         assert!(v.xmss_auth_paths >= 4 && v.vrf_proofs >= 8 && v.cache_loaded && v.vrf_cache_loaded);

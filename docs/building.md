@@ -102,8 +102,8 @@ runtime and needs the NVIDIA driver.
 ## The leanVM dependency
 
 pqkeygen builds on three leanVM crates: `lean_xmss`, `lean_vrf` and `keccak256`. They sit in `third_party/leanvm` as
-upstream github.com/leanEthereum/leanVM has them at one commit, plus one patch. A build needs no network for leanVM, and
-nothing fetches a fork.
+upstream github.com/leanEthereum/leanVM has them at one commit, plus two patches. A build needs no network for leanVM,
+and nothing fetches a fork.
 
 - `third_party/leanvm/UPSTREAM` names the upstream URL, the commit (now a6dbe02005, main), the copied paths and the
   patches. `third_party/leanvm/README.md` says the same for people.
@@ -111,6 +111,9 @@ nothing fetches a fork.
   of github.com/cnupy/leanVM. It exposes the subtree code that key generation already uses
   (`lean_xmss::internals::{subtree, surrogate, CACHED_LEVEL}`, `lean_vrf::internals::{subtrees, surrogate, layer}`) and
   adds tests for it.
+- `patches/leanvm-expose-wots-sign.patch` makes `lean_xmss::internals::wots_sign` public, the one-time signature behind
+  `lean_xmss::sign`. leanVM signs from its cache of level 10 only. pqkeygen signs from the ERC-8519 cache of level 13
+  and computes the authentication path itself (`crates/core/src/signer.rs`).
 - The key contexts, the fold to the public key and VRF root and the cache bytes are pqkeygen's own
   (`crates/backend/src/tree.rs`).
 - The vendored `Cargo.toml` is upstream's root manifest, unchanged. The crates inherit `version`, `edition`, lints and
@@ -118,9 +121,9 @@ nothing fetches a fork.
   as a workspace of its own.
 - The pqkeygen workspace excludes `third_party` and uses the crates as path dependencies. `cargo fmt`, clippy and the
   tests leave them alone. `cargo fmt --all` fails: it follows path dependencies and loads that workspace.
-- The manifest records `leanvm_describe` (`github.com/leanEthereum/leanVM@a6dbe0200500 patched (expose-subtrees)`) and
-  `leanvm_commit` (the upstream commit) from `UPSTREAM` (`crates/core/build.rs`). `container/build.sh` writes the same
-  into `build-info.json`.
+- The manifest records `leanvm_describe` (`github.com/leanEthereum/leanVM@a6dbe0200500 patched (expose-subtrees,
+  expose-wots-sign)`) and `leanvm_commit` (the upstream commit) from `UPSTREAM` (`crates/core/build.rs`).
+  `container/build.sh` writes the same into `build-info.json`.
 
 `ci/check-leanvm-vendor.sh` fetches the pinned commit, extracts the paths, applies the patches and compares the result
 with `third_party/leanvm` byte for byte (file list, executable bits, contents). It fails on any difference.
@@ -128,12 +131,13 @@ with `third_party/leanvm` byte for byte (file list, executable bits, contents). 
 
 ### Move to a newer leanVM
 
-1. Check that the patch applies there:
+1. Check that the patches apply there:
 
        git -C ~/src/leanVM checkout <rev>
-       git -C ~/src/leanVM apply --check $PWD/patches/leanvm-expose-subtrees.patch
+       git -C ~/src/leanVM apply --check $PWD/patches/leanvm-expose-subtrees.patch \
+           $PWD/patches/leanvm-expose-wots-sign.patch
 
-   If it does not, rebase the `feat/expose-subtrees` branch onto `<rev>` and write the patch again with `git
+   If the first does not, rebase the `feat/expose-subtrees` branch onto `<rev>` and write the patch again with `git
    format-patch -1 --stdout`.
 2. Set `rev=` in `third_party/leanvm/UPSTREAM` and the commit in `third_party/leanvm/README.md`.
 3. Run `ci/check-leanvm-vendor.sh --write`. It rebuilds `third_party/leanvm`. Then run it without `--write`.
@@ -142,11 +146,12 @@ with `third_party/leanvm` byte for byte (file list, executable bits, contents). 
 5. If the change is large, commit the upstream copy and the patch separately. A reviewer then sees upstream's diff on
    its own.
 
-If upstream changes the names under `internals`, `crates/backend/src/tree.rs` is the one file that calls them.
+If upstream changes the names under `internals`, `crates/backend/src/tree.rs` and
+`crates/core/src/signer.rs` are the files to change.
 
-When upstream merges the change, drop the patch:
+When upstream merges the change of a patch, drop the patch:
 
-1. Delete `patches/leanvm-expose-subtrees.patch` and empty `patches=` in `UPSTREAM`.
+1. Delete its file in `patches/` and take its name out of `patches=` in `UPSTREAM`.
 2. Move `rev=` to the merge commit.
 3. Run steps 3 and 4 above.
 

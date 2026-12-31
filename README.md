@@ -86,8 +86,11 @@ out/cuda/bin/pqkeygen generate --network hoodi --validators 0..2 --backend cuda 
     --out keys --checkpoint-key-file keys/ckpt.key
 ```
 
-The tool asks for the mnemonic, the BIP-39 passphrase and a new keystore password. `0..2` means validators 0 and 1. Add
-`--b 20 --pruned` for small trial keys without a keystore. If the run stops, start the same command again.
+The tool asks for the mnemonic, the BIP-39 passphrase and a new keystore password. `0..2` means validators 0 and 1. If
+the run stops, start the same command again.
+
+Add `--b 20 --pruned` for small trial keys. They are for development networks only. Never use the index of a trial key
+again for a full key.
 
 Delete `ckpt.key` after the run. Your signer needs the files in `keys/validator_keys`. [Output files](docs/output.md)
 explains each of them.

@@ -48,6 +48,18 @@ fn id(d: &Disk) -> Option<(u32, u64)> {
     d.fs.as_ref().map(|f| (f.serial, d.bytes))
 }
 
+/// Why `d` is not offered for erasing if the PUBLIC stick is `public`, as the station saw it before. The kernel gives the
+/// name of a stick that was pulled to the next one, with another number, so the name alone says nothing. `still_in`: the
+/// PUBLIC stick was not pulled, and no other disk can be it. Else it can be back under another name and number.
+pub fn is_public(d: &Disk, public: &Disk, still_in: bool) -> Option<&'static str> {
+    if d.name == public.name && (d.seq == public.seq || d.seq == 0 || public.seq == 0) {
+        return Some("the PUBLIC stick");
+    }
+    let alike = d.bytes == public.bytes && id(d) == id(public) && (d.fs.is_some() || d.model == public.model);
+    (!still_in && alike)
+        .then_some("the PUBLIC stick, or one that looks the same. Take another stick, or type m and start again")
+}
+
 /// The PUBLIC USB: its mount point and the station's folder on it, the only place it writes to.
 pub struct Public {
     pub root: PathBuf,
@@ -118,7 +130,8 @@ pub fn all_read(unread: &[(String, String)]) -> Result<(), String> {
     }
 }
 
-/// The indices of `accounts` whose keys in `runs` come from this BIP-39 seed. It skips a folder that cannot be read.
+/// The indices of `accounts` whose keys in `runs` come from this BIP-39 seed, whatever their height. It skips a folder that
+/// cannot be read.
 pub fn used_before<'a>(
     runs: impl Iterator<Item = &'a Run>,
     chain_id: u32,
@@ -132,19 +145,17 @@ pub fn used_before<'a>(
                 continue;
             }
             let path = k.key_path().map_err(|e| e.to_string())?;
-            let p = output::public_param(seed, &path, k.b).map_err(|e| e.to_string())?;
-            if k.pubkey.starts_with(&hex::encode(&p)) {
+            if hex::decode_array(&k.pubkey).is_some_and(|k| output::height_of(seed, &path, &k).is_some()) {
                 used.push(k.account);
             }
         }
-        // After a recover a folder has registrations and no manifest. They do not say how high the key is.
+        // After a recover a folder has registrations and no manifest.
         for r in run.registered.iter().flatten() {
             if r.chain_id != chain_id || !accounts.contains(&r.index) || used.contains(&r.index) {
                 continue;
             }
             let path = Path::validator(chain_id, r.index).map_err(|e| e.to_string())?;
-            let of_seed = |b: u32| output::public_param(seed, &path, b).is_ok_and(|p| r.pubkey.starts_with(&p));
-            if (0..=32).any(of_seed) {
+            if output::height_of(seed, &path, &r.pubkey).is_some() {
                 used.push(r.index);
             }
         }
@@ -154,11 +165,18 @@ pub fn used_before<'a>(
     Ok(used)
 }
 
-/// Fails if the folder of a run cannot be read.
+/// Fails if the folder of a run cannot be read. The folder of an older pqkeygen has nothing to say.
 pub fn readable(run: &Run) -> Result<(), String> {
-    let e = run.keys.as_ref().err().or(run.registered.as_ref().err());
-    let text =
-        |e| format!("{} on the stick cannot be read: {e}. It may say which indices this mnemonic has used", run.folder);
+    if run.older {
+        return Ok(());
+    }
+    let e = run.registered.as_ref().err().or(run.keys.as_ref().err());
+    let text = |e| {
+        format!(
+            "{} on the stick cannot be read: {e}. The folder may say which indices this mnemonic has used",
+            run.folder
+        )
+    };
     e.map_or(Ok(()), |e| Err(text(e)))
 }
 
@@ -171,15 +189,40 @@ pub fn check_older<'a>(
     seed: &[u8],
 ) -> Result<(), String> {
     for run in runs {
-        readable(run)?;
+        // First the used indices: the registrations show some of them also if the manifest is damaged.
         let used = used_before(std::iter::once(run), chain_id, accounts, seed)?;
-        if !used.is_empty() {
+        if used.is_empty() {
+            readable(run)?;
+        } else {
             return Err(format!(
                 "this mnemonic has already made the keys with index {} (folder {}). They may have used one-time leaves \
                  that a new file would not know. Take indices that are free, or use recover for the old keys",
                 output::ranges(&used),
                 run.folder
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Fails if an export lists a key of a new run with another height than `b`.
+pub fn check_exports(
+    exports: &[(String, Interchange)],
+    chain_id: u32,
+    accounts: &[u32],
+    b: u32,
+    seed: &[u8],
+) -> Result<(), String> {
+    let files: Vec<_> = exports.iter().map(|(name, e)| (name, e.pubkeys())).collect();
+    for &a in accounts.iter().filter(|_| !files.is_empty()) {
+        let path = Path::validator(chain_id, a).map_err(|e| e.to_string())?;
+        let seeds = output::key_seeds(seed, &path).map_err(|e| e.to_string())?;
+        for (name, keys) in &files {
+            if let Some(h) = output::other_height(&seeds.xmss, b, keys) {
+                let fix = format!("Start again with height {h}, or with another index. Nothing was erased");
+                let here = format!("this run is for height {b}");
+                return Err(output::two_heights(&path, name, h, &here, &fix).to_string());
+            }
         }
     }
     Ok(())
@@ -344,6 +387,23 @@ impl Station<'_> {
             return Ok(None);
         }
         Ok(Some(Brought { stick: id(&d), network, file, exports, unread, runs, in_signer: false }))
+    }
+
+    /// Looks at the older folders on the PUBLIC USB before the station erases the KEYSTORE USB, so that a folder that stops
+    /// the run stops it while nothing is lost. The stick is only read, and closed again. Returns the disk.
+    pub fn look_at_public(&self, chain_id: u32, accounts: &[u32], seed: &[u8]) -> Result<Disk, String> {
+        self.screen("PUBLIC stick");
+        let before = self.disk_names();
+        self.say("Insert the PUBLIC stick. Before the station erases the KEYSTORE stick, it looks for");
+        self.say("folders of earlier runs on the PUBLIC stick. It only reads it now.");
+        self.ask_or_menu("[Enter] when it is in")?;
+        let d = self.pick_disk("PUBLIC", &never_erased, &before)?;
+        // What does not mount has nothing that the station could know. It offers to format it later.
+        let root = d.fs.as_ref().filter(|f| f.kind.usable()).and_then(|_| self.host.open_public(&d, true).ok());
+        let runs = root.map(|r| stick::read_runs(&r)).transpose();
+        self.host.close_all()?;
+        check_older(runs?.unwrap_or_default().iter(), chain_id, accounts, seed)?;
+        Ok(d)
     }
 
     /// The PUBLIC USB for the run `state`, with `need` free bytes. A FAT32 or exFAT stick is used as it is: the station
@@ -622,6 +682,7 @@ impl Station<'_> {
         for (name, e) in exports {
             e.check_chain(&net.genesis_validators_root).map_err(|e| format!("{name}: {e}"))?;
         }
+        register::one_height_to_sign(&job, &plan, password, "Put it back")?;
         let mut unknown = Vec::new();
         for p in &plan {
             // Now, and not after some of the keys have signed.
@@ -729,13 +790,15 @@ impl Station<'_> {
             state.save(ks_root)?;
         }
 
-        let mut load = |p: &pqkeygen_core::derive::Path| register::load_keystore(ks_root, p, password);
+        let mut load = |p: &pqkeygen_core::derive::Path| register::load_keystore(ks_root, p, password, "Put it back");
+        let check =
+            |p: &pqkeygen_core::derive::Path| register::open_keystore(ks_root, p, password, "Put it back").map(|_| ());
         let guard = || match self.host.is_mounted(ks_root) {
             true => Ok(()),
             false => Err("the KEYSTORE stick is not mounted any more; was it pulled?".to_string()),
         };
         let say = |l: &str| self.say(&format!("  {l}"));
-        let done = register::carry_out(&job, &old, &plan, &mut load, &guard, &say)?;
+        let done = register::carry_out(&job, &old, &plan, &mut load, &check, &guard, &say)?;
 
         let mut other: Option<Public> = None;
         while let Err(e) = copy_registrations(ks_root, &other.as_ref().unwrap_or(public).dir) {
@@ -1067,16 +1130,25 @@ impl Station<'_> {
     /// Reads an earlier PUBLIC USB for recover.
     pub fn earlier(&self, root: &FsPath) -> Result<Earlier, String> {
         let c = stick::read(root, &self.export_room)?.without_lists();
+        // Before any question: these files can be the only list of used leaves.
+        c.runs.iter().try_for_each(stick::Run::registrations_read)?;
         let not_used = c.not_used();
         let mut with_keys = Vec::new();
         for r in &c.runs {
             match &r.keys {
                 Ok(k) if !k.is_empty() => with_keys.push((r, k)),
                 Ok(_) => {}
+                Err(_) if r.older => self.say(&format!("{} is of an older pqkeygen version.", r.folder)),
                 Err(e) => self.say(&format!("{} cannot be read: {e}", r.folder)),
             }
         }
         let pick = match with_keys.len() {
+            0 if let Some(r) = c.runs.iter().find(|r| r.older) => {
+                return Err(format!(
+                    "{} is of an older pqkeygen version. Recover its keys with that version",
+                    r.folder
+                ));
+            }
             0 => return Err(format!("no folder {FOLDER}* with a {MANIFEST} on that stick")),
             1 => 0,
             _ => {

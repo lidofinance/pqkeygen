@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::path::Path as FsPath;
 
+use pqkeygen_core::derive::Path;
 use pqkeygen_core::json::printable;
 use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, KeyEntry, MANIFEST, Manifest};
@@ -79,8 +80,20 @@ pub struct Run {
     pub folder: String,
     /// The finished keys, or why they cannot be read.
     pub keys: Result<Vec<KeyEntry>, String>,
-    /// The registrations of every contract, or why they cannot be read.
+    /// An older pqkeygen made the folder. Its keys come from paths without a generation, so none of them can be a key of
+    /// this version, and nothing in the folder counts here. A folder with files of both kinds is not older: `registered`
+    /// is then an error.
+    pub older: bool,
+    /// The registrations of every contract, or why they cannot be read. None for an older folder.
     pub registered: Result<Vec<Registered>, String>,
+}
+
+impl Run {
+    /// Fails if the registrations of the folder cannot be read.
+    pub fn registrations_read(&self) -> Result<(), String> {
+        let e = self.registered.as_ref().err();
+        e.map_or(Ok(()), |e| Err(format!("{} on the stick cannot be read: {e}. Nothing was erased", self.folder)))
+    }
 }
 
 /// What a registration says about a key.
@@ -122,8 +135,70 @@ fn read_keys(folder: &FsPath) -> Result<Vec<KeyEntry>, String> {
     if !folder.join(MANIFEST).exists() && !folder.join(output::KEYS_DIR).exists() {
         return Ok(Vec::new());
     }
+    if !folder.join(MANIFEST).exists() {
+        return Err(format!("{MANIFEST} is missing. {PUT_BACK}"));
+    }
     let bytes = output::read_untrusted(&folder.join(MANIFEST), MAX_FILE).map_err(|e| printable(&e.to_string(), 200))?;
-    Manifest::from_json(&bytes).map(|m| m.keys).map_err(|e| format!("{MANIFEST}: {}", printable(&e, 200)))
+    Manifest::from_json(&bytes).map(|m| m.keys).map_err(|e| match output::is_older_manifest(&bytes) {
+        None => format!("{MANIFEST} is damaged. {PUT_BACK}"),
+        Some(_) => format!("{MANIFEST}: {}", printable(&e, 200)),
+    })
+}
+
+/// What to do with a folder whose manifest is missing or damaged. It does not say which version made it.
+const PUT_BACK: &str = "Copy it from the KEYSTORE stick of that run. If an older pqkeygen made this folder, move the \
+                        folder to another computer";
+
+/// Whether an older pqkeygen made the folder of a run. The manifest says it. Without one, every registration and every key
+/// file has to be of an older version. With a damaged one nobody knows. Fails if a file is of an older version and another
+/// one is not: a folder that counts as older is passed over, and with it the leaves that its other files show.
+fn is_older(folder: &FsPath) -> Result<bool, String> {
+    let mut files = Old::by_age(folder).map_err(|e| printable(&e, 400))?;
+    let manifest = folder.join(MANIFEST);
+    let mut damaged = false;
+    match manifest.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            files.extend(key_files_by_age(folder)?);
+        }
+        Err(e) => return Err(format!("{MANIFEST}: {e}")),
+        Ok(_) => {
+            let bytes = output::read_untrusted(&manifest, MAX_FILE).unwrap_or_default();
+            match output::is_older_manifest(&bytes) {
+                Some(older) => files.push((MANIFEST.into(), older)),
+                None => damaged = true,
+            }
+        }
+    }
+    let first = |older: bool| files.iter().find(|f| f.1 == older).map(|f| printable(&f.0, 80));
+    match (first(true), first(false)) {
+        (Some(old), Some(new)) => Err(format!(
+            "{old} is of an older pqkeygen version, and {new} is not. Put each file back into the folder of its run"
+        )),
+        (Some(_), None) if damaged => Err(format!("{MANIFEST} is damaged. {PUT_BACK}")),
+        (old, _) => Ok(old.is_some()),
+    }
+}
+
+/// The files in `validator_keys` whose names have a path, and whether an older pqkeygen wrote them: its paths have no
+/// generation.
+fn key_files_by_age(folder: &FsPath) -> Result<Vec<(String, bool)>, String> {
+    let text = |e: std::io::Error| format!("{}: {e}", output::KEYS_DIR);
+    let dir = match std::fs::read_dir(folder.join(output::KEYS_DIR)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r.map_err(text)?,
+    };
+    let mut files = Vec::new();
+    for e in dir {
+        let name = e.map_err(text)?.file_name().to_string_lossy().into_owned();
+        let has = |of: fn(&str) -> bool| name.split('-').any(|part| of(&part.replace('_', "/")));
+        if has(|p| Path::parse(p).is_some()) {
+            files.push((name, false));
+        } else if has(Path::is_old_form) {
+            files.push((name, true));
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Why `bytes`, which are no EIP-8559 file by `error`, could still be a damaged one. `None`: they are something else.
@@ -253,8 +328,15 @@ fn other_files(root: &FsPath, names: &[String], skip: &[&str], room: &Cell<u64>,
 
 fn runs(root: &FsPath, names: &[String]) -> Vec<Run> {
     let ours = names.iter().filter(|n| n.starts_with(FOLDER) && printable(n, 100) == **n && root.join(n).is_dir());
-    let run =
-        |n: &String| Run { folder: n.clone(), keys: read_keys(&root.join(n)), registered: registered(&root.join(n)) };
+    let run = |n: &String| {
+        let folder = root.join(n);
+        let (older, registered) = match is_older(&folder) {
+            Ok(true) => (true, Ok(Vec::new())),
+            Ok(false) => (false, registered(&folder)),
+            Err(e) => (false, Err(e)),
+        };
+        Run { folder: n.clone(), keys: read_keys(&folder), older, registered }
+    };
     ours.map(run).collect()
 }
 
@@ -267,7 +349,8 @@ pub fn read_runs(root: &FsPath) -> Result<Vec<Run>, String> {
 /// folder than the keys.
 pub fn registrations(root: &FsPath, runs: &[Run], keys: &[KeyEntry]) -> Result<Vec<OldFile>, String> {
     let mut found = Vec::new();
-    for run in runs {
+    for run in runs.iter().filter(|r| !r.older) {
+        run.registrations_read()?;
         for mut f in Old::read(&root.join(&run.folder)).map_err(|e| printable(&e, 400))?.files {
             if f.time >= MAX_TIME_BROUGHT {
                 return Err(format!(

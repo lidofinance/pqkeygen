@@ -20,6 +20,9 @@ import tempfile
 def main() -> int:
     checkout, reg_file, mnemonic_file, b = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
     sys.path.insert(0, checkout)
+    # EthStaker at afc4a20 has the OCCASIONAL range of an earlier draft of ERC-8570.
+    from ethstaker_deposit import signing_protection
+    signing_protection.POP_LEAF_REGION = 2**15 - 2**10
     from ethstaker_deposit.key_handling.key_derivation.mnemonic import get_seed  # noqa: F401 (import check)
     from ethstaker_deposit.key_handling.key_derivation.path import mnemonic_and_path_to_pq_seed
     from ethstaker_deposit.key_handling.key_derivation.pq_tree import derive_xmss_seed, vrf_root

@@ -111,11 +111,10 @@ fn vrf_nodes(exe: &Path, job: &VrfJob, first: u64, count: u64) -> Vec<[u8; 40]> 
     got
 }
 
-fn full32_vrf_cache() -> Option<Vec<u8>> {
+/// The nodes of the full32 key's VRF cache, without the header.
+fn full32_vrf_nodes() -> Option<Vec<u8>> {
     let path = pqkeygen_backend::conformance::full32()?.vrf;
-    let b = std::fs::read(&path).unwrap();
-    assert_eq!(b.len(), 8 + (1 << 16) * 40, "{}: not a full VRF cache", path.display());
-    Some(b)
+    Some(pqkeygen_backend::conformance::vrf_cache_nodes(&path).unwrap())
 }
 
 /// Three level-10 nodes of a b = 32 key and every node of a whole b = 12 key, for every variant.
@@ -169,9 +168,9 @@ fn metal_vrf_kernel_on_cpu_matches_leanvm() {
 #[test]
 fn metal_vrf_kernel_on_cpu_matches_full32() {
     let Some(emus) = emus() else { return };
-    let Some(cache) = full32_vrf_cache() else { return };
+    let Some(nodes) = full32_vrf_nodes() else { return };
     let job = VrfJob::new(FULL32_SEED, 0..=u32::MAX).unwrap();
-    let at = |j: u64| -> [u8; 40] { cache[8 + 40 * j as usize..][..40].try_into().unwrap() };
+    let at = |j: u64| -> [u8; 40] { nodes[40 * j as usize..][..40].try_into().unwrap() };
     let js = [0u64, 1, 4097, 65534, 65535];
     for (&v, exe) in VARIANTS.iter().zip(emus) {
         for &j in &js {
@@ -192,7 +191,7 @@ fn metal_vrf_kernel_on_cpu_matches_full32() {
     for first in (0..n).step_by(4096) {
         got.extend(vrf_nodes(exe, &job, first, 4096.min(n - first)));
     }
-    assert!(cache[8..] == *got.as_flattened(), "full32 vrf nodes differ from the cache");
+    assert!(nodes == *got.as_flattened(), "full32 vrf nodes differ from the cache");
     let root = VrfKeyContext::pruned(*FULL32_SEED, 0..=u32::MAX).unwrap().assemble(&got).unwrap();
     assert_eq!(hex(&root), FULL32_VRF_ROOT);
     eprintln!(

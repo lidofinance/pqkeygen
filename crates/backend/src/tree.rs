@@ -1,8 +1,7 @@
 //! The key contexts: what building a key in parts needs. Each cached node is built on its own, on any thread and in
 //! any order, from leanVM's own subtree code (`lean_xmss::internals::subtree`, `lean_vrf::internals::subtrees`);
-//! then the nodes are folded into the public key or the VRF root here, and written in leanVM's cache format
-//! (ERC-8519 for leanXMSS). leanVM's unmodified `from_cache_bytes` loads every key built this way; the core checks
-//! that for every key.
+//! then the nodes are folded into the public key or the VRF root here, and written in leanVM's cache format. leanVM's
+//! unmodified `from_cache_bytes` loads every key built this way; the core checks that for every key.
 
 use std::ops::{Range, RangeInclusive};
 
@@ -24,6 +23,23 @@ const _: () = assert!(VRF_DEPTH == lean_vrf::VRF_TREE_DEPTH);
 /// The leaf indices `0..=2^b - 1` of the key pruned at `b`, or `None` if `b > 32`.
 fn pruned_leaves(b: u32) -> Option<RangeInclusive<u32>> {
     (b <= HEIGHT as u32).then(|| 0..=((1u64 << b) - 1) as u32)
+}
+
+/// The leanXMSS nodes above `below`, which are nodes of `level` from the even index `first` on. A last node without a
+/// sibling gets `surrogate(level, index)`.
+pub fn level_above(
+    pp: &PublicParam,
+    level: usize,
+    first: u32,
+    below: &[Digest],
+    surrogate: impl Fn(usize, u32) -> Digest,
+) -> Vec<Digest> {
+    let pairs = (first / 2..).zip(below.chunks(2));
+    let up = pairs.map(|(j, pair)| {
+        let right = pair.get(1).copied().unwrap_or_else(|| surrogate(level, 2 * j + 1));
+        xmss::node(pp, level + 1, j, &[pair[0], right])
+    });
+    up.collect()
 }
 
 /// A leanXMSS key pruned at `b`: the seed, `b` and the public parameter, not `SK.prf`. The seed copy is wiped on drop.
@@ -96,7 +112,7 @@ impl XmssKeyContext {
         Some(LeanXmssPublicKey::from_bytes(&bytes))
     }
 
-    /// The key's cache over `cached` (ERC-8519): LE32 first leaf index, LE32 last, then the nodes at level 10. What
+    /// leanVM's cache over `cached`: LE32 first leaf index, LE32 last, then the nodes at level 10. What
     /// `LeanXmssExpandedSecretKey::cache_to_bytes` writes and `from_cache_bytes` loads.
     pub fn cache_to_bytes(&self, cached: &[Digest]) -> Vec<u8> {
         let leaves = pruned_leaves(self.b).expect("b checked");

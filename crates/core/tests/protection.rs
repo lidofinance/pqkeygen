@@ -3,59 +3,58 @@
 use std::os::unix::fs::PermissionsExt;
 
 use pqkeygen_core::protection::{self, Interchange, OCCASIONAL_COUNT, occasional_leaf};
-use sha2::{Digest, Sha256};
 
 const GVR: [u8; 32] = [0x11; 32];
 const PK: [u8; 40] = [0x22; 40];
 
-/// ERC-8570's start leaf: `int.from_bytes(sha256(message), 'big') % 2**20`, computed with big integers as the
-/// Python reference does: Horner's rule over every byte, modulo 2^20.
-fn erc_start(message: &[u8]) -> u32 {
-    Sha256::digest(message).iter().fold(0u64, |acc, &b| (acc * 256 + u64::from(b)) % u64::from(OCCASIONAL_COUNT)) as u32
-}
+/// First leaves from the Python code in ERC-8570 (ethereum/ERCs PR 2401 at 9dd7fc3c), for messages of 40 equal bytes.
+const ERC_START: [(u8, u32); 5] = [(0, 12_779), (1, 10_213), (2, 4_117), (7, 23_961), (255, 20_903)];
+/// The leaves that the same code gives one message of 40 sevens, each time with the ones before in the history.
+const ERC_AGAIN: [u32; 5] = [23_961, 28_424, 16_621, 24_282, 19_104];
+/// A message whose first leaf is the last one of the range, and its second leaf, from the same code.
+const ERC_LATE: (u32, u32, u32) = (11_264, 31_743, 21_137);
 
 #[test]
-fn start_leaf_is_sha256_modulo_2_20() {
-    for i in 0u8..32 {
-        let m = [i; 40];
-        assert_eq!(occasional_leaf(&m, &[], OCCASIONAL_COUNT), Some(erc_start(&m)));
+fn first_leaf_is_the_ercs() {
+    for (byte, leaf) in ERC_START {
+        assert_eq!(occasional_leaf(&[byte; 40], &[]), Some(leaf), "{byte}");
     }
 }
 
+/// A used leaf means another hash and not the next leaf.
 #[test]
-fn used_leaves_are_skipped_upwards_and_wrap() {
+fn a_used_leaf_hashes_again() {
     let m = [7u8; 40];
-    let s = erc_start(&m);
-    assert_eq!(occasional_leaf(&m, &[(s, s)], OCCASIONAL_COUNT), Some((s + 1) % OCCASIONAL_COUNT));
-    // A range covering the start and the following leaves, given in two overlapping parts and out of order.
-    let hist = [(s + 3, s + 9), (s, s + 4)];
-    assert_eq!(occasional_leaf(&m, &hist, OCCASIONAL_COUNT), Some(s + 10));
-    // From the start to the top of the range: wraps to leaf 0, then past the used bottom leaves.
-    let hist = [(s, OCCASIONAL_COUNT - 1), (0, 4)];
-    assert_eq!(occasional_leaf(&m, &hist, OCCASIONAL_COUNT), Some(5));
-    // Leaves of the GENERAL range do not matter.
-    assert_eq!(occasional_leaf(&m, &[(OCCASIONAL_COUNT, u32::MAX)], OCCASIONAL_COUNT), Some(s));
-    // A range from below the start to above the OCCASIONAL range.
-    assert_eq!(occasional_leaf(&m, &[(0, u32::MAX - 1)], OCCASIONAL_COUNT), None);
+    let mut history = Vec::new();
+    for leaf in ERC_AGAIN {
+        assert_eq!(occasional_leaf(&m, &history), Some(leaf));
+        history.push((leaf, leaf));
+    }
+    // Ranges that overlap and are out of order: from the first leaf to the top, and the bottom.
+    let s = ERC_AGAIN[0];
+    assert_eq!(occasional_leaf(&m, &[(s + 3, OCCASIONAL_COUNT + 9), (0, 4), (s, s + 4)]), Some(ERC_AGAIN[2]));
+    // Leaves outside the range do not matter.
+    assert_eq!(occasional_leaf(&m, &[(OCCASIONAL_COUNT, u32::MAX)]), Some(s));
+}
+
+/// Leaves 31,744 to 32,767 are for messages with a leaf of their own, as the exit.
+#[test]
+fn the_dedicated_range_is_never_picked() {
+    assert_eq!(OCCASIONAL_COUNT, 31_744);
+    let mut m = [0u8; 40];
+    m[..4].copy_from_slice(&ERC_LATE.0.to_be_bytes());
+    assert_eq!(occasional_leaf(&m, &[]), Some(ERC_LATE.1));
+    assert_eq!(occasional_leaf(&m, &[(ERC_LATE.1, ERC_LATE.1)]), Some(ERC_LATE.2));
 }
 
 #[test]
 fn used_up_range_gives_none() {
     let m = [9u8; 40];
-    assert_eq!(occasional_leaf(&m, &[(0, OCCASIONAL_COUNT - 1)], OCCASIONAL_COUNT), None);
-    let split = [(0, 100), (101, OCCASIONAL_COUNT - 1)];
-    assert_eq!(occasional_leaf(&m, &split, OCCASIONAL_COUNT), None);
+    assert_eq!(occasional_leaf(&m, &[(0, 31_743)]), None);
+    assert_eq!(occasional_leaf(&m, &[(0, 100), (101, 31_743)]), None);
+    assert_eq!(occasional_leaf(&m, &[(0, u32::MAX - 1)]), None);
     // One leaf left, anywhere: it is found.
-    let one_left = [(0, 99_999), (100_001, OCCASIONAL_COUNT - 1)];
-    assert_eq!(occasional_leaf(&m, &one_left, OCCASIONAL_COUNT), Some(100_000));
-}
-
-#[test]
-fn a_small_pruned_key_uses_all_its_leaves() {
-    let m = [5u8; 40];
-    let count = 1 << 12;
-    assert_eq!(occasional_leaf(&m, &[], count), Some(erc_start(&m) % count));
-    assert_eq!(occasional_leaf(&m, &[(0, count - 1)], count), None);
+    assert_eq!(occasional_leaf(&m, &[(0, 9_999), (10_001, 32_767)]), Some(10_000));
 }
 
 fn file(data: &str) -> String {

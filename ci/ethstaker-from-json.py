@@ -20,6 +20,9 @@ import tempfile
 def main() -> int:
     checkout, validators, network, mnemonic_file, leaves, start, ours = sys.argv[1:8]
     sys.path.insert(0, checkout)
+    # EthStaker at afc4a20 has the OCCASIONAL range of an earlier draft of ERC-8570.
+    from ethstaker_deposit import signing_protection
+    signing_protection.POP_LEAF_REGION = 2**15 - 2**10
     from click.testing import CliRunner
     from ethstaker_deposit.cli.pq_registration import _load_from_json
     from ethstaker_deposit.deposit import cli
@@ -32,7 +35,7 @@ def main() -> int:
     index = {e.pubkey.hex(): e.account_index if start == '-' else int(start) + n for n, e in enumerate(entries)}
     want = {e['bls_pubkey'][2:]: e for e in json.loads(text(ours))}
     assert role == 'validator'
-    assert index == {k: int(e['path'].split('/')[-1]) for k, e in want.items()}, 'another key index'
+    assert index == {k: int(e['path'].split('/')[-2]) for k, e in want.items()}, 'another key index'
 
     with tempfile.TemporaryDirectory() as tmp:
         args = ['--language', 'english', '--ignore_connectivity', '--non_interactive', 'pq-registration',

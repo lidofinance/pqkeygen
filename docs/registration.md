@@ -46,7 +46,7 @@ In a script, `--yes`, `--not-in-signer`, `--accept-changes` and `--no-history` a
 
 - `chain_id` is that of your network.
 - `pubkey` is the validator's BLS public key. It can come from any mnemonic or tool.
-- `index` is the number of the new key, the last part of `m/5326/3600/<chain id>/0/<index>`. Give an `index` to every
+- `index` is the number of the new key in its path, `m/5326/3600/<chain id>/0/<index>/0`. Give an `index` to every
   entry. If no entry has one, the entries count up from `--start-index`, which is 0 by default. The order of the file
   then matters.
 - `sweep_threshold` is optional: 32 to 8192 ETH, or 0 for none.
@@ -87,9 +87,11 @@ the code instead of 150 public keys.
 - Some entries have an `index` and others do not.
 - An index or a public key is there twice.
 - The file is for another chain id.
-- The file is for builders, or has a `consolidation_target`.
-- An entry has a key that `register` does not know.
+- The file is for builders.
+- In a `validators.json`, an entry has a `consolidation_target` or another key that `register` does not know.
 - A sweep threshold is not 0 and not from 32 to 8192 ETH.
+
+From a deposit file, `register` takes only the public keys and their order. It ignores keys that it does not know.
 
 It also refuses chain id 1 (mainnet) until EIP-8483 is final. The [contract versions](#contract-versions) differ in
 domain, byte order, contract and fee, and the EIP may still change.
@@ -127,17 +129,34 @@ If a key is already in a validator client or signer, export that signer's EIP-85
 ## Where the key comes from
 
 **Keystore (default).** `register` opens the key's keystore in `<out>/validator_keys`. It asks once for the password, or
-takes `--keystore-password-file`. It then loads the `.treecache` under the keystore's public key, which the keystore
-checksum covers, and the `.vrfcache` under the manifest's VRF root. The keystore's public key must be the manifest's.
+takes `--keystore-password-file`. For each key it goes through these steps and stops if one fails:
+
+1. It checks the password. The checksum also covers the public key, the VRF root, the chain id, the role and the heights.
+2. It compares the chain id, the role and the path with the network and the key index of this run. It refuses a trial key
+   of mainnet.
+3. It derives the public parameter `P` from the seed and the height and compares it with the public key. If they differ,
+   do not use that keystore.
+4. It compares the public key, the VRF root and the heights with the manifest.
+5. It loads the two caches and checks them against the heights, the public key and the VRF root.
+
+A key that has signed before goes through steps 1 to 4 too, also if it is not in your list. Its registration goes into
+the new file with the VRF root of the keystore. `register` checks these keys before the first key signs. It therefore
+asks for the password also when no key signs, and with `--from-mnemonic`.
 
 **`--from-mnemonic`.** `register` rebuilds the key in memory with `generate`'s backends, passes, checks and options. A
-full key takes as long as `generate`. Use this for pruned test keys, which have no keystore, or when the keystore is
-gone.
+full key takes as long as `generate`. Use this for keys made with `--no-keystore`, or when the keystore of a key that
+has not signed yet is gone.
 
+- `--b` must be the height of the key that the folder has for the index. With [another height](output.md#trial-keys)
+  `register` stops before it builds.
 - If the manifest lists the key, the rebuilt key must match. The mnemonic must be the one of the other keys in the
   folder.
-- If the manifest does not list a key that has signed before, `register` builds the key again before it uses the old
-  proof. The registration of such a key must be in the list, or `register` stops.
+- If a key that has signed before has a keystore, `register` asks for the keystore password and takes the VRF root from
+  there. If that keystore file is gone, it stops. Put the file back, or make it again with `generate --force`, the same
+  mnemonic and `--b`, and the password of the other keystores. The `signing_protection` file with the used leaves stays.
+  If you forgot the password, do this for every key in the folder with a new one.
+- If the manifest does not list such a key, or if the key was made without a keystore, `register` builds the key again
+  before it uses the old proof. The registration of such a key must be in the list, or `register` stops.
 - A second batch in a folder without a manifest therefore builds the keys of the first batch again. Before it asks
   anything, `register` says how many keys it builds, how many of them only for that check, and about how long this
   takes.
@@ -194,9 +213,30 @@ under the domain of the two later versions. Those two differ only in the contrac
 
 ## Leaf and EIP-8559 file
 
-The leaf is ERC-8570's `occasional_leaf` (ethereum/ERCs PR 2401 at `25b16f9`). It starts at `sha256(message) mod 2^20`
-over the exact 40-byte message. If the key's EIP-8559 history lists that leaf, the next free leaf up is taken, wrapping
-inside leaves `0` to `2^20 - 1`. A pruned key with fewer than `2^20` leaves uses all its leaves.
+ERC-8570 (ethereum/ERCs PR 2401 at `9dd7fc3c`) splits the leaves of a key:
+
+| Range | Leaves | Used for |
+|---|---|---|
+| `OCCASIONAL` | 0 to 31,743 | registrations |
+| `DEDICATED` | 31,744 to 32,767 | the voluntary exit, at 32,767. The others are not used |
+| `GENERAL` | 32,768 and up | the duties of a validator, 16 leaves for each epoch |
+
+`register` takes the leaf `sha256(message) mod 31744` over the exact 40-byte message. If the key's EIP-8559 history lists
+that leaf, it hashes the digest again, until the leaf is free.
+
+A trial key must have a height of 16 or more. `register` refuses a smaller one.
+
+**Keys registered with 0.1.0-alpha.5 or older** used a leaf anywhere below `2^20`. It can be in the `GENERAL` range. The
+leaf stays in the key's `signing_protection` file, and pqkeygen never signs there again. The registration stays valid.
+Import the `signing_protection` file together with the key. Without it, your signer does not know that this leaf is used.
+
+If you have lost that file, you can still find the leaf. It is `leaf_index` in the registration file. In the calldata of
+the registration call it is the 4 bytes at offset 130, big-endian. Add the leaf of each registration to
+`used_leaf_ranges` before your signer uses the key. Do this only if the key has signed nothing but registrations.
+Otherwise take the export of the signer, or make a new key for that validator.
+
+If the history has leaf 32,767, the tool that signs a voluntary exit takes a free `OCCASIONAL` leaf instead. It needs the
+key's `signing_protection` file for that.
 
 For each validator, `register` takes a lock file next to the EIP-8559 file. Then it:
 
@@ -204,10 +244,11 @@ For each validator, `register` takes a lock file next to the EIP-8559 file. Then
    `--signing-protection F`. With `F` it reads both, and both get every leaf, block and attestation that the other lists
    for the key. It refuses a file that is not EIP-8559 version 6, or whose `genesis_validators_root` is another chain's.
    The genesis validators root comes with the network;
-2. picks the leaf, and stops if all `2^20` are used;
+2. picks the leaf, and stops if all 31,744 are used;
 3. adds `{"first": leaf, "last": leaf}` to the key's item and writes the file (temporary file, fsync, rename, fsync of
    the directory);
-4. signs with upstream leanVM's `sign`, which returns the smallest valid randomizer ([AGENTS.md](../AGENTS.md));
+4. signs. leanVM's `wots_sign` makes the one-time signature with the smallest valid randomizer
+   ([AGENTS.md](../AGENTS.md)). pqkeygen adds the authentication path (`crates/core/src/signer.rs`);
 5. checks the call as the contract does, with leanVM's verifier: the length, `pq_data` not starting with 32 zero bytes,
    and the proof against the call's own BLS key, leanXMSS key and chain id.
 
@@ -216,7 +257,7 @@ blocks and attestations in the file.
 
 The same message from the same history always gives the same leaf and the same bytes. On two copies of one folder,
 `register` writes identical calls. If the registration file is lost, the leaf is still in the history. The next run then
-signs at the next leaf up, as ERC-8570 says.
+signs at another leaf, as ERC-8570 says.
 
 The result is a standard EIP-8559 file: version `"6"`, the chain's genesis validators root, and one item per key. The
 item has the 40-byte leanXMSS public key as `pubkey`, the used leaves, and the `signed_blocks` and `signed_attestations`
@@ -230,10 +271,11 @@ of the exports that you gave. **Never sign with a key again from an older copy o
 - Both `POP_DOMAIN` values are compared with the hashes in the EIP texts, and the message layout is checked. So are the
   contract addresses and the fees. Flipping
   any signed byte of a call fails the contract check. Changing the sweep threshold or the VRF bytes does not.
+- The start leaves are compared with those of the Python code in ERC-8570.
 - The full 2^32 test key (`full32`, from `build-test-seed`) signs at an `OCCASIONAL` leaf for every version, in
   `crates/core/tests/register.rs` and through the CLI (`crates/cli/tests/register.rs`, test-seed mode).
 - `ci/ethstaker-crosscheck.py` rebuilds a hegota-devnet-1 registration with an independent implementation (py-lean-pq
-  0.25.0). It gets the same leaf and the same 2,394 bytes for accounts 0 and 1 of the test mnemonic at `b = 12`, sweep
+  0.25.0). It gets the same leaf and the same 2,394 bytes for accounts 0 and 1 of the test mnemonic at `b = 16`, sweep
   threshold 64.
 - `ci/ethstaker-from-json.py` gives the same `validators.json` and `network.json` to that implementation. It gets the
   same key index for every BLS public key and the same calldata, with and without `index`. A test in

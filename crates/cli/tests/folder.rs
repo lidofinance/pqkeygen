@@ -76,7 +76,7 @@ impl Dir {
             Command::new(std::env::var("PQKEYGEN_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pqkeygen").into()));
         c.args([cmd, "--network-file"])
             .arg(network_file(&self.0))
-            .args(["--b", "10", "--pruned"])
+            .args(["--b", "16", "--pruned"])
             .args(["--no-passphrase", "--allow-network", "--i-accept-single-pass", "--mnemonic-file"])
             .arg(self.secret(&format!("mnemonic-{run}.txt"), mnemonic))
             .arg("--out")
@@ -94,7 +94,15 @@ impl Dir {
 
     fn generate_from(&self, accounts: &str, mnemonic: &str) -> Command {
         let mut c = self.command("generate", mnemonic);
-        c.args(["--validators", accounts]);
+        c.args(["--validators", accounts, "--no-keystore"]);
+        c
+    }
+
+    /// `generate` with keystores.
+    fn generate_all(&self, accounts: &str) -> Command {
+        let mut c = self.command("generate", MNEMONIC);
+        c.args(["--validators", accounts, "--kdf", "pbkdf2", "--keystore-password-file"]);
+        c.arg(self.secret("password.txt", "a public test password"));
         c
     }
 
@@ -162,7 +170,9 @@ impl Dir {
         for k in &m.keys {
             output::check_caches(&self.out(), k).unwrap();
             let n = k.names();
-            want.extend([n.vrfcache(), n.xmsscache(), n.signing_protection()].map(|f| format!("{KEYS_DIR}/{f}")));
+            let [xmss, vrf] = n.caches();
+            let keystore = k.keystore.clone().into_iter();
+            want.extend(keystore.chain([xmss, vrf, n.signing_protection()]).map(|f| format!("{KEYS_DIR}/{f}")));
             assert_eq!(k.signing_protection, Some(n.signing_protection()));
             let h = protection::read(&self.keys().join(n.signing_protection()), &gvr()).unwrap().unwrap();
             assert_eq!(h.pubkeys(), [pubkey(k)]);
@@ -243,12 +253,12 @@ fn a_kill_at_any_step_then_resume() {
             let what = format!("killed at {step:?}, key {}", u32::from(second));
             let d = Dir::new(&format!("kill-{}-{second}", step.replace(' ', "-")));
             if second {
-                ok(&mut d.generate("0"));
+                ok(&mut d.generate_all("0"));
                 d.use_leaf(0, 7);
                 next_second();
             }
             let first = second.then(|| (d.entry(0).unwrap(), std::fs::read(d.history_file(0)).unwrap()));
-            let o = run(d.generate("0..2").env("PQKEYGEN_ALLOW_TEST_SEEDS", "1").env("PQKEYGEN_KILL_AT", step));
+            let o = run(d.generate_all("0..2").env("PQKEYGEN_ALLOW_TEST_SEEDS", "1").env("PQKEYGEN_KILL_AT", step));
             assert_eq!(o.status.signal(), Some(libc::SIGKILL), "{what}");
             let cut = u32::from(second);
             let time = std::fs::read(d.out().join("manifest.json.writing")).unwrap();
@@ -260,8 +270,9 @@ fn a_kill_at_any_step_then_resume() {
             }
 
             next_second();
-            ok(&mut d.generate("0..2"));
+            ok(&mut d.generate_all("0..2"));
             d.check(&[0, 1]);
+            assert!([0, 1].iter().all(|&a| d.entry(a).unwrap().keystore.is_some()), "{what}");
             assert_eq!(d.entry(cut).unwrap().time, time, "{what}: the cut key keeps its names");
             assert!(second || d.entry(1).unwrap().time > time, "{what}: a new key gets the time of the new run");
             if let Some((entry, history)) = first {
@@ -460,12 +471,14 @@ fn a_damaged_or_lost_manifest_stops_everything() {
         refuse_all("manifest.json is damaged");
     }
     // Of an older and of a newer version, whatever else is in it.
-    for v in [2, 4] {
-        let other = good.replacen("\"manifest_version\": 3", &format!("\"manifest_version\": {v}"), 1);
+    for (v, age) in [(3, "an old"), (5, "a newer")] {
+        let other = good.replacen("\"manifest_version\": 4", &format!("\"manifest_version\": {v}"), 1);
         assert_ne!(other, good);
         for text in [other.as_str(), &format!("{{\"manifest_version\": {v}, \"keys\": {{}}}}")] {
             std::fs::write(&file, text).unwrap();
-            refuse_all(&format!("manifest_version {v}, and this pqkeygen reads only 3"));
+            refuse_all(&format!(
+                "manifest_version {v}, and this pqkeygen reads only 4. These key files have {age} format"
+            ));
         }
     }
     std::fs::remove_file(&file).unwrap();
@@ -477,7 +490,7 @@ fn a_damaged_or_lost_manifest_stops_everything() {
     refuse_all("manifest.json is missing");
     // Alone, the key is built again, and it keeps its used leaves.
     for f in std::fs::read_dir(d.keys()).unwrap().map(|e| e.unwrap().path()) {
-        if f.to_str().unwrap().contains("_0_1-") {
+        if f.to_str().unwrap().contains("_0_1_0-") {
             std::fs::remove_file(f).unwrap();
         }
     }
@@ -497,7 +510,7 @@ fn a_damaged_or_lost_manifest_stops_everything() {
     refused(&d, &mut d.generate("1"), "manifest.json does not list this key");
     refused(&d, d.register(1).arg("--no-history"), "manifest.json does not list this key");
     // A file the manifest lists is gone.
-    let vrf = d.keys().join(d.entry(0).unwrap().names().vrfcache());
+    let vrf = d.keys().join(d.entry(0).unwrap().names().caches()[1].clone());
     std::fs::remove_file(&vrf).unwrap();
     refused(&d, &mut d.generate("0"), "but the file is missing");
     ok(d.generate("0").arg("--force"));
@@ -667,12 +680,135 @@ fn options_that_ask_for_another_key() {
     };
     let mut larger = with(&|a| {
         let i = a.iter().position(|a| a == "--b").unwrap();
-        a[i + 1] = "11".into();
+        a[i + 1] = "17".into();
     });
-    refused(&d, &mut larger, "gives another key than the one in the manifest");
+    refused(&d, &mut larger, "already has a key of height 16 for this index, and this run is for height 17");
     let file = d.secret("passphrase.txt", "TREZOR");
     let mut both = with(&|a| a.extend(["--passphrase-file".into(), file.clone().into()]));
     refused(&d, &mut both, "--passphrase-file and --no-passphrase contradict each other");
+}
+
+/// ERC-8519 forbids one leanXMSS seed for two heights. The folder knows the height from the manifest, from a used-leaf file
+/// that waits for its key, and from a registration. Nothing is built, signed or written.
+#[test]
+fn one_index_has_one_height() {
+    let at_17 = |c: Command| {
+        let args: Vec<_> = c.get_args().map(|a| if a == "16" { "17".into() } else { a.to_owned() }).collect();
+        let mut new = Command::new(c.get_program());
+        new.args(args).stdin(Stdio::null());
+        new
+    };
+    let why = "already has a key of height 16 for this index, and this run is for height 17";
+    let refuse_all = |d: &Dir| {
+        let before = files_under(&d.out());
+        for c in [
+            at_17(d.generate("0")),
+            at_17(d.generate("0..2")),
+            {
+                let mut c = at_17(d.generate("0"));
+                c.arg("--force");
+                c
+            },
+            {
+                let mut c = at_17(d.register(0));
+                c.args(["--no-history", "--accept-changes"]);
+                c
+            },
+        ] {
+            let mut c = c;
+            let o = run(&mut c);
+            let log = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success() && log.contains(why), "{log}");
+            assert!(!log.contains("building b=") && !log.contains("rebuilding b="), "{log}");
+            assert_eq!(files_under(&d.out()), before);
+        }
+    };
+    let d = Dir::new("height-manifest");
+    ok(&mut d.generate("0"));
+    refuse_all(&d);
+    // The manifest alone, without the used-leaf file.
+    let file = d.out().join("manifest.json");
+    let (good, history) = (std::fs::read(&file).unwrap(), d.history_file(0));
+    let mut m = output::Manifest::from_json(&good).unwrap();
+    m.keys[0].signing_protection = None;
+    std::fs::write(&file, m.to_json()).unwrap();
+    let bytes = std::fs::read(&history).unwrap();
+    std::fs::remove_file(&history).unwrap();
+    refuse_all(&d);
+    std::fs::write(&history, bytes).unwrap();
+    std::fs::write(&file, good).unwrap();
+    // Another index is free.
+    ok(&mut at_17(d.generate("1")));
+    d.check(&[0, 1]);
+    // A used-leaf file and a registration, and no key.
+    let d = Dir::new("height-registered");
+    ok(d.register(0).arg("--no-history"));
+    refuse_all(&d);
+    // The used-leaf file alone.
+    let registrations = d.out().join("pq_registrations");
+    let away = d.0.join("away");
+    std::fs::rename(&registrations, &away).unwrap();
+    refuse_all(&d);
+    // The registration alone.
+    std::fs::rename(&away, &registrations).unwrap();
+    std::fs::remove_dir_all(d.keys()).unwrap();
+    refuse_all(&d);
+}
+
+/// The file of `--signing-protection` lists the key of this index with height 17. Nothing is built, signed or written, from
+/// the mnemonic and from the keystore.
+#[test]
+fn a_given_file_with_another_height() {
+    let d = Dir::new("height-given");
+    ok(&mut d.generate_all("0..2"));
+    let seed = pqkeygen_core::derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
+    let p = output::public_param(&seed[..], &path(1), 17).unwrap();
+    let mut export = Interchange::new(gvr());
+    export.record(&[&p[..], &[7; 20]].concat().try_into().unwrap(), 5);
+    let file = d.0.join("signer.json");
+    protection::write(&file, &export).unwrap();
+    let has = format!("{}: {} already has a key of height 17 for this index, and", path(1), file.display());
+    let given = |mut c: Command| {
+        c.arg("--no-history").arg("--signing-protection").arg(&file);
+        c
+    };
+    let before = std::fs::read(&file).unwrap();
+
+    let why = format!(
+        "{has} this run is for height 16. One index must not have keys of two heights. Use --b 17, or another index. \
+         Nothing was changed or signed"
+    );
+    let log = refused(&d, &mut given(d.register(1)), &why);
+    assert!(!log.contains("rebuilding b="), "{log}");
+
+    // Both keys sign, and the second one is the one of the file. The first one does not sign either.
+    let list = serde_json::json!([{ "pubkey": bls(0), "index": 0 }, { "pubkey": bls(1), "index": 1 }]);
+    let mut c = Command::new(std::env::var("PQKEYGEN_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pqkeygen").into()));
+    c.args(["register", "--allow-network", "--yes", "--not-in-signer", "--registration-contract", "hegota-devnet-1"]);
+    c.arg("--network-file").arg(network_file(&d.0)).arg("--from-json").arg(list_file(&d.0, list));
+    c.arg("--out").arg(d.out()).arg("--keystore-password-file").arg(d.0.join("password.txt")).stdin(Stdio::null());
+    let why = format!(
+        "{has} the key here has height 16. One index must not have keys of two heights. Make a key with another index for \
+         this validator. Nothing was signed"
+    );
+    refused(&d, &mut given(c), &why);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    // Another index is free.
+    ok(&mut given(d.register(0)));
+}
+
+/// Every file under `dir` but the lock files, with its content.
+fn files_under(dir: &std::path::Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut v = BTreeMap::new();
+    for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if p.is_dir() {
+            v.extend(files_under(&p));
+        } else if p.extension().is_none_or(|x| x != "lock") {
+            v.insert(p.clone(), std::fs::read(&p).unwrap());
+        }
+    }
+    v
 }
 
 /// The limits that hold before a key signs.
@@ -708,6 +844,8 @@ fn a_link_as_the_given_file() {
     std::fs::copy(d.history_file(1), &export).unwrap();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&export, &link).unwrap();
+    // Key 0 has no keystore. Its registration would have to be checked with a build, and is not the point here.
+    std::fs::remove_dir_all(d.out().join("pq_registrations")).unwrap();
     ok(d.register(1).arg("--signing-protection").arg(&link));
     let pk = pubkey(&d.entry(1).unwrap());
     assert_eq!(protection::read(&export, &gvr()).unwrap().unwrap().history(&pk), d.history(1));
@@ -734,10 +872,13 @@ fn force_after_a_registration_keeps_the_leaf() {
     assert_eq!(d.registrations()[0].to_json(), before[0].to_json());
     // Another height gives another key: refused before it is built.
     let c = d.generate("0");
-    let args: Vec<_> = c.get_args().map(|a| if a == "10" { "11".into() } else { a.to_owned() }).collect();
+    let args: Vec<_> = c.get_args().map(|a| if a == "16" { "17".into() } else { a.to_owned() }).collect();
     let mut higher = Command::new(c.get_program());
-    let log =
-        refused(&d, higher.args(args).arg("--force").stdin(Stdio::null()), "this run gives another key than the one");
+    let log = refused(
+        &d,
+        higher.args(args).arg("--force").stdin(Stdio::null()),
+        "already has a key of height 16 for this index",
+    );
     assert!(!log.contains("building b="), "{log}");
 }
 

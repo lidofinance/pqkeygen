@@ -20,7 +20,8 @@ fuzz_target!(|data: &[u8]| {
     let entries = if f.is_deposit_file() { doc.items() } else { doc.all("data").next().expect("data").items() };
     assert_eq!(entries.len(), f.count());
     let one = |e: &Json| {
-        assert_eq!(e.all("consolidation_target").count(), 0);
+        // A deposit file has no such key. There it is ignored, like every other key that a deposit file does not have.
+        assert!(f.is_deposit_file() || e.all("consolidation_target").count() == 0);
         let [k] = e.all("pubkey").collect::<Vec<_>>()[..] else { panic!("one pubkey") };
         hex::decode_array::<48>(k.str().expect("a text")).expect("48 bytes")
     };

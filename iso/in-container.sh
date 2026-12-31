@@ -7,8 +7,10 @@ t0=$(date +%s)
 
 # The base image has no CA certificates; the host's bundle is only used to fetch the pinned ca-certificates.
 echo 'Acquire::https::CaInfo "/run/host-ca.crt";' > /etc/apt/apt.conf.d/99host-ca
-apt-get update -qq --snapshot "$SNAPSHOT"
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --snapshot "$SNAPSHOT" \
+# Without this, apt-get update succeeds when lists are missing.
+echo 'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/80error-mode
+bash /src/iso/retry.sh apt-get update -qq --snapshot "$SNAPSHOT"
+DEBIAN_FRONTEND=noninteractive bash /src/iso/retry.sh apt-get install -y -qq --no-install-recommends --snapshot "$SNAPSHOT" \
     ca-certificates mkosi apt dpkg ubuntu-keyring xorriso mtools dosfstools cpio zstd grub-pc-bin grub-common \
     sbsigntool python3 systemd >/tmp/apt.log
 rm /etc/apt/apt.conf.d/99host-ca
@@ -16,7 +18,7 @@ rm /etc/apt/apt.conf.d/99host-ca
 # The signed EFI binaries, from the same snapshot.
 rm -rf /build/*
 mkdir -p /build/debs /build/efi
-(cd /build/debs && apt-get download -qq --snapshot "$SNAPSHOT" shim-signed grub-efi-amd64-signed)
+(cd /build/debs && bash /src/iso/retry.sh apt-get download -qq --snapshot "$SNAPSHOT" shim-signed grub-efi-amd64-signed)
 for d in /build/debs/*.deb; do dpkg-deb -x "$d" /build/efi; done
 ls /build/debs
 
@@ -46,7 +48,7 @@ if [ "$VARIANT" = nvidia ]; then
            --package="nvidia-firmware-$nv-595.112.07" --package=libstdc++6)
     mkdir -p /build/bintree/var/cache/pqkeygen-debs
     (cd /build/bintree/var/cache/pqkeygen-debs &&
-        apt-get download -qq --snapshot "$SNAPSHOT" "linux-modules-nvidia-$nv-open-7.0.0-48-generic")
+        bash /src/iso/retry.sh apt-get download -qq --snapshot "$SNAPSHOT" "linux-modules-nvidia-$nv-open-7.0.0-48-generic")
     mkdir -p /build/bintree/etc/modules-load.d
     printf '# The CUDA driver needs both; the udev rule of nvidia-kernel-common makes the device nodes.\nnvidia\nnvidia_uvm\n' \
         > /build/bintree/etc/modules-load.d/nvidia.conf
@@ -62,7 +64,7 @@ fi
 cp -R --no-preserve=mode,ownership /src/iso /build/iso
 chmod 0755 /build/iso/*.sh /build/iso/*.chroot
 cd /build/iso
-mkosi --snapshot "$SNAPSHOT" --source-date-epoch "$SOURCE_DATE_EPOCH" --extra-tree /build/bintree \
+bash /src/iso/retry.sh mkosi --snapshot "$SNAPSHOT" --source-date-epoch "$SOURCE_DATE_EPOCH" --extra-tree /build/bintree \
     --image-id "pqkeygen-$VARIANT" "${extra[@]}" --output-dir /build/output --force build
 t1=$(date +%s)
 
@@ -92,7 +94,7 @@ python3 /src/iso/notices.py "$VARIANT" "/build/output/$name.manifest" "$root" /b
 if [ "$VARIANT" = nvidia ]; then
     mkdir /build/nvdebs /build/nvfiles
     (cd /build/nvdebs && grep -o '^[^ ]*nvidia[^ ]* [^ ]*' /build/sources | tr ' ' = |
-        xargs apt-get download -qq --snapshot "$SNAPSHOT")
+        xargs bash /src/iso/retry.sh apt-get download -qq --snapshot "$SNAPSHOT")
     for d in /build/nvdebs/*.deb; do dpkg-deb -x "$d" /build/nvfiles; done
     bash /src/iso/check-unmodified.sh /build/nvfiles "$root"
 fi

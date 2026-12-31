@@ -12,7 +12,7 @@
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Instant;
 
-use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
+use lean_xmss::LeanXmssPublicKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeySpec};
 use pqkeygen_core::keystore::Keystore;
@@ -20,8 +20,9 @@ use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, Found, KeyEntry, Names};
 use pqkeygen_core::protection::{self, Interchange};
 use pqkeygen_core::register::{self, Eip8483, Entry, Registration, Request};
+use pqkeygen_core::signer::SigningKey;
 use pqkeygen_core::validators::{self, DEPOSIT_WARNING, File, Link, List};
-use pqkeygen_core::{ckpt, hex};
+use pqkeygen_core::{cache, ckpt, hex};
 use zeroize::Zeroizing;
 
 use super::{
@@ -62,7 +63,8 @@ register options:
                              there). Required if a key is already in a signer: export the signer's file.
   --no-history               a key with no EIP-8559 file has never signed: go on without asking (needed when stdin
                              is not a terminal and a file is missing)
-  --keystore-password-file F keystore password from a file (keystore mode, the default)
+  --keystore-password-file F keystore password from a file. --from-mnemonic needs it too if a key has signed before
+                             and has a keystore: the keystore says which VRF root is right.
   --from-mnemonic            rebuild each key from the mnemonic instead of reading its keystore, with the generate
                              options --mnemonic-file, --mnemonic-language, --passphrase-file, --no-passphrase, --b,
                              --pruned, --backend, --threads, --vrf, --passes, --i-accept-single-pass,
@@ -74,7 +76,8 @@ register options:
 pub const REG_DIR: &str = "pq_registrations";
 /// The station's run record.
 pub const RUN_RECORD: &str = "run-record.json";
-pub const RUN_RECORD_VERSION: u32 = 2;
+/// 3: the keys have the paths of ethereum/ERCs PR 2454. The mnemonic gives a run of version 2 other keys now.
+pub const RUN_RECORD_VERSION: u32 = 3;
 const REG_FILE: &str = "pq_registration_data-";
 
 /// The network, with the contract that `--registration-contract` names for one from a file.
@@ -144,17 +147,41 @@ pub fn file_name(time: u64) -> String {
 }
 
 impl Old {
+    /// The name of every registration file in `root/pq_registrations`, and whether an older pqkeygen wrote it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn by_age(root: &FsPath) -> Result<Vec<(String, bool)>, String> {
+        let dir = root.join(REG_DIR);
+        let mut files = Vec::new();
+        for name in Self::names(&dir)? {
+            let bytes = output::read_untrusted(&dir.join(&name), register::MAX_FILE).map_err(|e| e.to_string())?;
+            files.push((name, register::is_older_file(&bytes)));
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// The registration files in `dir`, which may be missing. Temporary files of a cut run do not end in .json.
+    fn names(dir: &FsPath) -> Result<Vec<String>, String> {
+        let text = |e: std::io::Error| format!("{}: {e}", dir.display());
+        let entries = match std::fs::read_dir(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            r => r.map_err(text)?,
+        };
+        let mut names = Vec::new();
+        for e in entries {
+            let name = e.map_err(text)?.file_name().to_string_lossy().into_owned();
+            if name.starts_with(REG_FILE) && name.ends_with(".json") {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Reads `root/pq_registrations`. A file that does not parse stops the tool: it could hold leaves that were used.
     pub fn read(root: &FsPath) -> Result<Self, String> {
         let dir = root.join(REG_DIR);
-        let entries = match std::fs::read_dir(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            r => r.map_err(|e| format!("{}: {e}", dir.display()))?,
-        };
         let mut files = Vec::new();
-        for e in entries {
-            let name = e.map_err(|e| format!("{}: {e}", dir.display()))?.file_name().to_string_lossy().into_owned();
-            // Temporary files of a cut run do not end in .json.
+        for name in Self::names(&dir)? {
             let Some(rest) = name.strip_prefix(REG_FILE).and_then(|n| n.strip_suffix(".json")) else { continue };
             let shown = pqkeygen_core::json::printable(&name, 80);
             let bad = |why: String| {
@@ -177,6 +204,12 @@ impl Old {
 
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.files.iter().flat_map(|f| &f.entries)
+    }
+
+    /// The leanXMSS public keys that the files have for the index of `path`.
+    pub fn pubkeys(&self, path: &Path) -> Vec<[u8; 40]> {
+        let index = |e: &&Entry| (e.registration.request.chain_id, e.index) == (path.chain_id, path.account);
+        self.entries().filter(index).map(|e| e.registration.xmss_pubkey).collect()
     }
 
     /// The newest registration of every validator for the job's chain and contract. Those that `links` does not name go
@@ -259,7 +292,8 @@ pub struct Planned {
     pub link: Link,
     /// The registration whose proof is used again. `None`: the key signs.
     pub old: Option<Entry>,
-    /// The manifest does not list the key of `old`, so it is built again to check `old`.
+    /// No keystore can prove the VRF root of `old`: the manifest does not list its key, or it was made without a keystore.
+    /// So the key is built again to check `old`.
     pub rebuild: bool,
     /// How this differs from an older registration or list, for the operator.
     pub changes: Vec<String>,
@@ -335,7 +369,7 @@ pub fn plan(job: &Job, old: &Old, list: &List, before: Option<&List>, is_key: &I
             ));
             p.old = Some(own);
         }
-        p.rebuild = p.old.is_some() && manifest.get(&path).is_none();
+        p.rebuild = p.old.is_some() && manifest.get(&path).is_none_or(|k| k.keystore.is_none());
         for e in current.iter().filter(|e| e.registration.request.bls_pubkey == link.bls_pubkey) {
             if e.index != link.index {
                 p.changes.push(format!("the key of this validator was index {}, now {}", e.index, link.index));
@@ -416,8 +450,9 @@ pub fn lines(p: &Planned, pubkey: Option<&str>) -> String {
 enum Source {
     /// ERC-8519 keystore and caches in the output directory.
     Keystore { password_file: Option<String> },
-    /// Rebuilt from the mnemonic.
+    /// Rebuilt from the mnemonic. The password is for the keystores of keys that have signed before.
     Mnemonic {
+        password_file: Option<String>,
         mnemonic_file: Option<String>,
         language: Option<MnemonicLanguage>,
         passphrase_file: Option<String>,
@@ -430,7 +465,7 @@ enum Source {
 
 /// A loaded key: the signing key and its VRF root.
 pub struct Loaded {
-    sk: LeanXmssExpandedSecretKey,
+    sk: SigningKey,
     vrf_root: [u8; 40],
 }
 
@@ -438,30 +473,53 @@ fn decode40(s: &str, what: &str) -> Result<[u8; 40], String> {
     hex::decode_array(s).ok_or_else(|| format!("{what} {s:?} is not 40 bytes of hex"))
 }
 
-fn load(out: &FsPath, e: &KeyEntry, seeds: &KeySeeds, pubkey: &[u8; 40]) -> Result<Loaded, String> {
-    let (sk, _) = output::load_key(out, e, seeds, pubkey).map_err(|e| e.to_string())?;
-    Ok(Loaded { sk, vrf_root: decode40(&e.vrf_root, "manifest vrf_root")? })
+/// The way out if a keystore file is gone, for a key folder on a computer.
+const MAKE_AGAIN: &str = "Put it back, or make it again with generate --force";
+
+/// Loads a key under the manifest's public key and VRF root, which the caller has checked.
+fn load(out: &FsPath, e: &KeyEntry, seeds: &KeySeeds) -> Result<Loaded, String> {
+    let vrf_root = decode40(&e.vrf_root, "manifest vrf_root")?;
+    let (sk, _) = output::load_key(out, e, seeds, &decode40(&e.pubkey, "manifest pubkey")?, &vrf_root)
+        .map_err(|e| e.to_string())?;
+    Ok(Loaded { sk, vrf_root })
 }
 
-/// The keystore-mode key of `path` from `out`: the account seed under the password, the public key from the
-/// keystore (its checksum covers it), and the caches.
-pub fn load_keystore(out: &FsPath, path: &Path, password: &str) -> Result<Loaded, String> {
+/// The keystore-mode key of `path` from `out`, with its caches. `if_gone` is as in [`open_keystore`].
+pub fn load_keystore(out: &FsPath, path: &Path, password: &str, if_gone: &str) -> Result<Loaded, String> {
+    let (e, seeds) = open_keystore(out, path, password, if_gone)?;
+    load(out, &e, &seeds)
+}
+
+/// Opens the keystore of `path` in `out`. The manifest must have the keystore's public key, VRF root and heights, which the
+/// checksum covers. ERC-8519 wants both checks before a registration is written.
+/// `if_gone` says what to do if the keystore file is missing.
+pub fn open_keystore(out: &FsPath, path: &Path, password: &str, if_gone: &str) -> Result<(KeyEntry, KeySeeds), String> {
     let e = output::done(out, path).map_err(|e| e.to_string())?.ok_or_else(|| {
         format!("{path}: {} does not list this key. Without a keystore, use --from-mnemonic", output::MANIFEST)
     })?;
     let name = e.keystore.as_ref().ok_or_else(|| format!("{path}: the key has no keystore. Use --from-mnemonic"))?;
     let file = out.join(output::KEYS_DIR).join(name);
-    let json = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let json = std::fs::read_to_string(&file).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("{path}: the keystore {} is missing. {if_gone}. Nothing was signed", file.display())
+        }
+        _ => format!("{}: {e}", file.display()),
+    })?;
     let ks = Keystore::from_json(&json).map_err(|e| format!("{}: {e}", file.display()))?;
     if ks.path != path.to_string() {
         return Err(format!("{}: path {}, expected {path}", file.display(), ks.path));
     }
-    let pubkey = decode40(&ks.pubkey, "keystore pubkey")?;
-    if decode40(&e.pubkey, "manifest pubkey")? != pubkey {
+    let seeds = ks.seeds(password, path.chain_id, path.role).map_err(|e| format!("{}: {e}", file.display()))?;
+    if ks.pubkey != e.pubkey {
         return Err(format!("{}: the manifest's public key is not the keystore's", file.display()));
     }
-    let account_seed = ks.decrypt(password).map_err(|e| format!("{}: {e}", file.display()))?;
-    load(out, &e, &KeySeeds::from_account_seed(&account_seed), &pubkey)
+    if ks.vrf_root.as_ref() != Some(&e.vrf_root) {
+        return Err(format!("{}: the manifest's VRF root is not the keystore's. Nothing was signed", file.display()));
+    }
+    if !e.has_heights_of(&ks) {
+        return Err(format!("{}: the manifest's key height is not the keystore's. Nothing was signed", file.display()));
+    }
+    Ok((e, seeds))
 }
 
 /// Finds the validator's EIP-8559 files: the one to read and to update, and the key's own if that is another. The key's
@@ -587,6 +645,72 @@ fn remember(job: &Job, pubkey: &[u8; 40], p: &Planned) -> Result<(), String> {
     with_history(job, &p.path, pubkey, &p.leaves, |used, store| store(used)).map(|_| ())
 }
 
+/// The keys whose registrations go into the new file without a new signature and without a rebuild. Their VRF roots come
+/// from the manifest, so [`open_keystore`] has to check them first. Fails if one of them has no keystore for that.
+fn not_signing(job: &Job, old: &Old, plan: &[Planned]) -> Result<Vec<Path>, String> {
+    let manifest = output::read_manifest(job.out).map_err(|e| e.to_string())?;
+    let links: Vec<Link> = plan.iter().map(|p| p.link).collect();
+    let mut paths: Vec<Path> = plan.iter().filter(|p| p.old.is_some() && !p.rebuild).map(|p| p.path).collect();
+    for e in old.current(job, &links)?.iter().filter(|e| !names(&links, e)) {
+        let path = Path::validator(job.network.chain_id, e.index).map_err(|e| e.to_string())?;
+        if manifest.get(&path).is_none_or(|k| k.keystore.is_none()) {
+            return Err(format!(
+                "{path}: this key has signed before and has no keystore that proves its VRF root. Put its validator in \
+                 the list too, and use --from-mnemonic: the key is then built again to check it. Nothing was signed"
+            ));
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// The height and the seeds of the key of a path.
+type KeyOf<'a> = dyn Fn(&Path) -> Result<(u32, KeySeeds), String> + 'a;
+
+/// Fails if the file of `--signing-protection` or an export lists a key of one of `paths` with another height. `key` gives
+/// the height and the seeds of a path, and `error` the text. It runs before the first key signs.
+pub fn one_height_in_exports<'a>(
+    job: &Job,
+    paths: impl Iterator<Item = &'a Path>,
+    key: &KeyOf,
+    error: &dyn Fn(&Path, &str, u32, u32) -> output::Error,
+) -> Result<(), String> {
+    let text = |e: output::Error| e.to_string();
+    let mut files: Vec<(String, Vec<[u8; 40]>)> = job.exports.iter().map(|(n, e)| (n.clone(), e.pubkeys())).collect();
+    if let Some(f) = job.given_file
+        && let Some(h) = protection::read(f, &job.network.genesis_validators_root).map_err(|e| e.to_string())?
+    {
+        files.push((f.display().to_string(), h.pubkeys()));
+    }
+    // The keys of the directory are no news. Without others, no keystore has to be opened.
+    let own: std::collections::BTreeSet<String> =
+        output::read_manifest(job.out).map_err(text)?.keys.into_iter().map(|k| k.pubkey).collect();
+    files.iter_mut().for_each(|(_, keys)| keys.retain(|k| !own.contains(&hex::encode(k))));
+    files.retain(|(_, keys)| !keys.is_empty());
+    if files.is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let (b, seeds) = key(path)?;
+        for (name, keys) in &files {
+            if let Some(h) = output::other_height(&seeds.xmss, b, keys) {
+                return Err(text(error(path, name, h, b)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`one_height_in_exports`] for the keys that sign now, from their keystores.
+pub fn one_height_to_sign(job: &Job, plan: &[Planned], password: &str, if_gone: &str) -> Result<(), String> {
+    let paths = plan.iter().filter(|p| p.old.is_none()).map(|p| &p.path);
+    let key = |path: &Path| open_keystore(job.out, path, password, if_gone).map(|(e, seeds)| (e.b, seeds));
+    one_height_in_exports(job, paths, &key, &|path, name, h, b| {
+        let fix = "Make a key with another index for this validator. Nothing was signed";
+        output::two_heights(path, name, h, &format!("the key here has height {b}"), fix)
+    })
+}
+
 /// The result of [`carry_out`].
 pub struct Done {
     /// The file with every registration of the directory for this contract.
@@ -595,16 +719,21 @@ pub struct Done {
     pub sha256: String,
 }
 
-/// Signs what the plan says and writes the registration file after every key. `guard` runs before each key and stops the
-/// run if the disk is gone.
+/// Signs what the plan says and writes the registration file after every key. `check` opens the keystore of a key that
+/// does not sign, before the first key signs. `guard` runs before each key and stops the run if the disk is gone.
 pub fn carry_out(
     job: &Job,
     old: &Old,
     plan: &[Planned],
     load: &mut dyn FnMut(&Path) -> Result<Loaded, String>,
+    check: &dyn Fn(&Path) -> Result<(), String>,
     guard: &dyn Fn() -> Result<(), String>,
     say: &dyn Fn(&str),
 ) -> Result<Done, String> {
+    for path in not_signing(job, old, plan)? {
+        guard()?;
+        check(&path)?;
+    }
     let dir = job.out.join(REG_DIR);
     ckpt::create_private_dir(&dir).map_err(|e| e.to_string())?;
     let mut entries = old.current(job, &plan.iter().map(|p| p.link).collect::<Vec<_>>())?;
@@ -769,10 +898,12 @@ pub fn run(mut args: Args) -> Result<(), String> {
         eprintln!("{DEPOSIT_WARNING}\n");
     }
 
+    let password_file = args.value("--keystore-password-file")?;
     let source = if args.flag("--from-mnemonic") {
         let b = b_arg(&mut args)?;
         let (passphrase_file, no_passphrase) = passphrase_args(&mut args)?;
         Source::Mnemonic {
+            password_file,
             mnemonic_file: args.value("--mnemonic-file")?,
             language: args
                 .value("--mnemonic-language")?
@@ -798,7 +929,7 @@ pub fn run(mut args: Args) -> Result<(), String> {
             bundle,
         }
     } else {
-        Source::Keystore { password_file: args.value("--keystore-password-file")? }
+        Source::Keystore { password_file }
     };
     // A rebuild takes generate's build options, which also run the offline check.
     let (out, build) = match &source {
@@ -846,8 +977,7 @@ fn say_builds(c: &mut super::Common, source: &Source, plan: &[Planned]) -> Resul
     eprintln!("\nKeys to build  {builds}, about {} each, {} in all (rough)", hms(one), hms(one * builds as f64));
     if check > 0 {
         eprintln!(
-            "{check} of them signed before. {} does not list them. The build checks their old\nregistrations.",
-            output::MANIFEST
+            "{check} of them signed before and have no keystore in this folder. The build checks their old\nregistrations."
         );
     }
     Ok(())
@@ -914,7 +1044,19 @@ fn sign_all(
         }
     };
     let old = Old::read(out)?;
+    if let (Source::Mnemonic { b, .. }, Some(seed)) = (&source, &seed) {
+        for path in &paths {
+            output::one_height(out, path, &seed[..], *b, &old.pubkeys(path)).map_err(text)?;
+        }
+        let key = |path: &Path| output::key_seeds(&seed[..], path).map(|s| (*b, s)).map_err(text);
+        one_height_in_exports(job, paths.iter(), &key, &|path, name, h, b| {
+            output::use_other_b(path, FsPath::new(name), h, b)
+        })?;
+    }
     let plan = plan(job, &old, list, None, &is_key)?;
+    if let (Source::Keystore { .. }, Some(p)) = (&source, plan.iter().find(|p| p.rebuild)) {
+        return Err(format!("{}: the key has no keystore. Use --from-mnemonic. Nothing was signed", p.path));
+    }
 
     eprintln!("{}\n{}\n", target(job.network, job.eip8483), list.summary());
     for p in &plan {
@@ -923,6 +1065,10 @@ fn sign_all(
     let kept = kept(job, &old, list)?;
     for (_, line) in &kept {
         eprintln!("{line}");
+    }
+    let trial = plan.iter().filter_map(|p| manifest.get(&p.path)).find(|k| k.pruned);
+    if let (Source::Keystore { .. }, Some(k)) = (&source, trial) {
+        eprintln!("\n{}", super::trial_warning(k.b));
     }
     if let Some(c) = build.as_mut() {
         say_builds(c, &source, &plan)?;
@@ -978,24 +1124,33 @@ fn sign_all(
     confirm_missing_history(&missing, answers.no_history)?;
 
     let password = match &source {
-        Source::Keystore { password_file } if !to_sign.is_empty() => {
+        Source::Keystore { password_file } | Source::Mnemonic { password_file, .. }
+            if !not_signing(job, &old, &plan)?.is_empty()
+                || (!to_sign.is_empty() && matches!(source, Source::Keystore { .. })) =>
+        {
+            if password_file.is_none() && !sys::stdin_is_tty() {
+                return Err("stdin is not a terminal: pass --keystore-password-file. Nothing was signed".into());
+            }
             Some(secret(password_file.clone(), "keystore password: ", false)?)
         }
         _ => None,
     };
+    if let (Source::Keystore { .. }, Some(password)) = (&source, &password) {
+        one_height_to_sign(job, &plan, password, MAKE_AGAIN)?;
+    }
     if let Some(c) = build.as_mut() {
         c.open_ckpt_key()?;
     }
     let mut load_key = |path: &Path| -> Result<Loaded, String> {
         match &source {
-            Source::Keystore { .. } => load_keystore(out, path, password.as_ref().expect("asked above")),
+            Source::Keystore { .. } => load_keystore(out, path, password.as_ref().expect("asked above"), MAKE_AGAIN),
             Source::TestSeed { xmss, vrf, bundle } => {
                 let seeds = KeySeeds { xmss: xmss.clone(), vrf: vrf.clone() };
                 let m = output::read_manifest(bundle).map_err(text)?;
                 let [e] = m.keys.as_slice() else {
                     return Err(format!("{}: {} keys, want one", bundle.display(), m.keys.len()));
                 };
-                load(bundle, e, &seeds, &decode40(&e.pubkey, "manifest pubkey")?)
+                load(bundle, e, &seeds)
             }
             Source::Mnemonic { b, .. } => {
                 let c = build.as_mut().expect("built for --from-mnemonic");
@@ -1006,8 +1161,12 @@ fn sign_all(
             }
         }
     };
+    let check = |path: &Path| match &source {
+        Source::TestSeed { .. } => Ok(()),
+        _ => open_keystore(out, path, password.as_ref().expect("asked above"), MAKE_AGAIN).map(|_| ()),
+    };
     let say = |line: &str| eprintln!("{} {line}", elapsed(t0));
-    let done = carry_out(job, &old, &plan, &mut load_key, &|| Ok(()), &say)?;
+    let done = carry_out(job, &old, &plan, &mut load_key, &check, &|| Ok(()), &say)?;
     if let Some(c) = build.as_mut() {
         c.backend.wipe().map_err(|e| e.to_string())?;
     }
@@ -1056,11 +1215,9 @@ fn rebuild(
             m.pubkey
         ));
     }
-    let sk = LeanXmssExpandedSecretKey::from_cache_bytes(
-        &seeds.xmss,
-        &LeanXmssPublicKey::from_bytes(&key.pubkey),
-        &key.xmss_cache,
-    )
-    .ok_or_else(|| format!("{path}: VERIFICATION FAILED: the rebuilt cache does not load"))?;
+    let public = LeanXmssPublicKey::from_bytes(&key.pubkey);
+    let sk = cache::xmss_nodes(&key.xmss_cache, spec.b)
+        .and_then(|nodes| SigningKey::load(&seeds.xmss, spec.b, &public, nodes))
+        .ok_or_else(|| format!("{path}: VERIFICATION FAILED: the rebuilt cache does not load"))?;
     Ok(Loaded { sk, vrf_root: key.vrf_root })
 }

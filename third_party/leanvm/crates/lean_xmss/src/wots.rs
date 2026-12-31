@@ -135,7 +135,7 @@ pub(crate) fn wots_open(pp: &PublicParam, seed: &SecretKey, e: LeafIndex, x: &[u
 /// `Ots.sign`: the randomizer of the least admissible trial `R_0 + c` ([`least_trial`]), `R_0` the
 /// [`first_randomizer`], and the chain value each digit opens.
 #[cfg(feature = "std")]
-pub(crate) fn wots_sign(
+pub fn wots_sign(
     pp: &PublicParam,
     root: &Digest,
     seed: &SecretKey,

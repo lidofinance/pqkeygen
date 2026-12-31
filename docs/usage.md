@@ -129,6 +129,11 @@ Italian, Japanese, Korean, Portuguese and Spanish. It has 12, 15, 18, 21 or 24 w
 Error messages never show the words. A mnemonic that is in no list fails with a bad checksum, or with the position of
 the first word that is in no list matching the words before it.
 
+### Other versions
+
+The same mnemonic gives other keys than with 0.1.0-alpha.5 and older. [Keys from older
+versions](output.md#keys-from-010-alpha5-and-older) says what to keep.
+
 ### Word list
 
 The tool finds the word list itself. It checks the words and the checksum against all ten lists and prints the result:
@@ -150,13 +155,11 @@ records all of them joined with `|`, as in `chinese_simplified|chinese_tradition
 
 ## Options that change what comes out
 
-- `--b 32` is the default. It is the only key that ERC-8519 describes.
-- `--b B --pruned` builds a small trial key over leaf indices `0..2^B`, with the same number of VRF slots. `B` is 10 to
-  31. The tool warns that pruned keys may not be allowed on mainnet. It writes no keystore for them. An ERC-8519
-      keystore must hold the full key's public key.
+- `--b 32` is the default, a full key.
+- `--b B --pruned` builds a small [trial key](output.md#trial-keys) over leaf indices `0..2^B`, with the same number of
+  VRF slots. `B` is 16 to 31. Trial keys are for development networks only. The tool refuses them for mainnet.
 - `--no-keystore` writes no keystores. Use it on a machine that must not output secrets.
-- A full key's tree nodes go to the ERC-8519 `.treecache`, which other tools read. ERC-8519 describes full keys only.
-  Pruned keys have an `.xmsscache` in leanVM's own format.
+- Every key gets the two ERC-8519 caches, `.xmsscache` and `.vrfcache`, which other tools read.
 - `--force` builds finished keys again under their old names ([Reruns](output.md#reruns)).
 
 ### Where the VRF tree is built
