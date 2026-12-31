@@ -3097,6 +3097,7 @@ fn a_refused_index_is_not_resumed() {
     let text = run_on("1", &["", "p"]);
     assert!(text.contains("STOPPED: this mnemonic has already made the keys with index 3"), "{text}");
     assert!(text.contains(NOTHING_LEFT) && !text.contains(RESUME), "{text}");
+    assert!(rows_of_the_stop(&text) <= 25, "{text}");
     assert!(resume(&["", "p"]).contains("STOPPED: no station run on this stick"));
 
     // The run starts with sdz as the PUBLIC USB, which cannot know, and stops after the key 2.
@@ -3666,6 +3667,7 @@ fn a_used_index_leaves_the_other_ones() {
     std::fs::write(&half, "x").unwrap();
     let text = resume_with(&host, true, "1", &["", "p"]);
     assert!(text.contains(WITHOUT_USED) && !text.contains(NOTHING_LEFT), "{text}");
+    assert!(rows_of_the_stop(&text) <= 25, "{text}");
     assert!(half.exists());
     assert_eq!(State::load(&host.ks()).unwrap().unwrap().accounts, [2]);
     let text = resume_with(&host, true, "1", &["", "", "", ""]);
@@ -3780,7 +3782,7 @@ fn the_first_copy_is_not_marked_by_a_date() {
         date.iter().for_each(|t| redate(&later, *t));
         let was = before(&host);
         for answer in ["m", "n"] {
-            let more: &[&str] = if asks { &[answer, "", "p"] } else { &["", "p"] };
+            let more: &[&str] = if asks { &[answer, "", "p"] } else { &["", "", "p"] };
             let text = resume_with(&host, false, "1", more);
             assert!(text.contains("This mnemonic has made a key twice."), "{date:?}: {text}");
             assert_eq!(text.contains("second copy, type COPY"), asks, "{date:?}: {text}");
@@ -3810,7 +3812,7 @@ fn a_finished_key_does_not_keep_a_used_index_in_the_run() {
     let damaged = later.parent().unwrap().with_file_name("pqkeygen-damaged-1");
     std::fs::create_dir(&damaged).unwrap();
     let cases: [(&str, bool, bool, &[&str], &str); 6] = [
-        ("the date is later", false, false, &[], MADE_TWICE),
+        ("the date is later", false, false, &[""], MADE_TWICE),
         ("m", true, false, &["m"], MADE_TWICE),
         ("n", true, false, &["N"], MADE_TWICE),
         ("another word, then m", true, false, &["yes", "", "m"], MADE_TWICE),
@@ -3832,6 +3834,8 @@ fn a_finished_key_does_not_keep_a_used_index_in_the_run() {
         }
         let text = resume_with(&host, false, "1", &[answers, &["", "p"]].concat());
         assert!(text.contains(says) && !text.contains(RESUME), "{what}: {text}");
+        // After m there is no error above the text.
+        assert!(!text.contains("STOPPED: ") || rows_of_the_stop(&text) <= 25, "{text}");
         assert_eq!(accounts(&host), (vec![3, 5], vec![3, 5]), "{what}");
         let noted = read_manifest(&host.ks()).unwrap().second_copies().count();
         assert_eq!(noted, usize::from(what == "COPY"), "{what}");
@@ -3851,7 +3855,7 @@ fn every_finished_key_has_its_own_question() {
     let (host, later) = two_runs("own-question", &both, true, &both);
     redate(&later, 1_790_000_000);
     let text = resume_with(&host, false, "1", &["n", "COPY", "", "p"]);
-    assert!(text.contains("STOPPED: index 3 is finished on this KEYSTORE stick and in another run"), "{text}");
+    assert!(text.contains("STOPPED: it is not known which copy of index 3 is the first"), "{text}");
     assert!(text.contains("Noted on the KEYSTORE stick.") && text.contains(MADE_TWICE), "{text}");
     let noted = |host: &Fake| -> Vec<u32> {
         read_manifest(&host.ks()).unwrap().second_copies().map(|(k, _)| k.account).collect()
@@ -3862,17 +3866,18 @@ fn every_finished_key_has_its_own_question() {
     let end = m.keys[0].pubkey.len() - 4;
     m.keys[0].pubkey.replace_range(end.., "0000");
     std::fs::write(&later, m.to_json()).unwrap();
-    let text = resume_with(&host, false, "1", &["", "p"]);
+    let text = resume_with(&host, false, "1", &["", "", "p"]);
     assert!(text.contains("with another public key: one of the two was not built right"), "{text}");
+    assert!(text.contains("STOPPED: it is not known which copy of index 3 is") && !text.contains("Index 4,"), "{text}");
     // Its other copy has another height.
     let seed = pqkeygen_core::derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
     let p = output::public_param(&seed[..], &m.keys[0].key_path().unwrap(), 17).unwrap();
     m.keys[0].b = 17;
     m.keys[0].pubkey.replace_range(..40, &pqkeygen_core::hex::encode(&p));
     std::fs::write(&later, m.to_json()).unwrap();
-    let text = resume_with(&host, false, "1", &["", "p"]);
+    let text = resume_with(&host, false, "1", &["", "", "p"]);
     assert!(text.contains("with height 17 in place of 16: one index must not have keys of two heights"), "{text}");
-    assert!(text.contains("STOPPED: index 3 is finished") && !text.contains("Index 4,"), "{text}");
+    assert!(text.contains("STOPPED: it is not known which copy of index 3 is") && !text.contains("Index 4,"), "{text}");
     assert_eq!(noted(&host), [4]);
     done_with(host);
 }
@@ -3887,7 +3892,7 @@ fn a_note_on_the_other_stick_answers_the_question() {
     // Of a third run: that says nothing about this one.
     m.keys[0].second_copy_of = Some(OlderKey { folder: "pqkeygen-third-7".into(), time: 7 });
     std::fs::write(&later, m.to_json()).unwrap();
-    assert!(resume_with(&host, false, "1", &["", "p"]).contains(MADE_TWICE));
+    assert!(resume_with(&host, false, "1", &["", "", "p"]).contains(MADE_TWICE));
     m.keys[0].second_copy_of = Some(OlderKey { folder: "a copy of the folder".into(), time });
     std::fs::write(&later, m.to_json()).unwrap();
     let text = resume_with(&host, false, "1", &["", "", "", ""]);
@@ -3976,9 +3981,9 @@ fn a_registration_alone_shows_a_used_index() {
     let mut state = State::load(&host.ks()).unwrap().unwrap();
     state.finished = false;
     state.save(&host.ks()).unwrap();
-    let text = resume_with(&host, false, "1", &["", "p"]);
+    let text = resume_with(&host, false, "1", &["", "", "p"]);
     assert!(text.contains("made a key twice") && text.contains("only a registration, without a date"), "{text}");
-    assert!(text.contains("STOPPED: index 3 is finished on this KEYSTORE stick and in another run"), "{text}");
+    assert!(text.contains("STOPPED: it is not known which copy of index 3 is the first"), "{text}");
     // Another mnemonic has its own indices.
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
     *host.luks.lock().unwrap() = None;
@@ -3996,6 +4001,93 @@ fn a_registration_alone_shows_a_used_index() {
     let text = second_run(&host, "1", &["", "p"]);
     assert!(text.contains("on the stick cannot be read") && text.contains(NOT_READABLE), "{text}");
     done_with(host);
+}
+
+/// A screen of 80 x 25. The answers and the error above a stop text can be longer than a row.
+fn fits(screen: &str) {
+    let lines: Vec<&str> = screen.trim_end().lines().map(|l| l.split(": <").next().unwrap()).collect();
+    let rows: usize = lines.iter().map(|l| l.len().div_ceil(80).max(1)).sum();
+    assert!(rows <= 25, "{rows} rows:\n{screen}");
+    let long = lines.iter().find(|l| l.len() > 80 && !l.starts_with("STOPPED: "));
+    assert!(long.is_none(), "{long:?}");
+}
+
+/// Many other copies of a finished key: those with a registration come first, since its leaf may be known only there. One that
+/// has no row is counted.
+#[test]
+fn copies_with_used_leaves_are_shown_first() {
+    let host = with_list("many-copies", &[(1, Some(3), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    let old = host.folder();
+    bring(&host, &[(9, Some(3), 0), (2, Some(4), 0)]);
+    std::fs::rename(&old, host.root.join("old")).unwrap();
+    assert!(second_run(&host, "2", &["", "", "", ""]).contains("DONE: 2 validator keys"));
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    let manifest = std::fs::read(host.root.join("old").join(MANIFEST)).unwrap();
+    let registration = registered(&host.root.join("old"));
+    // The folder n has the date `time`, or no key, and a registration or not.
+    let copy = |n: u32, time: Option<u64>, with: bool| {
+        let d = host.public_dir().join(format!("pqkeygen-copy-{n}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pq_registrations")).unwrap();
+        if let Some(t) = time {
+            std::fs::write(d.join(MANIFEST), &manifest).unwrap();
+            redate(&d.join(MANIFEST), t);
+        }
+        if with {
+            std::fs::write(d.join("pq_registrations").join(&registration.0), &registration.1).unwrap();
+        }
+    };
+    let ask = || {
+        let text = resume_with(&host, false, "1", &["n", "", "p"]);
+        let title = "a key that was made twice";
+        let screens: Vec<&str> =
+            text.split("\n[clear]\n").filter(|s| s.lines().next().is_some_and(|l| l.ends_with(title))).collect();
+        assert_eq!(screens.len(), 2, "{text}");
+        screens.iter().for_each(|s| fits(s));
+        assert!(screens[1].contains(MADE_TWICE), "{text}");
+        screens[0].to_string()
+    };
+    for n in 10..20 {
+        copy(n, Some(1_790_000_000 + u64::from(n)), false);
+    }
+    copy(20, Some(4_000_000_000), true);
+    copy(21, None, true);
+    let text = ask();
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}: {text}"));
+    // The oldest one, which the question is about, then the two with a leaf, then the rest by date.
+    assert!(at("in pqkeygen-copy-10: 2026") < at("in pqkeygen-copy-20: 2096-10-02 07:06 UTC, has a registration"));
+    assert!(at("copy-20") < at("in pqkeygen-copy-21: only a registration") && at("copy-21") < at("copy-11"));
+    assert!(text.contains("  and 5 more, 0 with a registration"), "{text}");
+    (11..20).for_each(|n| copy(n, Some(1_790_000_000 + u64::from(n)), true));
+    let text = ask();
+    assert!(text.contains("copy-10: ") && text.contains("  and 5 more, 5 with a registration"), "{text}");
+    done_with(host);
+}
+
+/// What the stop texts must say so that no second stick signs and no used leaf is lost.
+#[test]
+fn the_texts_about_two_copies_name_the_safe_way() {
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The screen has up to 10 rows around it.
+    assert!(MADE_TWICE.lines().count() <= 15, "{MADE_TWICE}");
+    let t = flat(MADE_TWICE);
+    assert!(
+        t.contains("Only if the other copy never registered or signed: take the other KEYSTORE stick. First check"),
+        "{t}"
+    );
+    assert!(t.contains("If the copy did, or you do not know, pick 3 (recover)."), "{t}");
+    assert_eq!(t.matches("First check that it has no other keys. Then destroy it").count(), 2, "{t}");
+    assert_eq!(t.matches("destroy").count(), 2, "{t}");
+    assert!(t.contains("Pick 5 again and type COPY."), "{t}");
+    let t = flat(WITHOUT_USED);
+    let first =
+        "Use the KEYSTORE stick that had them first. If it is lost, or if this copy has registered or signed, pick 3";
+    assert!(t.contains(first), "{t}");
+    assert!(t.contains("First check that it has no other keys. Then destroy it."), "{t}");
+    assert!(flat(NOTHING_LEFT).contains("take the KEYSTORE stick that had them first. Only if it is lost, pick 3"));
 }
 
 /// The registrations in a copy of this run's folder are its own.

@@ -48,8 +48,8 @@ use crate::progress::{self, View, hms};
 use crate::speed::Speed;
 use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use registration::{
-    Brought, IN_SIGNER, Public, check_exports, check_older, forget_waiting, is_public, leaves_first, never_erased,
-    readable, registration_problems, root_problems, used_before,
+    Brought, IN_SIGNER, Public, check_exports, check_older, forget_waiting, is_public, leaves_first, made_in,
+    never_erased, readable, registration_problems, root_problems, used_before,
 };
 use state::{CKPT_DIR, CKPT_KEY, Expected, Mode, NetworkRecord, RUN_RECORD_VERSION, SUMMARY_FILE, SUMS_FILE, State};
 use term::Term;
@@ -258,23 +258,40 @@ To go on, pick 5 in the menu and type the mnemonic again.";
 /// A folder on the PUBLIC stick has every key of this run. None was finished here, so the run record is gone.
 const NOTHING_LEFT: &str = "\
 No key was built, and there is nothing to go on with. Start again with indices
-above the used ones, or pick 3 (recover) to build the used keys again. The
-station does not erase this KEYSTORE stick: take another one, or format it on
-another computer.";
+above the used ones. For the used keys, take the KEYSTORE stick that had them
+first. Only if it is lost, pick 3 (recover). The station does not erase this
+KEYSTORE stick: take another one, or format it on another computer.";
 /// The same, but the run has other indices, or finished keys that turned out to be second copies.
 const WITHOUT_USED: &str = "\
-This run no longer builds the used indices, and never signs with them. Pick 5 to
-go on with the others: they are kept, also those that are half built. Take the
-PUBLIC stick of this run. It gets the notes about second copies only then. For
-the keys of the used indices, pick 3 (recover).";
-/// A finished key of this KEYSTORE stick is in the folder of another run too, and it is not noted as the second copy.
+This run does not build or use the keys that the other run has.
+
+  For the rest    Pick 5 again with the PUBLIC stick of this run. It gets the
+                  notes about second copies only then. What is half built is
+                  kept.
+  For those keys  Use the KEYSTORE stick that had them first. If it is lost, or
+                  if this copy has registered or signed, pick 3 (recover).
+
+For recover, bring every PUBLIC stick and the export of every signer that had
+the keys. After it, take each other KEYSTORE stick. First check that it has no
+other keys. Then destroy it.";
+/// A finished key of this KEYSTORE stick is in the folder of another run too, and it is not noted as the second copy. A leaf
+/// that the other copy used may be known only there, so the first copy may go on without that folder only if there is none.
 const MADE_TWICE: &str = "\
-This run no longer builds an index that the other run has used. The finished
-keys stay as they are. Find out which KEYSTORE stick had such a key first: only
-that one may sign. If it is this one, pick 5 and take another PUBLIC stick. If
-it is the other one, do not sign with this one and do not import it. If you do
-not know, pick 3 (recover), and give it every PUBLIC stick and the export of
-every signer that had the key.";
+The finished keys stay as they are. Find out which KEYSTORE stick had the key
+first. Only that one may sign.
+
+  This one    Only if the other copy never registered or signed: take the
+              other KEYSTORE stick. First check that it has no other keys.
+              Then destroy it, and pick 5 again with another PUBLIC stick.
+              If the copy did, or you do not know, pick 3 (recover).
+  The other   Pick 5 again and type COPY. If 5 does not ask for that, do not
+              sign with this stick and do not import it. If this copy has
+              registered or signed, pick 3 (recover).
+  Not known   Pick 3 (recover).
+
+For recover, bring every PUBLIC stick and the export of every signer that had
+the key. After it, take each other KEYSTORE stick. First check that it has no
+other keys. Then destroy it.";
 /// The run record is written, and the PUBLIC stick has a folder that could show used indices, but cannot be read.
 const NOT_READABLE: &str = "\
 The run is on the KEYSTORE stick. Look at that folder first and repair it. Pick
@@ -1528,7 +1545,12 @@ impl<'a> Station<'a> {
                 let finished: Vec<&KeyEntry> = used.iter().filter_map(|&a| here(a)).collect();
                 self.ask_which_is_first(&ks.root, &finished, &others)?;
             }
-            check_older(others.iter(), state.chain_id, &accounts, &secret.seed[..])
+            // The text behind the error says what to do.
+            for run in &others {
+                made_in(run, state.chain_id, &accounts, &secret.seed[..])?.map_or(Ok(()), Err)?;
+                readable(run)?;
+            }
+            Ok(())
         };
         self.public_usb(&ks.disk, state, public_need(state.b, state.accounts.len()), brought, &older)
     }
@@ -1540,46 +1562,81 @@ impl<'a> Station<'a> {
         if finished.is_empty() {
             return Ok(());
         }
+        const TITLE: &str = "a key that was made twice";
+        /// The most rows about the copies in other runs, so that the question fits below them.
+        const MOST: usize = 8;
         self.on_stop.set(Some(MADE_TWICE));
-        self.say("\nThis mnemonic has made a key twice. Only the oldest copy may sign.");
         let mut open = Vec::new();
         for h in finished {
-            self.say(&format!("\nIndex {}, on this KEYSTORE stick: {}", h.account, backup::date(h.time)));
+            self.screen(TITLE);
+            self.say("This mnemonic has made a key twice. Only the first copy may sign.\n");
+            self.say(&format!("Index {}, on this KEYSTORE stick: {}", h.account, backup::date(h.time)));
             let mut older: Option<OlderKey> = None;
+            // Whether the folder has a registration, its date, and its text.
+            let mut copies = Vec::new();
             for r in others {
-                let has_key = r.keys.iter().flatten().any(|k| k.path == h.path);
-                if !has_key && r.registered.iter().flatten().any(|e| e.index == h.account) {
-                    self.say(&format!("  in {}: only a registration, without a date", r.folder));
-                }
-                for k in r.keys.iter().flatten().filter(|k| k.path == h.path) {
-                    self.say(&format!("  in {}: {}", r.folder, backup::date(k.time)));
-                    if k.b != h.b {
-                        self.say(&format!(
-                            "  with height {} in place of {}: one index must not have keys of two heights",
-                            k.b, h.b
+                let of_key = |e: &stick::Registered| (e.chain_id, e.index) == (h.chain_id, h.account);
+                let registered = r.registered.iter().flatten().any(of_key);
+                let key = r.keys.iter().flatten().find(|k| k.path == h.path);
+                let Some(k) = key else {
+                    if registered {
+                        copies.push((
+                            true,
+                            u64::MAX,
+                            format!("  in {}: only a registration, without a date", r.folder),
                         ));
-                    } else if k.pubkey != h.pubkey {
-                        self.say("  with another public key: one of the two was not built right");
-                    } else if k.time < older.as_ref().map_or(h.time, |o| o.time) {
-                        older = Some(OlderKey { folder: r.folder.clone(), time: k.time });
                     }
+                    continue;
+                };
+                let mark = if registered { ", has a registration" } else { "" };
+                let mut text = format!("  in {}: {}{mark}", r.folder, backup::date(k.time));
+                if k.b != h.b {
+                    text += &format!(
+                        "\n  with height {} in place of {}: one index must not have keys of two heights",
+                        k.b, h.b
+                    );
+                } else if k.pubkey != h.pubkey {
+                    text += "\n  with another public key: one of the two was not built right";
+                } else if k.time < older.as_ref().map_or(h.time, |o| o.time) {
+                    older = Some(OlderKey { folder: r.folder.clone(), time: k.time });
                 }
+                copies.push((registered, k.time, text));
+            }
+            // First those that have used leaves, and the oldest one, which the question is about.
+            let first = copies.iter().map(|c| c.1).min();
+            copies.sort_by_key(|c| (!c.0 && Some(c.1) != first, c.1));
+            let rows = |c: &[(bool, u64, String)]| c.iter().map(|c| c.2.lines().count()).sum::<usize>();
+            let mut shown = copies.len();
+            while rows(&copies[..shown]) + usize::from(shown < copies.len()) > MOST {
+                shown -= 1;
+            }
+            let (shown, more) = copies.split_at(shown);
+            shown.iter().for_each(|c| self.say(&c.2));
+            if !more.is_empty() {
+                let registered = more.iter().filter(|c| c.0).count();
+                self.say(&format!("  and {} more, {registered} with a registration", more.len()));
             }
             let Some(older) = older else {
-                self.say("  The dates do not show that the other one is older.");
+                self.say("\nThe dates do not show that the other one is older.\n");
                 open.push(h.account);
+                let answer = self.ask_or_menu("[Enter] go on");
+                self.own_screen(TITLE, &answer);
+                answer?;
                 continue;
             };
-            self.say("A date is wrong if the computer's clock was. If this KEYSTORE stick has the");
-            self.say("second copy, type COPY: it then never signs with that key. If it has the first");
-            self.say("one, or you do not know, type n: the key stays as it is.");
-            let copy = loop {
-                match self.value_or_menu("COPY or n")?.to_lowercase().as_str() {
-                    "copy" => break true,
-                    "n" => break false,
-                    _ => {}
+            self.say("\nA date is wrong if the clock of the computer was wrong.\n");
+            self.say("If this KEYSTORE stick has the second copy, type COPY. It then never signs with");
+            self.say("that key. If it has the first one, or you do not know, type n.\n");
+            let answer = loop {
+                match self.value_or_menu("COPY or n").map(|a| a.to_lowercase()) {
+                    Ok(a) if a == "copy" => break Ok(true),
+                    Ok(a) if a == "n" => break Ok(false),
+                    Ok(_) => {}
+                    Err(e) => break Err(e),
                 }
             };
+            self.own_screen(TITLE, &answer);
+            let copy = answer?;
             if copy {
                 let path = h.key_path().map_err(|e| e.to_string())?;
                 output::note_second_copies(root, &[(path, older)]).map_err(|e| e.to_string())?;
@@ -1589,13 +1646,17 @@ impl<'a> Station<'a> {
             }
         }
         if !open.is_empty() {
-            return Err(format!(
-                "index {} is finished on this KEYSTORE stick and in another run, and no note says which copy is the first",
-                output::ranges(&open)
-            ));
+            return Err(format!("it is not known which copy of index {} is the first", output::ranges(&open)));
         }
         self.on_stop.set(Some(WITHOUT_USED));
         Ok(())
+    }
+
+    /// After an answer: what comes next, a text about a stop too, gets a screen of its own.
+    fn own_screen<T>(&self, title: &str, answer: &Result<T, String>) {
+        if !answer.as_ref().is_err_and(|e| e != CANCEL) {
+            self.screen(title);
+        }
     }
 
     /// Takes the indices `unbuilt` out of the run record. This mnemonic has used them in another run, and 5 would build
