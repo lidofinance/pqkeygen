@@ -5,33 +5,35 @@
     keys/
       manifest.json
       validator_keys/
-        keystore-m_5326_3600_560048_0_0-1798300000.json
-        keystore-m_5326_3600_560048_0_0-1798300000.treecache
-        keystore-m_5326_3600_560048_0_0-1798300000.vrfcache
-        signing_protection-m_5326_3600_560048_0_0-1798300000.json
+        keystore-m_5326_3600_560048_0_0_0-1798300000.json
+        keystore-m_5326_3600_560048_0_0_0-1798300000.xmsscache
+        keystore-m_5326_3600_560048_0_0_0-1798300000.vrfcache
+        signing_protection-m_5326_3600_560048_0_0_0-1798300000.json
         ...the same four files for validator 1
       pq_registrations/
         pq_registration_data-<time>.json       (from register)
 
-In a name, `m_5326_3600_560048_0_0` is the derivation path: `560048` is the chain id, and the last number is the index
-of the key. `1798300000` is the unix time at which the run started, the same for all its keys. A key keeps its time for
-good.
+In a name, `m_5326_3600_560048_0_0_0` is the derivation path of ERC-8517: `560048` is the chain id, the next number is
+the role (0, a validator), then come the index of the key and its generation. `1798300000` is the unix time at which the
+run started, the same for all its keys. A key keeps its time for good.
+
+The generation counts how often an index has got new keys. pqkeygen makes generation 0 and reads no other one.
 
 | File | Content | Secret |
 |---|---|---|
-| `keystore-*.json` | ERC-8519: the account seed, encrypted with your password, and the full public key in clear | **yes** |
+| `keystore-*.json` | ERC-8519: the account seed, encrypted with your password. In clear: the public key, the VRF root, the chain id, the role, the path, and the heights of a trial key | **yes** |
 | `signing_protection-*.json` | EIP-8559 file (version 6): the one-time leaves that this key has used. **Back it up.** A new one has the chain's genesis validators root and one item for the key with no used leaves | no |
-| `keystore-*.treecache` | ERC-8519 tree cache, to load the key without a rebuild: version 1, level 10, the `2^22` nodes (80 MiB). Full keys | no |
-| `keystore-*.xmsscache` | leanVM's cache: LE32 first leaf, LE32 last leaf, the `2^(b-10)` level-10 nodes. Pruned trial keys, in place of the `.treecache` | no |
-| `keystore-*.vrfcache` | leanVM's VRF cache: LE32 first slot, LE32 last slot, the cached nodes (2.5 MiB at b = 32). `VrfKey::from_cache_bytes` loads it | no |
+| `keystore-*.xmsscache` | ERC-8519 XMSS cache, to load the key without a rebuild: version 1, level 13, first and last leaf, the nodes. A full key has `2^19` nodes (10 MiB) | no |
+| `keystore-*.vrfcache` | ERC-8519 VRF cache: version 1, the level, first and last slot, the nodes. The level is half the key height, rounded up. A full key has level 16 and `2^16` nodes (2.5 MiB) | no |
 | `manifest.json` | the finished keys, [below](#the-manifest) | no |
 
 The mnemonic, the BIP-39 passphrase, the keystore password and the checkpoint key file are secret too.
 
-The keystore, the `.treecache` and the `signing_protection` file have standard formats. The other files are pqkeygen's
-own. `register` and the station load the leanXMSS nodes from the `.treecache`. They put leanVM's 8-byte header in place
-of the 2-byte one and give the result to `LeanXmssExpandedSecretKey::from_cache_bytes`, which checks the nodes against
-the public key.
+The keystore, the `.xmsscache`, the `.vrfcache` and the `signing_protection` file have standard formats. The other
+files are pqkeygen's own. The ERC-8519 files follow the text at ethereum/ERCs `6604c3ba`.
+
+`register` and the station read caches of these levels only. They check the range against the key height, and the nodes
+against the public key and the VRF root. The checksum of the keystore covers all three.
 
 Empty lock files may lie next to these: `manifest.json.lock`, and after a registration `signing_protection-*.json.lock`
 and `pq_registrations.lock`. You can leave them behind when you copy the keys.
@@ -70,6 +72,24 @@ passphrase. A wrong passphrase looks the same as another mnemonic.
 `register --from-mnemonic` makes the same check. The manifest holds nothing from the mnemonic but the public keys and
 the name of the word list.
 
+## Trial keys
+
+A key of a height below 32 is a trial key. It has the same files as a full key. Its keystore has the fields
+`xmss_log_lifetime` and `vrf_log_lifetime` with the height, and its description says that it is a trial key.
+
+- **Trial keys are for development networks only.** pqkeygen makes and opens none for mainnet, chain id 1.
+- A signer has to allow pruned keys before it takes one.
+- **Never make keys of two heights for one index.** ERC-8519 forbids it, and both keys would have the same VRF secrets.
+  Take another index for the full key, or a new mnemonic.
+
+`generate` and `register --from-mnemonic` stop before they build a key if the folder has one of another height for that
+index, in the manifest, in a `signing_protection` file or in a registration. The station refuses every index that the
+mnemonic has already used in a folder on the PUBLIC stick, whatever the height.
+
+`register` and the station also stop if a signer's export (EIP-8559) lists a key of another height for an index. Give
+the export to `register` with `--signing-protection`. For the station, put it on the stick with your files. Neither sees
+a key that is only in another folder, on another stick or in a signer whose export you did not give.
+
 ## Reruns
 
 | You run | What happens |
@@ -80,8 +100,7 @@ the name of the word list.
 | `--force` | finished keys are built again and their files replaced under the same names. The `signing_protection` file is not touched. Without a new keystore the old one stays |
 | two processes into one `--out` | each key is written by one of them at a time. If both build the same key, the first one to finish wins. Give each its own `--checkpoint-dir` |
 
-`--force` needs the same key. It stops if `--b` gives another one, and changes nothing. Use another directory for
-another key.
+`--force` needs the same key. With [another height](#trial-keys) it stops and changes nothing.
 
 `generate` decrypts each keystore again before it writes it, to check the password and the secret. After a validator's
 files are written and read back, it deletes the checkpoints of that key.
@@ -91,6 +110,8 @@ files are written and read back, it deletes the checkpoints of that key.
 pqkeygen never guesses about files that it cannot explain. It changes nothing and says what it found when:
 
 - `manifest.json` has another `manifest_version`. Use the version of pqkeygen that made the keys.
+- A keystore has [the old format](#keys-from-010-alpha5-and-older).
+- The folder has a key of [another height](#trial-keys) for the index.
 - `manifest.json` does not parse, or is missing while key files are there. Put back a good copy. The station's PUBLIC
   stick has one.
 - `validator_keys` has files of a key that the manifest does not list, for example keys of another tool.
@@ -107,12 +128,26 @@ other files.
 `manifest.json.writing` exists only while a key is written and after a cut. It names that key. The next run uses it to
 tell the files of a cut run from files whose manifest was lost. Do not delete it.
 
+## Keys from 0.1.0-alpha.5 and older
+
+ERC-8517 and ERC-8519 changed on 30 and 31 December 2026. **The same mnemonic now gives other keys.** The path got a
+last part, the generation, and every key comes from its path. The formats of the keystore, the caches and the manifest
+changed too.
+
+- This version cannot rebuild a key that 0.1.0-alpha.5 or an older version made. Keep that version, the mnemonic and the
+  old folder with its `signing_protection` files.
+- Registrations of old keys stay valid, and the keys can still sign.
+- This version does not read the old files. It says that they have an old format and changes nothing.
+- To move a validator to a key of this version, make a new key in a new folder and register it. The index can be the
+  same.
+
 ## The manifest
 
-`manifest.json` has `manifest_version` (3), `tool` and `keys`, with one entry per finished key:
+`manifest.json` has `manifest_version` (4), `tool` and `keys`, with one entry per finished key:
 
 - path, chain id, role, index and `time`,
 - public key and VRF root,
+- `b`, the key height, `pruned` for a trial key, and the range of leaves and slots,
 - the names of the keystore and the `signing_protection` file. The latter has no hash here, as every signature changes
   it,
 - the caches with their size and SHA-256,

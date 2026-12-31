@@ -29,7 +29,8 @@ unicode-normalization = "0.1"
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 # Without float_roundtrip a time in the manifest can change its last digit when the file is read and written again.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# raw_value: the exact value of a number in a keystore.
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 libc = "0.2"
 
 [profile.release]

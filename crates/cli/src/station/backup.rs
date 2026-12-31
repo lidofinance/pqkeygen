@@ -114,7 +114,7 @@ impl Files {
     fn is_keystore_password(&self, p: &str) -> bool {
         let first = self.0.iter().find(|f| f.0.starts_with(&format!("{KEYS_DIR}/keystore-")));
         let text = first.and_then(|f| std::str::from_utf8(&f.1).ok());
-        text.and_then(|t| Keystore::from_json(t).ok()).is_some_and(|k| k.decrypt(p).is_ok())
+        text.and_then(|t| Keystore::from_json(t).ok()).is_some_and(|k| k.check_password(p).is_ok())
     }
 
     /// Writes the files and `state` as the content of the backup stick at `root`, in place of what it has.

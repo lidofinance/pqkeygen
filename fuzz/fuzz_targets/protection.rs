@@ -3,7 +3,7 @@
 //!   repeated JSON keys;
 //! - recording a leaf, writing and parsing again keeps every key's ranges and adds that leaf;
 //! - the other records come back unchanged;
-//! - the next leaf `occasional_leaf` picks is not in the history.
+//! - the next leaf `occasional_leaf` picks is in the OCCASIONAL range and not in the history.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -53,8 +53,9 @@ fuzz_target!(|data: &[u8]| {
     for (i, pk) in keys.iter().enumerate() {
         let message = [i as u8; 40];
         let history = file.history(pk);
-        let Some(leaf) = occasional_leaf(&message, &history, OCCASIONAL_COUNT) else { continue };
+        let Some(leaf) = occasional_leaf(&message, &history) else { continue };
         assert!(!history.iter().any(|&(a, b)| (a..=b).contains(&leaf)), "leaf {leaf} is used");
+        assert!(leaf < OCCASIONAL_COUNT, "leaf {leaf} is not for occasional signers");
         file.add_key(pk);
         file.record(pk, leaf);
         let back = Interchange::parse(file.to_json().as_bytes(), &GVR).expect("our own file parses");
@@ -68,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
         for other in &keys[i + 1..] {
             assert_eq!(back.history(other), of(other), "another key's history changed");
         }
-        assert_ne!(occasional_leaf(&message, &back.history(pk), OCCASIONAL_COUNT), Some(leaf), "a leaf given twice");
+        assert_ne!(occasional_leaf(&message, &back.history(pk)), Some(leaf), "a leaf given twice");
         file = back;
     }
 });

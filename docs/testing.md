@@ -90,10 +90,11 @@ The full32 key is a key with all 2^32 leaves from a public test seed, the ASCII 
         --backend cuda --allow-network --out full32
     export PQKEYGEN_FULL32_DIR=$PWD/full32      # the conformance suites and the registration tests
 
-This takes 28 min with 2 passes on an RTX 5060 Ti, or about 7 h a pass on 8 threads of an i7-13700. The key has 90 MB.
+This takes 28 min with 2 passes on an RTX 5060 Ti, or about 7 h a pass on 8 threads of an i7-13700. The key has 13 MB.
 
 Tests that need it skip and say so when the variable is not set. A key folder from before `validator_keys`
-(`full32/m_5326_3600_1_0_0`) works too.
+(`full32/m_5326_3600_1_0_0`) works too. It has leanVM's cache of level 10, and the tests then also compare the
+signatures with leanVM's own from that cache.
 
 `pqkeygen build-test-seed` builds a key from raw seeds in hex, with no keystore. Use it to compare against keys built
 elsewhere from public test seeds. It refuses to run without `PQKEYGEN_ALLOW_TEST_SEEDS=1`. That variable is the test
@@ -114,7 +115,8 @@ does.
 
 `ethstaker_uses_the_same_folder` and `ethstaker_reads_the_same_list` in `crates/cli/tests/register.rs` run EthStaker's
 own code on our files. They need a checkout of the EthStaker deposit CLI and a Python with its `requirements.txt`, and
-skip without them:
+skip without them. Both fail with EthStaker's `main` of 30 December 2026 (`1006268c`), which does not have the present
+paths of ERC-8517 and the present keystore of ERC-8519 yet:
 
     PQKEYGEN_ETHSTAKER=$PWD/../ethstaker-deposit-cli PQKEYGEN_ETHSTAKER_PYTHON=$PWD/../es-venv/bin/python \
       cargo test -p pqkeygen --test register ethstaker
@@ -160,7 +162,7 @@ written by hand. To keep a failing input, turn it into a test in `crates/`.
 | `protection`, `occasional_leaf` | the EIP-8559 file, and the leaf picked from its history |
 | `ckpt_unit`, `resume` | one checkpoint file; a killed build resumed over damaged checkpoint files |
 | `keystore_json`, `keystore_roundtrip` | the ERC-8519 keystore |
-| `manifest`, `key_cache`, `hex` | `manifest.json`; the caches of a key; hex fields |
+| `manifest`, `key_cache`, `hex` | `manifest.json`; the caches of a trial key; hex fields |
 | `validators_file`, `network_file`, `registration_file`, `boot_sector` | what the station reads from a stick: `validators.json` or a deposit file, `network.json`, a registration file, the first sector of the file system |
 | `mnemonic`, `typed_words` | the mnemonic, from a file or typed at the station |
 

@@ -3,7 +3,7 @@
 ## Formats
 
 pqkeygen follows ERC-8517 for seed derivation, ERC-8519 for the keystore, and the leanVM 0.25 key format (`P | root`,
-big-endian leaf index in signatures) as ERC-8519 and EIP-8483 use it. leanVM is upstream plus one small patch, vendored
+big-endian leaf index in signatures) as ERC-8519 and EIP-8483 use it. leanVM is upstream plus two small patches, vendored
 in the repo ([The leanVM dependency](building.md#the-leanvm-dependency)).
 
 ## Crates

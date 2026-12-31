@@ -1,9 +1,11 @@
 //! EIP-8483 proof of possession and calldata. TEST SEEDS ONLY.
 
 use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature, Message};
+use pqkeygen_core::cache;
 use pqkeygen_core::hex;
 use pqkeygen_core::protection::{Interchange, OCCASIONAL_COUNT, occasional_leaf};
 use pqkeygen_core::register::{self, Eip8483, Entry, Error, Request, VALIDATOR_CALLDATA_LEN};
+use pqkeygen_core::signer::SigningKey;
 
 /// A BLS public key in compressed form (top bit set, not infinity). Not a real key: nothing here checks the curve.
 const BLS: [u8; 48] = {
@@ -18,7 +20,14 @@ fn unhex(s: &str) -> Vec<u8> {
     hex::decode(s).unwrap()
 }
 
-fn key(b: u32, seed: u8) -> LeanXmssExpandedSecretKey {
+/// The key that pqkeygen signs with.
+fn key(b: u32, seed: u8) -> SigningKey {
+    let sk = leanvm_key(b, seed);
+    SigningKey::from_leanvm_cache(&[seed; 32], &sk.public_key(), &sk.cache_to_bytes()).unwrap()
+}
+
+/// leanVM's own.
+fn leanvm_key(b: u32, seed: u8) -> LeanXmssExpandedSecretKey {
     LeanXmssExpandedSecretKey::pruned(&[seed; 32], b).unwrap()
 }
 
@@ -72,36 +81,37 @@ fn pop_message_layout() {
 /// tests/lean_xmss/spec.hex): seed 80..9f, b = 2, a message signed at leaf 3. The specification signs with the
 /// smallest admissible randomizer, so this is byte for byte the deterministic signature.
 #[test]
-fn sign_pop_is_the_specifications_signature() {
+fn the_specifications_signature() {
     let lines: Vec<Vec<u8>> =
         include_str!("vectors/lean-xmss-spec.hex").lines().filter(|l| !l.starts_with('#')).map(unhex).collect();
     let seed: [u8; 32] = std::array::from_fn(|i| 0x80 + i as u8);
-    let sk = LeanXmssExpandedSecretKey::pruned(&seed, 2).unwrap();
-    assert_eq!(sk.public_key().to_bytes()[..], lines[2][..]);
+    let leanvm = LeanXmssExpandedSecretKey::pruned(&seed, 2).unwrap();
+    assert_eq!(leanvm.public_key().to_bytes()[..], lines[2][..]);
+    let sk = SigningKey::from_leanvm_cache(&seed, &leanvm.public_key(), &leanvm.cache_to_bytes()).unwrap();
     let message: Message = lines[3][..].try_into().unwrap();
-    let sig = register::sign_pop(&sk, &message, 3).unwrap();
+    let sig = sk.sign(&message, 3).unwrap();
     assert_eq!(sig.to_bytes()[..], lines[4][..]);
     // And upstream leanVM's `sign`.
-    assert_eq!(sig.to_bytes(), lean_xmss::sign(&sk, &message, 3).to_bytes());
-    assert!(register::sign_pop(&sk, &message, 4).is_none(), "outside the key");
+    assert_eq!(sig.to_bytes(), lean_xmss::sign(&leanvm, &message, 3).to_bytes());
+    assert!(sk.sign(&message, 4).is_none(), "outside the key");
 }
 
 #[test]
-fn sign_pop_matches_leanvm_and_repeats() {
-    let sk = key(12, 3);
+fn signatures_match_leanvm_and_repeat() {
+    let sk = key(16, 3);
     let m = register::pop_message(Eip8483::HegotaDevnet1, 560048, &BLS, &sk.public_key().to_bytes());
-    for leaf in [0, 1, 777, 4095] {
-        let a = register::sign_pop(&sk, &m, leaf).unwrap().to_bytes();
-        let b = register::sign_pop(&sk, &m, leaf).unwrap().to_bytes();
+    for leaf in [0, 1, 777, 65535] {
+        let a = sk.sign(&m, leaf).unwrap().to_bytes();
+        let b = sk.sign(&m, leaf).unwrap().to_bytes();
         assert_eq!(a, b, "leaf {leaf}");
-        assert_eq!(a, lean_xmss::sign(&sk, &m, leaf).to_bytes(), "leaf {leaf}");
+        assert_eq!(a, lean_xmss::sign(&leanvm_key(16, 3), &m, leaf).to_bytes(), "leaf {leaf}");
         assert_eq!(a[..4], leaf.to_be_bytes(), "big-endian leaf index first");
     }
 }
 
 #[test]
 fn register_signs_at_the_occasional_leaf_and_records_it_first() {
-    let sk = key(12, 3);
+    let sk = key(16, 3);
     let pk = sk.public_key().to_bytes();
     let req = request(Eip8483::HegotaDevnet1);
     let mut history = Interchange::new(GVR);
@@ -112,10 +122,10 @@ fn register_signs_at_the_occasional_leaf_and_records_it_first() {
     })
     .unwrap();
     let m = register::pop_message(Eip8483::HegotaDevnet1, 560048, &BLS, &pk);
-    assert_eq!(Some(reg.leaf), occasional_leaf(&m, &[], 1 << 12));
+    assert_eq!(Some(reg.leaf), occasional_leaf(&m, &[]));
     assert_eq!(stored, Some(vec![(reg.leaf, reg.leaf)]), "the leaf was stored before signing");
     assert_eq!(history.history(&pk), vec![(reg.leaf, reg.leaf)]);
-    assert_eq!(reg.signature, lean_xmss::sign(&sk, &m, reg.leaf).to_bytes());
+    assert_eq!(reg.signature, lean_xmss::sign(&leanvm_key(16, 3), &m, reg.leaf).to_bytes());
     assert_eq!(register::check_validator_calldata(Eip8483::HegotaDevnet1, 560048, &reg.calldata).unwrap(), reg.leaf);
 
     // Layout: validator_pubkey | pq_data | sweep_threshold | signature.
@@ -133,15 +143,16 @@ fn register_signs_at_the_occasional_leaf_and_records_it_first() {
     let again = register::register(&sk, &VRF_ROOT, &req, &mut Interchange::new(GVR), |_| Ok(())).unwrap();
     assert_eq!((again.leaf, &again.calldata), (reg.leaf, &reg.calldata));
 
-    // With the updated history the leaf is used, so the next one up is taken, as ERC-8570 says.
+    // With the updated history the leaf is used, and ERC-8570 gives another one.
     let next = register::register(&sk, &VRF_ROOT, &req, &mut history, |_| Ok(())).unwrap();
-    assert_eq!(next.leaf, (reg.leaf + 1) % (1 << 12));
+    assert_eq!(Some(next.leaf), occasional_leaf(&m, &[(reg.leaf, reg.leaf)]));
+    assert!(next.leaf != reg.leaf && next.leaf < OCCASIONAL_COUNT);
     assert_eq!(history.history(&pk), vec![(reg.leaf, reg.leaf), (next.leaf, next.leaf)]);
 }
 
 #[test]
 fn nothing_is_signed_when_the_history_is_not_stored() {
-    let sk = key(10, 4);
+    let sk = key(16, 4);
     let mut history = Interchange::new(GVR);
     let e =
         register::register(&sk, &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut history, |_| Err("disk full".into()))
@@ -151,12 +162,10 @@ fn nothing_is_signed_when_the_history_is_not_stored() {
 
 #[test]
 fn a_used_up_range_is_refused() {
-    let sk = key(10, 5);
+    let sk = key(16, 5);
     let pk = sk.public_key().to_bytes();
     let mut history = Interchange::new(GVR);
-    for leaf in 0..1024 {
-        history.record(&pk, leaf);
-    }
+    history.add_ranges(&pk, &[(0, OCCASIONAL_COUNT - 1)]);
     let e = register::register(&sk, &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut history, |_| {
         panic!("must not store")
     })
@@ -164,18 +173,40 @@ fn a_used_up_range_is_refused() {
     assert!(matches!(e, Error::UsedUp(..)), "{e}");
 }
 
+/// ERC-8570 has no GENERAL range for a key of 2^15 leaves or fewer.
 #[test]
-fn the_occasional_range_by_key_size() {
-    // The OCCASIONAL range for keys of 2^20 leaves or more, all leaves of a smaller key.
-    assert_eq!(register::occasional_count(&key(10, 1)), Some(1 << 10));
-    assert_eq!(register::occasional_count_below((1 << 19) - 1), 1 << 19);
-    assert_eq!(register::occasional_count_below((1 << 20) - 1), OCCASIONAL_COUNT);
-    assert_eq!(register::occasional_count_below(u32::MAX), OCCASIONAL_COUNT);
+fn a_key_that_is_too_small_is_refused() {
+    let mut history = Interchange::new(GVR);
+    let e = register::register(&key(15, 1), &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut history, |_| {
+        panic!("must not store")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("32768 leaves") && e.contains("height 16 or more"), "{e}");
+}
+
+/// Keys that pqkeygen up to 0.1.0-alpha.5 registered have a used leaf anywhere below 2^20. It stays in the file, and the
+/// next proof is at another leaf.
+#[test]
+fn a_leaf_of_the_old_range_stays_used() {
+    let sk = key(16, 10);
+    let pk = sk.public_key().to_bytes();
+    let req = request(Eip8483::HegotaDevnet1);
+    let m = register::pop_message(Eip8483::HegotaDevnet1, 560048, &BLS, &pk);
+    let start = occasional_leaf(&m, &[]).unwrap();
+    for old in [31_744, 32_767, 32_768, 964_013, start] {
+        let mut history = Interchange::new(GVR);
+        history.record(&pk, old);
+        let mut history = Interchange::parse(history.to_json().as_bytes(), &GVR).unwrap();
+        let reg = register::register(&sk, &VRF_ROOT, &req, &mut history, |_| Ok(())).unwrap();
+        assert!(reg.leaf < OCCASIONAL_COUNT && reg.leaf != old, "{old}: {}", reg.leaf);
+        assert_eq!(history.history(&pk), vec![(old, old), (reg.leaf, reg.leaf)]);
+    }
 }
 
 #[test]
 fn sweep_threshold_byte_order_follows_the_version() {
-    let sk = key(10, 6);
+    let sk = key(16, 6);
     let big = [0x08, 0x00];
     for (v, bytes) in [(Eip8483::HegotaDevnet1, [0x00, 0x08]), (Eip8483::Pr12998, big), (Eip8483::Pr13058, big)] {
         let req = Request { sweep_threshold: 2048, ..request(v) };
@@ -190,7 +221,7 @@ fn sweep_threshold_byte_order_follows_the_version() {
 
 #[test]
 fn the_contract_checks_refuse_bad_calls() {
-    let sk = key(10, 7);
+    let sk = key(16, 7);
     let reg =
         register::register(&sk, &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut Interchange::new(GVR), |_| Ok(()))
             .unwrap();
@@ -217,7 +248,7 @@ fn the_contract_checks_refuse_bad_calls() {
 
 #[test]
 fn bad_inputs_are_refused_before_any_leaf_is_used() {
-    let sk = key(10, 8);
+    let sk = key(16, 8);
     let mut history = Interchange::new(GVR);
     let mut infinity = BLS;
     infinity[0] = 0xc0;
@@ -237,7 +268,7 @@ fn bad_inputs_are_refused_before_any_leaf_is_used() {
 
 #[test]
 fn registration_json_has_the_ethstaker_keys() {
-    let sk = key(10, 9);
+    let sk = key(16, 9);
     let reg =
         register::register(&sk, &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut Interchange::new(GVR), |_| Ok(()))
             .unwrap();
@@ -265,27 +296,79 @@ fn registration_json_has_the_ethstaker_keys() {
     assert_eq!(v["value_wei"], "500000000000000");
 }
 
-/// The full 2^32-leaf test key (PQKEYGEN_FULL32_DIR; skipped when missing): loaded from its .treecache under its seed, the ASCII "full32-TEST-seed-NOT-A-REAL-KEY!", it signs at
-/// a leaf of the OCCASIONAL range, and the call checks out.
+/// The root over all nodes of level 13.
+fn root_of_full(pp: &[u8; 20], nodes: &[[u8; 20]]) -> [u8; 20] {
+    let up = |row: Vec<[u8; 20]>, level| {
+        row.chunks(2).zip(0..).map(|(c, j)| lean_xmss::internals::node(pp, level, j, &[c[0], c[1]])).collect()
+    };
+    (14..=32).fold(nodes.to_vec(), up)[0]
+}
+
+/// A full key over made-up nodes of level 13, which is what a cache with wrong nodes and a public key to match looks like. It
+/// loads, because the nodes give the root. Only the check of the proof keeps its signature inside, and only the check of
+/// the public parameter notices another seed: a full tree has no node from the seed.
+#[test]
+fn a_full_key_with_wrong_nodes_gives_no_registration() {
+    let seed = [7; 32];
+    let (pp, _) = lean_xmss::internals::key_values(&seed, &(0..=u32::MAX));
+    let nodes: Vec<[u8; 20]> = (0..1u32 << 19)
+        .map(|j| {
+            let mut node = [0; 20];
+            node[..4].copy_from_slice(&j.to_be_bytes());
+            node
+        })
+        .collect();
+    let pk: [u8; 40] = [pp, root_of_full(&pp, &nodes)].concat().try_into().unwrap();
+    let public = LeanXmssPublicKey::from_bytes(&pk);
+    let load = |seed: &[u8; 32]| SigningKey::load(seed, 32, &public, nodes.as_flattened());
+    assert!(load(&[8; 32]).is_none(), "another seed");
+    let sk = load(&seed).unwrap();
+
+    let mut history = Interchange::new(GVR);
+    let mut stored = Vec::new();
+    let r = register::register(&sk, &VRF_ROOT, &request(Eip8483::HegotaDevnet1), &mut history, |h| {
+        stored = h.history(&pk);
+        Ok(())
+    });
+    let e = r.map(|_| ()).unwrap_err();
+    assert!(matches!(&e, Error::Verify(_)) && e.to_string().contains("does not verify"), "{e}");
+    assert_eq!((stored.len(), history.history(&pk)), (1, stored), "the leaf stays used");
+}
+
+/// The full 2^32-leaf test key (PQKEYGEN_FULL32_DIR; skipped when missing), loaded from its cache under its seed, the
+/// ASCII "full32-TEST-seed-NOT-A-REAL-KEY!". It signs at a leaf of the OCCASIONAL range, and the call checks out. From
+/// leanVM's cache of level 10, leanVM signs the same.
 #[test]
 fn full_key_from_its_cache() {
     let Some(files) = pqkeygen_backend::conformance::full32() else { return };
-    let mut cache = std::fs::read(&files.nodes).unwrap();
-    if files.nodes.extension().is_some_and(|x| x == "treecache") {
-        cache = pqkeygen_core::output::leanvm_cache(&cache).expect("an ERC-8519 tree cache");
-    }
+    let cache = std::fs::read(&files.nodes).unwrap();
     let pk =
         hex::decode_array::<40>("adb2d35dd35716522064869f783cec8ec0a9978ec2bb665f485a684531d6d0fbe91e0da8127e73f0")
             .unwrap();
     let seed: [u8; 32] = *b"full32-TEST-seed-NOT-A-REAL-KEY!";
-    let sk = LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &LeanXmssPublicKey::from_bytes(&pk), &cache).unwrap();
-    assert_eq!(register::occasional_count(&sk), Some(OCCASIONAL_COUNT));
+    let public = LeanXmssPublicKey::from_bytes(&pk);
+    // leanVM's cache, or the one an alpha.5 key folder has, with another header.
+    let leanvm = match pqkeygen_backend::conformance::full_cache(&cache, 20, 10).expect("a full key's cache") {
+        (header, 10) => Some([&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff], &cache[header..]].concat()),
+        _ => None,
+    };
+    let erc = leanvm
+        .as_ref()
+        .map(|c| SigningKey::from_leanvm_cache(&seed, &public, c).expect("the nodes give the public key").cache_file());
+    let nodes = cache::xmss_nodes(erc.as_ref().unwrap_or(&cache), 32).expect("an ERC-8519 cache of level 13");
+    let sk = SigningKey::load(&seed, 32, &public, nodes).unwrap();
+    let theirs = leanvm.map(|c| LeanXmssExpandedSecretKey::from_cache_bytes(&seed, &public, &c).unwrap());
     for v in Eip8483::ALL {
         let req = Request { chain_id: 1, ..request(v) };
         let reg = register::register(&sk, &VRF_ROOT, &req, &mut Interchange::new(GVR), |_| Ok(())).unwrap();
         assert!(reg.leaf < OCCASIONAL_COUNT);
         assert_eq!(register::check_validator_calldata(v, 1, &reg.calldata).unwrap(), reg.leaf);
         let m = register::pop_message(v, 1, &BLS, &pk);
-        assert_eq!(reg.signature, lean_xmss::sign(&sk, &m, reg.leaf).to_bytes());
+        if let Some(theirs) = &theirs {
+            assert_eq!(reg.signature, lean_xmss::sign(theirs, &m, reg.leaf).to_bytes());
+            for leaf in [0, 1 << 31, 3_000_000_001, u32::MAX] {
+                assert_eq!(sk.sign(&m, leaf).unwrap().to_bytes(), lean_xmss::sign(theirs, &m, leaf).to_bytes());
+            }
+        }
     }
 }

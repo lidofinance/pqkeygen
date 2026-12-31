@@ -17,9 +17,9 @@ You answer questions and type no commands. This is the recommended way to make k
 You need:
 
 - **A PC.** Secure Boot and ECC memory make it safer. [Which ISO](#which-iso) says what each ISO runs on.
-- **Three USB sticks**: one for the ISO, one KEYSTORE stick and one PUBLIC stick. A full key takes about 90 MB on each
-  of the last two. The station erases the KEYSTORE stick. It uses a PUBLIC stick with FAT32 or exFAT as it is, and
-  leaves your files on it alone.
+- **Three USB sticks**: one for the ISO, one KEYSTORE stick and one PUBLIC stick. A full key takes about 13 MB on each
+  of the last two. The build needs 180 MB more on the KEYSTORE stick. The station erases the KEYSTORE stick. It uses a
+  PUBLIC stick with FAT32 or exFAT as it is, and leaves your files on it alone.
 - **A fourth stick for a [backup](#backup)**, if you can. The station erases it.
 - **Two free USB ports.** You can remove the ISO stick after the self-check. A backup needs one port.
 - **Paper** for the mnemonic and for the hash of the public bundle.
@@ -84,7 +84,8 @@ passphrase, which can be an `m`.
 5. **Give the network, the first validator index, the number of validators, the passes and the key height.** Enter takes
    the value of your file, or Hoodi without a file. If your numbers differ from the file, the station asks for a yes.
    The default is 2 passes. Take 3 if the station suggests it: then it sees no ECC memory, or ECC that may protect only
-   a part of the memory. For a rehearsal, pick a key height from 10 to 31. This builds a small trial key.
+   a part of the memory. For a rehearsal, pick a key height from 16 to 31. This builds a small [trial
+   key](output.md#trial-keys), for development networks only. Never use its index again for a full key.
 6. **Choose the keystore password.** At "Again", [Enter] alone shows what you typed. Press [Enter] once more to clear
    that screen. This works for every new password and for the mnemonic passphrase. It does not work over a serial line,
    where the other end can keep a log.
@@ -94,15 +95,17 @@ passphrase, which can be an `m`.
      have typed all words, the station forgets the mnemonic. It asks you first. Then destroy the paper.
    - Your own: it can be in any BIP-39 word list, and you may leave out accents. It can have a mnemonic passphrase
      (BIP-39).
-8. **Insert the KEYSTORE stick**, type `ERASE` and choose the USB stick password. If the disk is not a USB stick, the
+8. **Insert the PUBLIC stick, if you typed your own mnemonic.** The station only reads it now. It looks for folders of
+   earlier runs with the same indices before it erases anything.
+9. **Insert the KEYSTORE stick**, type `ERASE` and choose the USB stick password. If the disk is not a USB stick, the
    station asks for the name of the disk. Be careful: it can be the disk inside the computer.
-9. **Insert the PUBLIC stick.** The station shows the free space and the folder that it will add. It offers to format
-   the stick only if it cannot use it as it is, or if you ask for it.
-10. **Check the last screen before the build.** It shows the time, the space on both sticks and whether you gave a
+10. **Choose the PUBLIC stick.** The station shows the free space and the folder that it will add. It offers to
+    format the stick only if it cannot use it as it is, or if you ask for it.
+11. **Check the last screen before the build.** It shows the time, the space on both sticks and whether you gave a
     mnemonic passphrase. Store both passwords now.
-11. **Wait for the keys.** The screen shows [how far the run is](usage.md#progress). At the end, write down the sha256
+12. **Wait for the keys.** The screen shows [how far the run is](usage.md#progress). At the end, write down the sha256
     of the public bundle.
-12. **Register, then back up.** Type `r` to [register the keys](#register-the-keys) if you can do it now. Registration
+13. **Register, then back up.** Type `r` to [register the keys](#register-the-keys) if you can do it now. Registration
     uses a leaf of each key, and an earlier backup does not know that leaf. Type `b` to make a [backup](#backup). Then
     store the sticks apart. The last screen says what is on each stick and what to do next.
 
@@ -115,7 +118,7 @@ Type a first index above every index that you have used. The station has no defa
 
 The station looks at the older folders on your sticks. It refuses an index that this mnemonic has already used for a key
 or a registration. If a signer's exported used-leaf file (EIP-8559) is on the stick with your files, the new keys get
-the leaves that it lists.
+the leaves that it lists. If the file lists an index with [another key height](output.md#trial-keys), the station stops.
 
 If a used index shows only when you insert the PUBLIC stick, the run ends there. The station removes the used indices
 from the run.
@@ -126,8 +129,19 @@ from the run.
 - If a key is finished on this KEYSTORE stick and in an older run too, see [A key that was made
   twice](#a-key-that-was-made-twice).
 
-If the station cannot read an older folder, repair that folder first. Resume only then, or if you know that the indices
-are free.
+If the station cannot read an older folder, or if a folder has files of this version and of an older one, repair that
+folder first. If its `manifest.json` is missing or damaged, copy it from the KEYSTORE stick of that run. If an older
+version of pqkeygen made the folder, move the folder to another computer. Resume only then, or if you know that the
+indices are free.
+
+### Sticks of an older version
+
+The same mnemonic gives other keys than with 0.1.0-alpha.5 and older
+([why](output.md#keys-from-010-alpha5-and-older)). An index that you used with such a version is free in this one.
+
+- **PUBLIC stick:** you can use it. The old folders stay as they are.
+- **KEYSTORE stick and backup stick:** this version does not open their runs. Keep them.
+- **To check, register, restore or recover old keys,** use the ISO that made them.
 
 ## Register the keys
 

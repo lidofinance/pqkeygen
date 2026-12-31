@@ -25,6 +25,7 @@ lean_xmss = { path = "../third_party/leanvm/crates/lean_xmss" }
 pqkeygen-core = { path = "../crates/core" }
 serde = "1"
 serde_json = "1"
+sha2 = "0.10"
 unicode-normalization = "0.1"
 # For crates/cli/src/station/words.rs, which the typed_words target includes.
 zeroize = "1"

@@ -249,9 +249,9 @@ fn run(term: &Script, host: &Fake) -> Result<(), String> {
     r
 }
 
-/// Self-check, menu 2, no stick to read, a mnemonic without earlier keys, details for 2 hoodi trial keys of height 10.
+/// Self-check, menu 2, no stick to read, a mnemonic without earlier keys, details for 2 hoodi trial keys of height 16.
 fn details_input() -> Vec<&'static str> {
-    vec!["", "2", "", "n", "2", "0", "2", "", "10", ""]
+    vec!["", "2", "", "n", "2", "0", "2", "", "16", ""]
 }
 
 #[test]
@@ -268,7 +268,19 @@ fn enter_alone_picks_hoodi() {
     let _ = std::fs::remove_dir_all(&host.root);
 }
 
+/// The look at the PUBLIC USB before the KEYSTORE USB is erased, with an own mnemonic: it is in, and it is sdy. sdx has no
+/// label yet, so it is disk 1.
+const LOOK: [&str; 2] = ["", "2"];
+/// The same with sdz as the PUBLIC USB.
+const LOOK_SDZ: [&str; 2] = ["", "3"];
+
+/// After a mnemonic that the operator typed.
 fn usb_input() -> Vec<&'static str> {
+    [&LOOK[..], &new_usb_input()].concat()
+}
+
+/// After a new mnemonic.
+fn new_usb_input() -> Vec<&'static str> {
     // KEYSTORE: inserted, disk 1, ERASE, passphrase twice; PUBLIC: inserted, the only other disk, which has no file system:
     // format it, ERASE. Then start the build.
     vec!["", "1", "ERASE", LUKS, LUKS, "", "", "f", "ERASE", ""]
@@ -299,6 +311,7 @@ fn both_passwords_have_a_minimum_and_differ() {
     let mut input = details_input();
     let tabs = "\t".repeat(MIN_PASSWORD);
     input.extend([short, &tabs, PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
     input.extend(["", "1", "ERASE", short, &tabs, PW, LUKS, LUKS, "", "", "f", "ERASE", ""]);
     input.extend(["", ""]); // eject, power off
     let term = Script::new(&input);
@@ -343,21 +356,21 @@ fn create_check_and_resume() {
         v.sort();
         v
     };
-    let all = names.iter().flat_map(|n| [n.keystore(), n.vrfcache(), n.xmsscache(), n.signing_protection()]);
+    let all = names.iter().flat_map(|n| [vec![n.keystore(), n.signing_protection()], n.caches().to_vec()].concat());
     assert_eq!(files(&ks.join(KEYS_DIR)), sorted(all.collect()));
     let pubd = host.folder();
     assert_eq!(files(&host.public_dir()), [format!("pqkeygen-hoodi-{time}")]);
     assert_eq!(files(&pubd), ["SHA256SUMS", "manifest.json", "station-summary.txt", "validator_keys"]);
-    let caches = names.iter().flat_map(|n| [n.vrfcache(), n.xmsscache()]);
+    let caches = names.iter().flat_map(|n| n.caches());
     assert_eq!(files(&pubd.join(KEYS_DIR)), sorted(caches.collect()), "no keystore and no signing_protection file");
     assert_eq!(std::fs::read(pubd.join(MANIFEST)).unwrap(), std::fs::read(ks.join(MANIFEST)).unwrap());
     let sums = std::fs::read_to_string(pubd.join("SHA256SUMS")).unwrap();
     assert_eq!(sums.lines().count(), 6, "{sums}");
     assert!(
-        sums.contains("  manifest.json\n") && sums.contains(&format!("  validator_keys/{}\n", names[0].vrfcache()))
+        sums.contains("  manifest.json\n") && sums.contains(&format!("  validator_keys/{}\n", names[0].caches()[1]))
     );
     let state = State::load(&ks).unwrap().unwrap();
-    assert!(state.finished && state.accounts == [0, 1] && state.b == 10 && state.passes == 2);
+    assert!(state.finished && state.accounts == [0, 1] && state.b == 16 && state.passes == 2);
     let hash = output::sha256_hex(&std::fs::read(pubd.join("SHA256SUMS")).unwrap());
     assert!(text.contains(&grouped(&hash)), "the done screen shows the bundle hash");
     // Same key as generate would give: the keystore opens under the password and names the manifest's key.
@@ -365,7 +378,7 @@ fn create_check_and_resume() {
     let ksj =
         Keystore::from_json(&std::fs::read_to_string(ks.join(KEYS_DIR).join(names[0].keystore())).unwrap()).unwrap();
     assert_eq!(ksj.pubkey, m.pubkey);
-    assert!(ksj.decrypt(PW).is_ok());
+    assert!(ksj.check_password(PW).is_ok());
     for secret in [MNEMONIC, PW, LUKS] {
         for dir in [&ks, &pubd] {
             assert!(!grep(dir, secret.as_bytes()), "{secret:?} written under {}", dir.display());
@@ -387,14 +400,14 @@ fn create_check_and_resume() {
     let mut m = read_manifest(&ks).unwrap();
     m.keys.truncate(1);
     std::fs::write(ks.join(MANIFEST), m.to_json()).unwrap();
-    let note = serde_json::json!([{ "path": "m/5326/3600/560048/0/1", "time": time }]).to_string();
+    let note = serde_json::json!([{ "path": "m/5326/3600/560048/0/1/0", "time": time }]).to_string();
     std::fs::write(ks.join("manifest.json.writing"), note).unwrap();
-    std::fs::remove_file(ks.join(KEYS_DIR).join(names[1].xmsscache())).unwrap();
+    std::fs::remove_file(ks.join(KEYS_DIR).join(&names[1].caches()[0])).unwrap();
     for f in ["SHA256SUMS", MANIFEST, "station-summary.txt"] {
         std::fs::remove_file(pubd.join(f)).unwrap();
     }
     // A damaged checkpoint of key 2: the warning is on the last screen too.
-    let units = ks.join("checkpoints/560048-0-1/xmss-0-1023");
+    let units = ks.join("checkpoints/560048-0-1/xmss-0-65535");
     std::fs::create_dir_all(&units).unwrap();
     std::fs::write(units.join("u-0000000000000000.ckpt"), "damaged").unwrap();
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
@@ -455,11 +468,48 @@ fn check_finds_what_is_wrong() {
     wrong(&sp, Some(&other.unwrap()), "is of another key");
     let second = keys.join(sp.file_name().unwrap().to_str().unwrap().replace(".json", "9.json"));
     wrong(&second, Some(&empty), "exactly one signing_protection file");
-    wrong(&keys.join(n.xmsscache()), Some(b"x"), "does not match the manifest");
-    wrong(&keys.join(n.vrfcache()), None, "No such file");
+    wrong(&keys.join(&n.caches()[0]), Some(b"x"), "does not match the manifest");
+    wrong(&keys.join(&n.caches()[1]), None, "No such file");
     wrong(&keys.join(n.keystore()), None, "No such file");
-    let stray = keys.join("keystore-m_5326_3600_560048_0_9-5.json");
-    wrong(&stray, Some(b"{}"), "keystore-m_5326_3600_560048_0_9-5.json: not in the manifest");
+    let stray = keys.join("keystore-m_5326_3600_560048_0_9_0-5.json");
+    wrong(&stray, Some(b"{}"), "keystore-m_5326_3600_560048_0_9_0-5.json: not in the manifest");
+    assert!(check_screen(&host).contains("Check PASSED"));
+
+    // Another VRF root in the manifest than in the keystore.
+    let manifest = host.ks().join(MANIFEST);
+    let good = std::fs::read_to_string(&manifest).unwrap();
+    let root = good.replace(&e.vrf_root, &"ee".repeat(40));
+    wrong(&manifest, Some(root.as_bytes()), "keystore VRF root differs from the manifest");
+    let height = good.replace("\"b\": 16", "\"b\": 17");
+    wrong(&manifest, Some(height.as_bytes()), "keystore key height differs from the manifest");
+    // A cache with a wrong node whose hash is right in the manifest: only loading the key shows it.
+    let cache = keys.join(&n.caches()[0]);
+    let was = std::fs::read(&cache).unwrap();
+    let mut bad = was.clone();
+    bad[12] ^= 1;
+    std::fs::write(&cache, &bad).unwrap();
+    let hash = good.replace(&output::sha256_hex(&was), &output::sha256_hex(&bad));
+    wrong(&manifest, Some(hash.as_bytes()), "is not the XMSS cache of this key");
+    std::fs::write(&cache, was).unwrap();
+    // The password is right and the keystore is wrong: the text says how, and does not blame the password.
+    let file = keys.join(n.keystore());
+    let ks = std::fs::read_to_string(&file).unwrap();
+    let other = ks.replace(&e.path, "m/5326/3600/1/0/0/0");
+    let text = "is not an ERC-8517 path for its chain id 560048";
+    wrong(&file, Some(other.as_bytes()), text);
+    std::fs::write(&file, &other).unwrap();
+    assert!(!check_screen(&host).contains("the password does not open the keystore"));
+    // Where a password has to open the first keystore, one with a KDF that nobody knows stops the task at once.
+    std::fs::write(&file, ks.replace("\"scrypt\"", "\"argon2\"")).unwrap();
+    let mut state = State::load(&host.ks()).unwrap().unwrap();
+    state.finished = false;
+    state.save(&host.ks()).unwrap();
+    let text = go(&host, &["", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, "", "p"]);
+    assert!(text.contains("STOPPED: ") && text.contains("kdf argon2"), "{text}");
+    assert!(!text.contains("That password does not open"), "{text}");
+    state.finished = true;
+    state.save(&host.ks()).unwrap();
+    std::fs::write(&file, ks).unwrap();
     assert!(check_screen(&host).contains("Check PASSED"));
 
     // A damaged manifest stops check and resume, and nothing is written.
@@ -473,6 +523,43 @@ fn check_finds_what_is_wrong() {
     let _ = std::fs::remove_dir_all(&host.root);
 }
 
+/// A PUBLIC stick that says it has trial keys of mainnet: recover makes none and erases nothing.
+#[test]
+fn recover_makes_no_trial_key_for_mainnet() {
+    let host = Fake::new("recover-mainnet");
+    create_from_mnemonic(&host);
+    let folder = std::fs::read_dir(host.public_dir()).unwrap().map(|e| e.unwrap().path());
+    let manifest = folder.into_iter().find(|p| p.join(MANIFEST).exists()).unwrap().join(MANIFEST);
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("560048", "1")).unwrap();
+    *host.luks.lock().unwrap() = None;
+    let text = go(&host, &["", "3", "", "2", "", "p"]);
+    assert!(text.contains("STOPPED: ") && text.contains("never for mainnet (chain id 1)"), "{text}");
+    assert!(!text.contains("ALL DATA ON"), "{text}");
+    done_with(host);
+}
+
+/// Finished keys of another mnemonic in the folder of a stopped run: resume must not call the run done with them.
+#[test]
+fn resume_refuses_finished_keys_of_another_mnemonic() {
+    let host = Fake::new("resume-other");
+    create_from_mnemonic(&host);
+    let ks = host.ks();
+    // The run record of a stopped run with another mnemonic, beside the finished keys.
+    let other = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let mut state = State::load(&ks).unwrap().unwrap();
+    state.finished = false;
+    state.fingerprint = state::fingerprint(&derive::Mnemonic::parse(other, None).unwrap().to_seed("")[..]);
+    state.save(&ks).unwrap();
+    let term = Script::new(&["", "5", "", "1", LUKS, "12", other, "", PW, "", "", "", "", "", ""]);
+    let _ = run(&term, &host);
+    let text = term.text();
+    assert!(text.replace('\n', " ").contains("is of another mnemonic"), "{text}");
+    assert!(!text.contains("DONE:") && !text.contains("ready to build"), "{text}");
+    assert!(!State::load(&ks).unwrap().unwrap().finished);
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
 /// A run's folder with files of something else is not completed: resume says so and offers to format the stick.
 #[test]
 fn resume_does_not_mix_two_runs_in_a_folder() {
@@ -481,7 +568,7 @@ fn resume_does_not_mix_two_runs_in_a_folder() {
     let mut state = State::load(&host.ks()).unwrap().unwrap();
     state.finished = false;
     state.save(&host.ks()).unwrap();
-    let foreign = "keystore-m_5326_3600_560048_0_0-5.vrfcache";
+    let foreign = "keystore-m_5326_3600_560048_0_0_0-5.vrfcache";
     std::fs::write(host.folder().join(KEYS_DIR).join(foreign), "x").unwrap();
     let term = Script::new(&["", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, "", "", "f", "ERASE", "", "", ""]);
     run(&term, &host).unwrap();
@@ -530,7 +617,7 @@ fn one_word_a_screen(text: &str) {
 fn new_mnemonic_shown_then_retyped() {
     let host = Fake::new("new");
     let zero = format!("{} art", ["abandon"; 23].join(" "));
-    let mut input = vec!["", "1", "", "2", "0", "1", "", "10", "", PW, PW];
+    let mut input = vec!["", "1", "", "2", "0", "1", "", "16", "", PW, PW];
     // 24 times Enter, all words for 5 seconds, twice. Word 1: a wrong word, a word in no list, then right by four letters. Then the words are asked for,
     // shown a second time and typed.
     input.extend([""; 24]);
@@ -540,7 +627,7 @@ fn new_mnemonic_shown_then_retyped() {
     input.extend(["zoo", "zoo", "zoo", ""]);
     input.extend([""; 25]);
     input.push(zero.as_str());
-    input.extend(usb_input());
+    input.extend(new_usb_input());
     input.extend(["", ""]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
@@ -770,13 +857,19 @@ fn bring(host: &Fake, entries: &[(u8, Option<u32>, u16)]) {
     std::fs::write(host.stick().join("validators.json"), list_json(entries)).unwrap();
 }
 
-/// Self-check and menu 2 with sdz read, then Enter on every value of the file: trial keys of height 10.
+/// Self-check and menu 2 with sdz read, then Enter on every value of the file: trial keys of height 16.
 fn brought_details() -> Vec<&'static str> {
-    vec!["", "2", "y", "3", "", "n", "", "", "", "", "10", "", PW, PW, "12", MNEMONIC, "", ""]
+    vec!["", "2", "y", "3", "", "n", "", "", "", "", "16", "", PW, PW, "12", MNEMONIC, "", ""]
 }
 
-/// KEYSTORE USB sdx, and sdy used as it is, if that is `public`. sdz is not offered for the KEYSTORE USB.
+/// After a mnemonic that the operator typed: KEYSTORE USB sdx, and sdy used as it is. sdz is not offered for the KEYSTORE
+/// USB.
 fn sticks_as_they_are() -> Vec<&'static str> {
+    [&LOOK[..], &new_sticks()].concat()
+}
+
+/// The same after a new mnemonic.
+fn new_sticks() -> Vec<&'static str> {
     vec!["", "1", "ERASE", LUKS, LUKS, "", "1", "", ""]
 }
 
@@ -1040,7 +1133,7 @@ fn values_of_the_file_and_typed_ones() {
     host.used_public(Fs::Fat32);
     // File 1 of the listed ones. Enter is no answer for the first index. Then 3 instead of 2 validators: not yes, so
     // again; 2 from index 4.
-    let mut input = vec!["", "2", "y", "3", "1", "", "y", "", "", "", "4", "3", "no", "", "4", "", "", "10", ""];
+    let mut input = vec!["", "2", "y", "3", "1", "", "y", "", "", "", "4", "3", "no", "", "4", "", "", "16", ""];
     input.extend([PW, PW, "12", MNEMONIC, "", ""]);
     input.extend(sticks_as_they_are());
     input.extend(["", ""]);
@@ -1068,7 +1161,7 @@ fn the_list_can_come_after_the_keys() {
     bring(&host, &[(1, None, 0)]);
     std::fs::rename(host.stick().join("validators.json"), host.stick().join("list.json")).unwrap();
     host.used_public(Fs::ExFat);
-    let mut input = vec!["", "2", "y", "3", "", "", "n", "", "6", "1", "", "10", "", PW, PW, "12", MNEMONIC, "", ""];
+    let mut input = vec!["", "2", "y", "3", "", "", "n", "", "6", "1", "", "16", "", PW, PW, "12", MNEMONIC, "", ""];
     input.extend(sticks_as_they_are());
     input.extend(["r", "y", "3", "1", "", "n", "", "1", LUKS, "1", "", PW, "", "1", ""]);
     input.extend(SIGN);
@@ -1137,7 +1230,7 @@ fn sticks_that_are_never_erased() {
     input[6] = "4";
     input[7] = "7"; // another index, so that the first list does not fit
     input.insert(9, "yes");
-    input.extend(["", "m", "", "p"]);
+    input.extend(["", "2", "", "m", "", "p"]); // sdx has a label, so sdz is disk 2
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
@@ -1155,6 +1248,7 @@ fn sticks_that_are_never_erased() {
     let host = Fake::new("never-list");
     bring(&host, &[(1, Some(0), 0)]);
     let mut input = brought_details();
+    input.extend(LOOK_SDZ);
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", "2", "f", "2", "", "", "", ""]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
@@ -1178,7 +1272,9 @@ fn a_public_stick_without_room() {
     // The KEYSTORE USB is checked against the size of the disk; the PUBLIC USB has no room.
     *host.free.lock().unwrap() = 1000;
     let mut input = details_input();
-    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", "", "m", "", "p"]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
+    input.extend(["", "1", "ERASE", LUKS, LUKS, "", "", "m", "", "p"]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
@@ -1197,7 +1293,7 @@ fn a_public_stick_without_room() {
     let term = Script::new(&["", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, "", "", "m", "", "p"]);
     run(&term, &host).unwrap();
     assert!(term.text().contains("cannot be used as it is: it has FAT16"), "{}", term.text());
-    assert_eq!(key_bytes(32, 1), (80 << 20) + (5 << 19) + (64 << 10));
+    assert_eq!(key_bytes(32, 1), (10 << 20) + (5 << 19) + (64 << 10));
     done_with(host);
 }
 
@@ -1222,9 +1318,24 @@ fn an_index_that_was_used_is_refused() {
         "{text}"
     );
     assert!(!text.contains("ALL DATA ON"), "{text}");
-    // On the PUBLIC USB that comes later too.
+    // A key of another height is another key from the same seed, so the index is used all the same.
+    let mut input = brought_details();
+    *input.iter_mut().find(|l| **l == "16").unwrap() = "17";
+    input.extend(["", "p"]);
+    let text = go(&host, &input);
+    assert!(text.contains("has already made the keys with index 1") && !text.contains("ALL DATA ON"), "{text}");
+    assert!(text.contains("Key height       17 (TRIAL KEY, for development networks only)"), "{text}");
+    // On the PUBLIC USB too, which the station reads before it erases the other one.
     std::fs::remove_dir_all(&to).unwrap();
     let mut input = brought_details();
+    input.extend(LOOK);
+    input.extend(["", "p"]);
+    let text = go(&host, &input);
+    assert!(text.contains("has already made the keys with index 1") && !text.contains("ALL DATA ON"), "{text}");
+    assert!(host.luks.lock().unwrap().is_none(), "nothing was erased");
+    // And on one that comes only after that.
+    let mut input = brought_details();
+    input.extend(LOOK_SDZ);
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "", "p"]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
@@ -1239,6 +1350,63 @@ fn an_index_that_was_used_is_refused() {
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     assert!(term.text().contains("DONE: 2 validator keys"), "{}", term.text());
+    done_with(host);
+}
+
+/// The rows of an 80-column screen from the last "STOPPED" to the question below it. A screen has 25.
+fn rows_of_the_stop(text: &str) -> usize {
+    let end = &text[text.rfind("STOPPED: ").unwrap()..];
+    let screen = end.split("[clear]").next().unwrap();
+    assert!(screen.contains("[Enter] back to the menu"), "{end}");
+    screen.lines().map(|l| l.len().div_ceil(80).max(1)).sum()
+}
+
+/// An export that has a key of this seed and index `index` with height 17, and no key of height 16.
+fn export_of_height_17(index: u32) -> protection::Interchange {
+    let seed = pqkeygen_core::derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
+    let p = output::public_param(&seed[..], &Path::validator(CHAIN, index).unwrap(), 17).unwrap();
+    let mut e = protection::Interchange::new([0x21; 32]);
+    e.record(&[&p[..], &[7; 20]].concat().try_into().unwrap(), 5);
+    e.record(&[9; 40], 5);
+    e
+}
+
+/// A signer's export shows that an index has a key of another height. A new run stops before anything is erased, and a
+/// registration before the first key signs.
+#[test]
+fn an_export_with_another_height_stops_the_run() {
+    let host = Fake::new("export-height");
+    host.used_public(Fs::Fat32);
+    bring(&host, &[(1, Some(0), 0), (2, Some(1), 0)]);
+    let file = host.stick().join("signer.json");
+    std::fs::write(&file, export_of_height_17(1).to_json()).unwrap();
+    let mut input = brought_details();
+    input.extend(["", "p"]);
+    let text = go(&host, &input);
+    let stopped = "STOPPED: m/5326/3600/31337/0/1/0: signer.json already has a key of height 17 for this index, and this \
+                   run is for height 16. One index must not have keys of two heights. Start again with height 17, or \
+                   with another index. Nothing was erased\n";
+    assert!(text.contains(stopped) && !text.contains("ALL DATA ON"), "{text}");
+    assert!(host.luks.lock().unwrap().is_none());
+    // Other indices are free.
+    std::fs::write(&file, export_of_height_17(2).to_json()).unwrap();
+    let mut input = brought_details();
+    input.extend(sticks_as_they_are());
+    input.extend(["", ""]);
+    assert!(go(&host, &input).contains("DONE: 2 validator keys"));
+
+    // Registration, whatever the answer about a signer is.
+    std::fs::write(&file, export_of_height_17(1).to_json()).unwrap();
+    let stopped = "STOPPED: m/5326/3600/31337/0/1/0: signer.json already has a key of height 17 for this index, and the \
+                   key here has height 16. One index must not have keys of two heights. Make a key with another index \
+                   for this validator. Nothing was signed\n";
+    let said_yes = ["", "6", "y", "3", "", "y", "", "1", LUKS, "1", PW, "", "1", "", "", "p"];
+    let said_no = ["", "6", "y", "3", "", "n", "", "1", LUKS, "1", PW, "", "1", "", "", "p"];
+    for input in [said_yes, said_no] {
+        let text = go(&host, &input);
+        assert!(text.contains(stopped) && rows_of_the_stop(&text) < 25, "{text}");
+        assert!(leaves(&host, 0).is_empty() && leaves(&host, 1).is_empty(), "no key signed");
+    }
     done_with(host);
 }
 
@@ -1310,7 +1478,9 @@ fn a_disk_that_was_swapped_is_not_erased() {
     host.used_public(Fs::Fat32);
     std::fs::write(host.root.join("swapped"), "").unwrap();
     let mut input = details_input();
-    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", "p"]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
+    input.extend(["", "1", "ERASE", LUKS, LUKS, "", "p"]);
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     assert!(term.text().contains("STOPPED: sdx is not the disk any more that you confirmed"), "{}", term.text());
@@ -1319,7 +1489,9 @@ fn a_disk_that_was_swapped_is_not_erased() {
     std::fs::remove_file(host.root.join("swapped")).unwrap();
     let host = Fake::at(host.root.clone());
     let mut input = details_input();
-    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "ERASE", LUKS, LUKS, "", "", "f", "no", "m", "", "p"]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
+    input.extend(["", "1", "ERASE", LUKS, LUKS, "", "", "f", "no", "m", "", "p"]);
     run(&Script::new(&input), &host).unwrap();
     assert_eq!(files(&host.public_dir()), ["photos"]);
     done_with(host);
@@ -1361,7 +1533,7 @@ fn check_compares_with_the_keystore_usb() {
     assert!(term.text().contains("(2 signed now"), "{}", term.text());
     // A changed cache, with a SHA256SUMS that fits it.
     let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
-    let cache = host.folder().join(KEYS_DIR).join(&k.nodes().file);
+    let cache = host.folder().join(KEYS_DIR).join(&k.xmss_cache.file);
     let bytes = std::fs::read(&cache).unwrap();
     std::fs::write(&cache, vec![7; bytes.len()]).unwrap();
     std::fs::write(host.folder().join(SUMS_FILE), sums_lines(&host.folder()).unwrap()).unwrap();
@@ -1481,7 +1653,7 @@ fn recover_keeps_the_leaves_of_registrations() {
     let term = Script::new(&input);
     run(&term, &host).unwrap();
     let text = term.text();
-    assert!(text.contains("2 validators on Test Net (chain id 31337), height 10, indices 0-1"), "{text}");
+    assert!(text.contains("2 validators on Test Net (chain id 31337), height 16, indices 0-1"), "{text}");
     assert!(text.contains("1 registrations of these keys. Their leaves are kept as used."), "{text}");
     assert!(text.contains("Not offered: sdy"), "{text}");
     assert!(text.contains("index 1   OK, same as before"), "{text}");
@@ -1645,7 +1817,8 @@ fn a_backup_has_the_private_files_only() {
     assert_eq!((now.backups.as_slice(), now.backup), ([mark].as_slice(), None));
     got.remove(state::RUN_RECORD);
     let secret = |n: &String| {
-        !["cache", "checkpoint.key", state::RUN_RECORD].iter().any(|x| n.ends_with(x)) && !n.starts_with("checkpoints")
+        ![".xmsscache", ".vrfcache", "checkpoint.key", state::RUN_RECORD].iter().any(|x| n.ends_with(x))
+            && !n.starts_with("checkpoints")
     };
     let want: BTreeMap<_, _> = ks.into_iter().filter(|(n, _)| secret(n)).collect();
     assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>());
@@ -1801,6 +1974,7 @@ fn a_backup_from_the_last_screen_of_a_run() {
     host.spare("sdb");
     let mut input = details_input();
     input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
     // sdb is in from the start, so the PUBLIC USB is disk 1 of two.
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "f", "ERASE", ""]);
     // The PUBLIC USB of this run is not taken, although it has no files of the operator.
@@ -1959,7 +2133,7 @@ fn restore_refuses_other_sticks_and_damaged_files() {
     // Damaged on the PUBLIC USB: the caches, the registration, the manifest.
     let k = read_manifest(&host.ks()).unwrap().keys[1].clone();
     let reg = registered(&host.folder()).0;
-    let cache = host.folder().join(KEYS_DIR).join(&k.nodes().file);
+    let cache = host.folder().join(KEYS_DIR).join(&k.xmss_cache.file);
     let bytes = std::fs::read(&cache).unwrap();
     std::fs::write(&cache, vec![7; bytes.len()]).unwrap();
     let mut input = restore_input("n", &NEW_SDC[..4]);
@@ -2090,8 +2264,11 @@ fn a_stick_with_registrations_is_not_erased() {
     *host.luks.lock().unwrap() = None; // sdx is a new stick
     std::fs::remove_dir_all(host.stick()).unwrap();
     let wrong = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    host.spare("sdb");
     let mut input = details_input();
-    input.extend([PW, PW, "12", wrong, "", "", "", "2", "1", "ERASE", LUKS, LUKS, "", "", "f", "", "m", "", "p"]);
+    // sdb is the PUBLIC USB at first, so sdy is offered for the KEYSTORE USB.
+    input.extend([PW, PW, "12", wrong, "", "", "", "3"]);
+    input.extend(["", "2", "1", "ERASE", LUKS, LUKS, "", "1", "f", "1", "m", "", "p"]);
     let text = go(&host, &input);
     assert!(
         text.contains("sdy has pqkeygen-test-net")
@@ -2281,7 +2458,7 @@ fn m_goes_to_the_menu_until_the_build() {
     input.extend(usb_input());
     menu_at_every_question(fresh, &input, 2, &[passphrase], &[]);
     // A new mnemonic: at its first and last word, before the words are typed, and at the first typed one.
-    let mut new = vec!["", "1", "", "2", "", "2", "", "10", "", PW, PW];
+    let mut new = vec!["", "1", "", "2", "", "2", "", "16", "", PW, PW];
     let first = new.len();
     new.extend([""; 26]);
     let words: Vec<usize> = (first + 1..first + 23).collect();
@@ -2292,7 +2469,7 @@ fn m_goes_to_the_menu_until_the_build() {
     m.extend(["m", "m", "m", "", "p"]);
     let host = fresh(0);
     let text = go(&host, &m);
-    assert!(text.contains("KEYSTORE stick ====") || text.contains("==== KEYSTORE stick"), "{text}");
+    assert!(text.contains("==== PUBLIC stick"), "{text}");
     let _ = std::fs::remove_dir_all(&host.root);
 }
 
@@ -2333,8 +2510,9 @@ fn a_wrong_key_is_not_enter() {
     // At each question first a key that it does not have.
     let mut input = vec!["x", "", "2", "x", "Y", "3", "x", "", "maybe", "N"];
     // E: edit, once more through the numbers.
-    input.extend(["", "", "", "", "10", "x", "E", "", "", "", "", "10", ""]);
+    input.extend(["", "", "", "", "16", "x", "E", "", "", "", "", "16", ""]);
     input.extend([PW, PW, "12", MNEMONIC, "x", "", ""]);
+    input.extend(LOOK_SDZ);
     input.extend(["x", "", "1", "ERASE", LUKS, LUKS, "", "2", "x", ""]);
     // M at the last question before the build, then the same with menu 5.
     input.extend(["x", "M", "", "5", "", "1", LUKS, "12", MNEMONIC, "", PW, PW, "", "2", "", ""]);
@@ -2370,13 +2548,17 @@ fn a_wrong_word_at_erase_asks_again() {
     let small = host.root.join("sdx.small");
     std::fs::write(&small, "").unwrap();
     let mut input = details_input();
-    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "m", "", "p"]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
+    input.extend(["", "1", "m", "", "p"]);
     let text = go(&host, &input);
     assert!(text.contains("sdx has 1.0 MiB, but this run needs") && !text.contains("STOPPED"), "{text}");
     assert_eq!(text.matches("Disks for the KEYSTORE stick:").count(), 2, "{text}");
     std::fs::remove_file(&small).unwrap();
     let mut input = details_input();
-    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "1", "", "ERAS", "yes", "erase", LUKS, LUKS]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
+    input.extend(["", "1", "", "ERAS", "yes", "erase", LUKS, LUKS]);
     input.extend(["", "", "f", "Erase", "", "", ""]);
     let text = go(&host, &input);
     assert_eq!(text.matches("Nothing is erased so far.").count(), 3, "{text}");
@@ -2390,8 +2572,11 @@ fn a_disk_inside_the_computer_needs_its_name() {
     let host = Fake::new("internal");
     std::fs::write(host.root.join("sdx.internal"), "").unwrap();
     std::fs::write(host.root.join("sdy.out"), "").unwrap();
+    host.spare("sdb");
     let mut input = details_input();
-    input.extend([PW, PW, "12", MNEMONIC, "", "", "", "", "1", "ERASE", "", "m", "", "p"]);
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK); // sdb is the PUBLIC USB
+    input.extend(["", "", "1", "ERASE", "", "m", "", "p"]);
     let text = go(&host, &input);
     assert!(text.contains("There is no USB stick.") && !text.contains("Disk number [1]"), "{text}");
     assert!(text.contains("WARNING: this is not a USB stick."), "{text}");
@@ -2413,7 +2598,7 @@ fn art() -> String {
 }
 
 /// Menu 1 for one trial key, up to the first word.
-const NEW_ONE: [&str; 11] = ["", "1", "", "2", "0", "1", "", "10", "", PW, PW];
+const NEW_ONE: [&str; 11] = ["", "1", "", "2", "0", "1", "", "16", "", PW, PW];
 
 /// `m` while the words of a new mnemonic are on the screen or typed back: only a yes throws it away.
 #[test]
@@ -2625,10 +2810,10 @@ fn new_keys_are_in_no_signer() {
     let host = Fake::new("no-signer");
     host.used_public(Fs::Fat32);
     bring(&host, &[(1, Some(0), 0)]);
-    let mut input = vec!["", "1", "y", "3", "", "", "", "", "", "10", "", PW, PW];
+    let mut input = vec!["", "1", "y", "3", "", "", "", "", "", "16", "", PW, PW];
     input.extend([""; 25]);
     input.push(art.as_str());
-    input.extend(sticks_as_they_are());
+    input.extend(new_sticks());
     input.extend(["r", "1"]);
     input.extend(SIGN);
     let text = go(&host, &input);
@@ -2643,6 +2828,7 @@ fn a_typed_password_can_be_looked_at() {
     let mut input = details_input();
     // Each of the three: typed, looked at twice or once, typed again. The passphrase is `s`, a letter like another one.
     input.extend([PW, "", "", "", "", PW, "12", MNEMONIC, "", "s", "", "", "s"]);
+    input.extend(LOOK);
     input.extend(["", "1", "ERASE", "luks\tpassphrase", "", "", "luks\tpassphrase", "m", "", "p"]);
     let text = go(&host, &input);
     let shown: Vec<&str> = text.split("[clear]").filter(|s| s.contains("==== what you typed")).collect();
@@ -2740,6 +2926,7 @@ fn the_first_and_the_last_screen_of_a_run() {
     assert!(!go(&host, &["", "6", "m", "", "p"]).contains(NEEDS));
     let mut input = details_input();
     input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(LOOK);
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "f", "ERASE", "", "", ""]);
     let text = go(&host, &input);
     let last = text.rsplit("[Enter] eject the USB disks").next().unwrap();
@@ -2897,6 +3084,7 @@ fn a_refused_index_is_not_resumed() {
     bring(&host, &[(1, Some(3), 0)]);
     let run_on = |public: &'static str, more: &[&'static str]| {
         let mut input = brought_details();
+        input.extend(LOOK_SDZ);
         input.extend(["", "1", "ERASE", LUKS, LUKS, "", public]);
         input.extend(more);
         go(&host, &input)
@@ -3001,7 +3189,7 @@ fn a_resumed_run_asks_about_signers() {
     let host = Fake::new("resumed-signer");
     host.used_public(Fs::Fat32);
     bring(&host, &[(1, Some(0), 0)]);
-    let mut input = vec!["", "1", "y", "3", "", "", "", "", "", "10", "", PW, PW];
+    let mut input = vec!["", "1", "y", "3", "", "", "", "", "", "16", "", PW, PW];
     input.extend([""; 25]);
     input.push(art.as_str());
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "", "m", ""]);
@@ -3106,10 +3294,12 @@ fn many_other_files_fit_on_the_screen() {
     assert!(stick::Contents::default().not_used().is_empty());
 }
 
-/// Menu 2 for the keys of sdz's list, on a new KEYSTORE USB, with disk `public` for the PUBLIC USB.
+/// Menu 2 for the keys of sdz's list, on a new KEYSTORE USB. The operator shows sdz as the PUBLIC USB before the station
+/// erases, and gives disk `public` after that.
 fn second_run(host: &Fake, public: &'static str, more: &[&'static str]) -> String {
     *host.luks.lock().unwrap() = None;
     let mut input = brought_details();
+    input.extend(LOOK_SDZ);
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", public]);
     input.extend(more);
     go(host, &input)
@@ -3158,7 +3348,7 @@ fn a_second_copy_of_a_key_never_signs() {
     noted(&host.ks());
     noted(&public);
     let summary = std::fs::read_to_string(public.join(SUMMARY_FILE)).unwrap();
-    assert!(summary.contains(&format!("m/5326/3600/31337/0/3 is a second copy of the key in {folder}")), "{summary}");
+    assert!(summary.contains(&format!("m/5326/3600/31337/0/3/0 is a second copy of the key in {folder}")), "{summary}");
     let text = go(&host, &["", "4", "", "1", LUKS, PW, "", "", "2", "", "p"]);
     assert!(text.contains(&named) && text.contains("Check PASSED"), "{text}");
     // Menu 6 with both keys. It does not need the run record for that.
@@ -3222,11 +3412,246 @@ fn a_folder_that_cannot_be_read_comes_first() {
     std::fs::write(&manifest, &whole[..whole.len() / 2]).unwrap();
     let text = second_run(&host, "1", &["", "p"]);
     assert!(text.contains("on the stick cannot be read") && text.contains(NOT_READABLE), "{text}");
+    assert!(text.contains("manifest.json is damaged. Copy it from") && rows_of_the_stop(&text) < 25, "{text}");
     assert!(!text.contains(RESUME) && !text.contains("another stick\nThe"), "{text}");
     assert!(!text.contains("or use another stick"), "{text}");
     // Repaired, it shows the index.
     std::fs::write(&manifest, whole).unwrap();
     assert!(resume_with(&host, true, "1", &["", "p"]).contains("already made the keys with index 3"));
+    done_with(host);
+}
+
+/// Makes the folder of a run what an older pqkeygen wrote: manifest version 3, and paths without a generation.
+fn make_older(folder: &std::path::Path) {
+    let edit = |f: &std::path::Path, old: &str, new: &str| {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(text.contains(old), "{old}");
+        std::fs::write(f, text.replace(old, new)).unwrap();
+    };
+    edit(&folder.join(MANIFEST), "\"manifest_version\": 4", "\"manifest_version\": 3");
+    let regs = folder.join("pq_registrations");
+    if regs.exists() {
+        let index = |n: u32, end: &str| format!("\"m/5326/3600/{CHAIN}/0/{n}{end}\"");
+        files(&regs).iter().for_each(|f| edit(&regs.join(f), &index(3, "/0"), &index(3, "")));
+    }
+}
+
+/// The keys of an older pqkeygen come from other paths, so an index of its folder is free here. The folder stays as it is,
+/// also one that has registrations and no manifest. Recover cannot use it and says so.
+#[test]
+fn a_folder_of_an_older_version_stops_nothing() {
+    let host = with_list("older-version", &[(1, Some(3), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    let folder = host.folder();
+    let name = folder.file_name().unwrap().to_str().unwrap().to_string();
+    make_older(&folder);
+    let copy = host.public_dir().join("pqkeygen-test-net-7");
+    std::fs::create_dir_all(copy.join("pq_registrations")).unwrap();
+    put_tree(&copy.join("pq_registrations"), &tree(&folder.join("pq_registrations")));
+    std::fs::write(host.public_dir().join("network.json"), network_json()).unwrap(); // for recover
+    let before = tree(&folder);
+
+    // The same mnemonic and index, with the PUBLIC USB that has both folders.
+    *host.luks.lock().unwrap() = None;
+    let mut input = brought_details();
+    input.extend(sticks_as_they_are());
+    input.extend(["", ""]);
+    let text = go(&host, &input);
+    assert!(text.contains("DONE: 1 validator keys") && !text.contains("cannot be read"), "{text}");
+    assert_eq!(tree(&folder), before);
+    // Its registrations do not count for the new key, and recover takes the new folder.
+    *host.luks.lock().unwrap() = None;
+    let text = go(&host, &recover_input(&["", "3", "", "2", "n"], &["n"]));
+    assert!(text.contains("Every rebuilt key matches the earlier one.") && text.contains("0 registrations"), "{text}");
+    // Alone on the stick, it is nothing to recover from.
+    for f in files(&host.public_dir()).iter().filter(|f| f.starts_with(stick::FOLDER) && **f != name) {
+        std::fs::remove_dir_all(host.public_dir().join(f)).unwrap();
+    }
+    *host.luks.lock().unwrap() = None;
+    let text = go(&host, &["", "3", "", "2", "", "p"]);
+    assert!(
+        text.contains(&format!("STOPPED: {name} is of an older pqkeygen version. Recover its keys with")),
+        "{text}"
+    );
+    done_with(host);
+}
+
+/// The registration file of `folder` as an older pqkeygen wrote it, for index 3.
+fn older_registration(folder: &std::path::Path) -> String {
+    let text = String::from_utf8(registered(folder).1).unwrap();
+    let old = text.replace(&format!("\"m/5326/3600/{CHAIN}/0/3/0\""), &format!("\"m/5326/3600/{CHAIN}/0/3\""));
+    assert_ne!(old, text);
+    old
+}
+
+const MIXED: &str = "is of an older pqkeygen version, and";
+
+/// One registration file of an older version in a folder of this version. The folder must not count as older: recover
+/// would give the key an empty used-leaf file, and the key could sign twice at one leaf.
+#[test]
+fn an_older_registration_in_a_folder_of_now_stops_everything() {
+    let host = with_list("mixed", &[(1, Some(3), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    std::fs::write(host.public_dir().join("network.json"), network_json()).unwrap(); // for recover
+    let folder = host.folder();
+    let regs = folder.join("pq_registrations");
+    let of_now = regs.join(registered(&folder).0);
+    let old = regs.join("pq_registration_data-5.json");
+    std::fs::write(&old, older_registration(&folder)).unwrap();
+    let says = format!("pq_registration_data-5.json {MIXED} pq_registration_data-");
+
+    // Check names it.
+    let text = check_run(&host, &["", "", "1", "", "p"]);
+    assert!(text.contains(&says) && !text.contains("Check PASSED"), "{text}");
+
+    // Resume with that stick. The first run was on sdy, so this one has it as an older folder.
+    bring(&host, &[(2, Some(7), 0)]);
+    let text = second_run(&host, "1", &["", "p"]);
+    assert!(text.contains(&says) && text.contains(NOT_READABLE), "{text}");
+
+    let stops = |says: &str| {
+        let before = tree(&host.public_dir());
+        *host.luks.lock().unwrap() = None;
+        let mut build = brought_details();
+        build.extend(LOOK);
+        build.extend(["", "p"]);
+        for input in [vec!["", "3", "", "2", "", "p"], build] {
+            let text = go(&host, &input);
+            assert!(text.contains("STOPPED: ") && text.contains(says), "{text}");
+            assert!(!text.contains("ALL DATA ON"), "{text}");
+            assert!(host.luks.lock().unwrap().is_none());
+        }
+        assert_eq!(tree(&host.public_dir()), before);
+        let runs = stick::read_runs(&host.public_dir()).unwrap();
+        assert!(stick::registrations(&host.public_dir(), &runs, &[]).err().unwrap().contains(says));
+    };
+    stops(&says);
+    // Without a manifest.
+    std::fs::remove_file(folder.join(MANIFEST)).unwrap();
+    std::fs::remove_dir_all(folder.join(KEYS_DIR)).unwrap();
+    stops(MIXED);
+    // Without the older file, the leaf counts again.
+    std::fs::remove_file(&old).unwrap();
+    assert!(of_now.exists());
+    let runs = stick::read_runs(&host.public_dir()).unwrap();
+    assert_eq!(runs.iter().flat_map(|r| r.registered.iter().flatten()).filter(|r| r.index == 3).count(), 1);
+    done_with(host);
+}
+
+/// A folder is older only if everything that shows its version is older.
+#[test]
+fn which_folders_are_older() {
+    let host = with_list("which-older", &[(1, Some(3), 0)]);
+    assert!(register_run(&host, &SIGN).contains("(1 signed now"));
+    let from = host.folder();
+    let (name, now, _) = registered(&from);
+    let old = older_registration(&from);
+    let both = {
+        let list = |b: &[u8]| serde_json::from_slice::<Vec<serde_json::Value>>(b).unwrap();
+        serde_json::to_string(&[list(old.as_bytes()), list(&now)].concat()).unwrap()
+    };
+    let manifest = std::fs::read_to_string(from.join(MANIFEST)).unwrap();
+    let old_manifest = manifest.replace("\"manifest_version\": 4", "\"manifest_version\": 3");
+    let half = &manifest[..manifest.len() / 2];
+    let now = String::from_utf8(now).unwrap();
+    let root = host.root.join("which");
+    let folder = root.join("pqkeygen-test-net-7");
+    let cache = "validator_keys/keystore-m_5326_3600_31337_0_3_0-7.xmsscache";
+    let old_cache = "validator_keys/keystore-m_5326_3600_31337_0_3-7.xmsscache";
+    let (a, b) = (format!("pq_registrations/{name}"), "pq_registrations/pq_registration_data-5.json".to_string());
+    let run = |files: &[(&str, &str)]| {
+        let _ = std::fs::remove_dir_all(&root);
+        for (n, text) in files {
+            let f = folder.join(n);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        stick::read_runs(&root).unwrap().remove(0)
+    };
+    for files in [
+        vec![(MANIFEST, old_manifest.as_str())],
+        vec![(MANIFEST, &old_manifest), (&a, &old), (&b, &old)],
+        vec![(&a, &old), (&b, &old)],
+        vec![(&a, &old), (old_cache, "x")],
+        // A copy that was cut before the manifest.
+        vec![(old_cache, "x")],
+    ] {
+        let r = run(&files);
+        assert!(r.older && r.registered.is_ok_and(|v| v.is_empty()), "{files:?}");
+    }
+    for files in [vec![(MANIFEST, manifest.as_str()), (&a, &now)], vec![(&a, &now)], vec![(MANIFEST, half), (&a, &now)]]
+    {
+        let r = run(&files);
+        assert!(!r.older && r.registered.is_ok_and(|v| v.len() == 1), "{files:?}");
+    }
+    let r = run(&[("pq_registrations/notes.txt", "x")]);
+    assert!(!r.older && r.registered.is_ok_and(|v| v.is_empty()));
+    for files in [
+        vec![(MANIFEST, manifest.as_str()), (&a, &old)],
+        vec![(MANIFEST, half), (&a, &old), (&b, &now)],
+        vec![(cache, "x"), (old_cache, "x")],
+        vec![(MANIFEST, &old_manifest), (&a, &now)],
+        vec![(MANIFEST, &old_manifest), (&a, "{")],
+        vec![(&a, &now), (&b, &old)],
+        vec![(&a, "{"), (&b, &old)],
+        vec![(&a, &old), (cache, "x")],
+    ] {
+        let r = run(&files);
+        assert!(!r.older && r.registered.as_ref().is_err_and(|e| e.contains(MIXED)), "{files:?}");
+        assert!(registration::readable(&r).unwrap_err().contains(MIXED));
+    }
+    // Nobody knows the version of these. The text says what to do, and does not name a version of the manifest.
+    let half_old = &old_manifest[..old_manifest.len() / 2];
+    for (files, what) in [
+        (vec![(MANIFEST, half), (&a, &old)], "damaged"),
+        (vec![(MANIFEST, half_old), (&a, &old)], "damaged"),
+        (vec![(MANIFEST, half_old), (old_cache, "x")], "damaged"),
+        (vec![(cache, "x")], "missing"),
+    ] {
+        let r = run(&files);
+        let text = registration::readable(&r).unwrap_err();
+        assert!(!r.older && !text.contains(MIXED), "{text}");
+        let want = "pqkeygen-test-net-7 on the stick cannot be read: manifest.json is WHAT. Copy it from the KEYSTORE stick \
+                    of that run. If an older pqkeygen made this folder, move the folder to another computer. The folder \
+                    may say which indices this mnemonic has used";
+        assert_eq!(text, want.replace("WHAT", what));
+    }
+    // One file with both is of no version.
+    let r = run(&[(&a, &both)]);
+    assert!(!r.older && r.registered.is_err());
+    done_with(host);
+}
+
+/// The kernel gives the name of a pulled stick to the next one. The KEYSTORE stick is then offered, and the PUBLIC stick is
+/// not, whatever its name is now.
+#[test]
+fn the_keystore_stick_can_get_the_name_of_the_public_one() {
+    let host = Fake::new("same-name");
+    host.used_public(Fs::Fat32);
+    let sdy = host.disks().remove(1);
+    // The PUBLIC stick was sdx. It is out, the KEYSTORE stick is sdx now, and the PUBLIC stick is back as sdy.
+    let public = Disk { name: "sdx".into(), seq: 7, ..sdy.clone() };
+    let term = Script::new(&["", "", "ERASE", LUKS, LUKS]);
+    let ks = station(&term, &host).new_keystore_usb(PW, 1, &Brought::default(), Some(&public)).unwrap();
+    let text = term.text();
+    assert_eq!(ks.disk.name, "sdx");
+    assert!(text.contains("Leave the PUBLIC stick in."), "{text}");
+    assert!(text.contains("Not offered: sdy") && !text.contains("Not offered: sdx"), "{text}");
+
+    let why = |d: &Disk, still_in| registration::is_public(d, &public, still_in);
+    assert_eq!(why(&public, true), Some("the PUBLIC stick"));
+    let other = Disk { fs: None, ..public.clone() };
+    assert!(why(&Disk { seq: 8, ..other.clone() }, false).is_none(), "another stick with its name");
+    assert!(why(&Disk { seq: 0, ..other.clone() }, false).is_some(), "no number to tell them apart");
+    // Back under another number. Two sticks can look the same, which counts only if the PUBLIC stick was pulled.
+    for d in [Disk { seq: 8, ..public.clone() }, Disk { seq: 8, name: "sdq".into(), ..public.clone() }] {
+        assert!(why(&d, false).is_some() && why(&d, true).is_none());
+    }
+    // Without a file system, the size and the model have to do.
+    let why = |d: &Disk| registration::is_public(d, &other, false);
+    let alike = why(&Disk { seq: 8, name: "sdq".into(), ..other.clone() }).unwrap();
+    assert!(alike.ends_with("one that looks the same. Take another stick, or type m and start again"), "{alike}");
+    assert!(why(&Disk { seq: 8, model: "another".into(), ..other.clone() }).is_none());
     done_with(host);
 }
 
@@ -3439,6 +3864,14 @@ fn every_finished_key_has_its_own_question() {
     std::fs::write(&later, m.to_json()).unwrap();
     let text = resume_with(&host, false, "1", &["", "p"]);
     assert!(text.contains("with another public key: one of the two was not built right"), "{text}");
+    // Its other copy has another height.
+    let seed = pqkeygen_core::derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
+    let p = output::public_param(&seed[..], &m.keys[0].key_path().unwrap(), 17).unwrap();
+    m.keys[0].b = 17;
+    m.keys[0].pubkey.replace_range(..40, &pqkeygen_core::hex::encode(&p));
+    std::fs::write(&later, m.to_json()).unwrap();
+    let text = resume_with(&host, false, "1", &["", "p"]);
+    assert!(text.contains("with height 17 in place of 16: one index must not have keys of two heights"), "{text}");
     assert!(text.contains("STOPPED: index 3 is finished") && !text.contains("Index 4,"), "{text}");
     assert_eq!(noted(&host), [4]);
     done_with(host);
@@ -3506,14 +3939,14 @@ fn a_run_record_of_another_version_is_refused() {
     let host = with_list("old-record", &[(1, Some(0), 0)]);
     let file = host.ks().join(state::RUN_RECORD);
     let good = std::fs::read_to_string(&file).unwrap();
-    for version in [1, 3] {
-        let other = good.replacen("\"version\": 2", &format!("\"version\": {version}"), 1);
+    for version in [2, 4] {
+        let other = good.replacen("\"version\": 3", &format!("\"version\": {version}"), 1);
         std::fs::write(&file, &other).unwrap();
         let before = tree(&host.ks());
         for start in [vec!["4", "", "1", LUKS], vec!["5", "", "1", LUKS], vec!["6", "", "n", "", "1", LUKS]] {
             let input = [vec![""], start, vec!["", "p"]].concat();
             let text = go(&host, &input);
-            let why = format!("run-record.json has version {version}, and this pqkeygen reads only 2");
+            let why = format!("run-record.json has version {version}, and this pqkeygen reads only 3");
             assert!(text.contains("STOPPED: ") && text.contains(&why), "{input:?}: {text}");
         }
         assert_eq!(tree(&host.ks()), before);
@@ -3551,6 +3984,7 @@ fn a_registration_alone_shows_a_used_index() {
     *host.luks.lock().unwrap() = None;
     let mut input = brought_details();
     *input.iter_mut().find(|l| **l == MNEMONIC).unwrap() = wrong;
+    input.extend(LOOK);
     input.extend(["", "1", "ERASE", LUKS, LUKS, "", "1", "", "", "", ""]);
     let text = go(&host, &input);
     assert!(text.contains("DONE: 2 validator keys"), "{text}");
@@ -3597,6 +4031,7 @@ fn a_new_key_has_the_leaves_of_an_export() {
     std::fs::remove_dir_all(host.folder()).unwrap();
     let mut input = brought_details();
     *host.luks.lock().unwrap() = None;
+    input.extend(LOOK);
     input.extend(["", "1", "ERASE", LUKS, LUKS, "m", "", "p"]);
     assert!(go(&host, &input).contains(RESUME));
     assert!(resume_with(&host, true, "1", &["", "", "", ""]).contains("DONE: 2 validator keys"));
@@ -3622,7 +4057,7 @@ fn a_used_leaf_file_of_another_key_stops_the_registration() {
     let right = std::fs::read(file(1)).unwrap();
     std::fs::copy(file(0), file(1)).unwrap();
     let text = register_run(&host, &STOPPED);
-    assert!(text.contains("STOPPED: m/5326/3600/31337/0/1") && text.contains("is of another key"), "{text}");
+    assert!(text.contains("STOPPED: m/5326/3600/31337/0/1/0") && text.contains("is of another key"), "{text}");
     assert!(leaves(&host, 0).is_empty() && !host.ks().join("pq_registrations").exists());
     let text = check_run(&host, &["s", "", "p"]);
     assert_eq!(text.matches("is of another key").count(), 1, "{text}");

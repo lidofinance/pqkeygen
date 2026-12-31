@@ -1,6 +1,6 @@
 //! ERC-8517: the post-quantum seeds of a validator from a BIP-39 mnemonic.
 //!
-//! `m / 5326 / 3600 / chain_id / role / account`, hardened HMAC-SHA512 (SLIP-0010 with the domain
+//! `m / 5326 / 3600 / chain_id / role / account / generation`, hardened HMAC-SHA512 (SLIP-0010 with the domain
 //! "Ethereum PQ seed"), then `HKDF-Expand(SHA-256, account_seed, info, 32)` for the leanXMSS and VRF seeds.
 
 use std::fmt;
@@ -36,20 +36,22 @@ pub enum Role {
     Builder = 1,
 }
 
-/// `m / 5326 / 3600 / chain_id / role / account`.
+/// `m / 5326 / 3600 / chain_id / role / account / generation`. The text always has the generation, also 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
     pub chain_id: u32,
     pub role: Role,
     pub account: u32,
+    /// The number of times that the account has got new keys. pqkeygen makes generation 0.
+    pub generation: u32,
 }
 
 impl Path {
     /// The highest account index: ERC-8517 indices are hardened.
     pub const MAX_INDEX: u32 = HARDENED_OFFSET - 1;
 
-    /// Refuses `chain_id` outside `[1, 2^31)` and `account` outside `[0, 2^31)`; never reduces them.
-    pub fn new(chain_id: u32, role: Role, account: u32) -> Result<Self, Error> {
+    /// Refuses `chain_id` outside `[1, 2^31)`, and `account` and `generation` outside `[0, 2^31)`; never reduces them.
+    pub fn new(chain_id: u32, role: Role, account: u32, generation: u32) -> Result<Self, Error> {
         if chain_id == 0 {
             return Err(Error::ChainId);
         }
@@ -59,17 +61,40 @@ impl Path {
         if account >= HARDENED_OFFSET {
             return Err(Error::Index("account", account.into()));
         }
-        Ok(Self { chain_id, role, account })
+        if generation >= HARDENED_OFFSET {
+            return Err(Error::Index("generation", generation.into()));
+        }
+        Ok(Self { chain_id, role, account, generation })
     }
 
+    /// The first keys of a validator: generation 0, ERC-8517's default for a new account.
     pub fn validator(chain_id: u32, account: u32) -> Result<Self, Error> {
-        Self::new(chain_id, Role::Validator, account)
+        Self::new(chain_id, Role::Validator, account, 0)
+    }
+
+    /// The path that `text` is, written as [`Path`] writes it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut levels = text.rsplit('/').map(|l| l.parse().ok());
+        let mut next = || levels.next().flatten();
+        let (generation, account, role, chain_id) = (next()?, next()?, next()?, next()?);
+        let role = match role {
+            0 => Role::Validator,
+            1 => Role::Builder,
+            _ => return None,
+        };
+        Self::new(chain_id, role, account, generation).ok().filter(|p| p.to_string() == text)
+    }
+
+    /// Whether `text` is a path from before ethereum/ERCs PR 2454, which has no generation.
+    pub fn is_old_form(text: &str) -> bool {
+        Self::parse(&format!("{text}/0")).is_some()
     }
 }
 
 impl fmt::Display for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "m/{PQ_PURPOSE}/{COIN_TYPE}/{}/{}/{}", self.chain_id, self.role as u32, self.account)
+        let Self { chain_id, role, account, generation } = *self;
+        write!(f, "m/{PQ_PURPOSE}/{COIN_TYPE}/{chain_id}/{}/{account}/{generation}", role as u32)
     }
 }
 
@@ -340,10 +365,10 @@ pub fn child(node: &Node, index: u32) -> Result<Node, Error> {
     Ok(split(hmac512(&node.1[..], &[&[0], &node.0[..], &(index + HARDENED_OFFSET).to_be_bytes()])))
 }
 
-/// The account seed: the key of the node at `path`.
+/// The account seed of one generation: the key of the node at `path`.
 pub fn account_seed(seed: &[u8], path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
     let mut node = master(seed)?;
-    for index in [PQ_PURPOSE, COIN_TYPE, path.chain_id, path.role as u32, path.account] {
+    for index in [PQ_PURPOSE, COIN_TYPE, path.chain_id, path.role as u32, path.account, path.generation] {
         node = child(&node, index)?;
     }
     Ok(node.0)

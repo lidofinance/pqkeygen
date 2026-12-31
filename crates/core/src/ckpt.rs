@@ -144,6 +144,8 @@ impl UnitStore {
         range: (u32, u32),
         tag: [u8; 20],
     ) -> Result<Self, Error> {
+        // Without the generation, of which there is only 0. The tag is of the key itself, so units of another key are
+        // refused anyway.
         let dir = root.join(format!("{}-{}-{}", path.chain_id, path.role as u32, path.account)).join(format!(
             "{}-{}-{}",
             scheme.name(),

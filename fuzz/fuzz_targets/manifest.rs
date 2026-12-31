@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
         let path = k.key_path().expect("a path").to_string();
         assert_eq!(path, k.path);
         let end = format!("-{}-{}.", path.replace('/', "_"), k.time);
-        let names = [&k.nodes().file, &k.vrf_cache.file].into_iter().chain(&k.keystore).chain(&k.signing_protection);
+        let names = [&k.xmss_cache.file, &k.vrf_cache.file].into_iter().chain(&k.keystore).chain(&k.signing_protection);
         for n in names {
             assert!(!n.contains('/'), "{n}");
             let rest = n.strip_prefix("keystore").or_else(|| n.strip_prefix("signing_protection")).expect("a key file");

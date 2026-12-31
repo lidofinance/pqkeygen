@@ -8,14 +8,16 @@
 //! layer checks. So pqkeygen needs the validator's BLS public key and nothing else from the BLS side.
 //!
 //! The leaf comes from ERC-8570's `occasional_leaf` ([`crate::protection`]). [`register`] records it in the EIP-8559
-//! history and has the caller store that history before it signs. It signs with upstream leanVM's `sign`,
-//! which returns the smallest valid randomizer, so one message at one leaf always gives one signature.
+//! history and has the caller store that history before it signs. leanVM's `wots_sign` makes the one-time signature with the
+//! smallest valid randomizer, so one message at one leaf always gives one signature. [`crate::signer`] adds the
+//! authentication path.
 
-use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature, Message, SIG_SIZE};
+use lean_xmss::{LeanXmssPublicKey, LeanXmssSignature, Message, SIG_SIZE};
 use serde_json::{Value, json};
 
 use crate::derive::Path;
-use crate::protection::{self, Interchange, OCCASIONAL_COUNT};
+use crate::protection::{self, Interchange, MIN_B};
+use crate::signer::SigningKey;
 use crate::{hex, json as strict_json};
 
 pub const BLS_PUBKEY_LEN: usize = 48;
@@ -136,8 +138,8 @@ impl std::str::FromStr for Eip8483 {
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
-    #[error("the OCCASIONAL range of key {0} is used up (ERC-8570): every leaf 0 to {1} is in its EIP-8559 history")]
-    UsedUp(String, u32),
+    #[error("the OCCASIONAL range of key {0} is used up (ERC-8570): every leaf 0 to 31743 is in its EIP-8559 history")]
+    UsedUp(String),
     #[error("storing the EIP-8559 history failed: {0}. Nothing was signed")]
     Persist(String),
     #[error("VERIFICATION FAILED: {0}")]
@@ -172,13 +174,6 @@ pub fn check_sweep_threshold(eth: u16) -> Result<(), Error> {
     } else {
         Err(Error::Invalid(format!("sweep threshold {eth}: 0 (none) or 32 to 8192 ETH")))
     }
-}
-
-/// Signs `message` at `leaf` with upstream leanVM's `sign`, which takes the smallest valid randomizer, as the
-/// lean-xmss specification and ERC-8570 require. Never replace this with a search that can return another
-/// randomizer (AGENTS.md). `None` when `leaf` is outside the key, where `sign` would panic.
-pub fn sign_pop(sk: &LeanXmssExpandedSecretKey, message: &Message, leaf: u32) -> Option<LeanXmssSignature> {
-    sk.leaf_indices().contains(&leaf).then(|| lean_xmss::sign(sk, message, leaf))
 }
 
 /// The registration call's input.
@@ -236,16 +231,19 @@ pub struct Registration {
     pub calldata: Vec<u8>,
 }
 
-/// The leaves `occasional_leaf` picks from: the `OCCASIONAL` range, or all leaves of a smaller pruned key. `None`
-/// for a key that does not start at leaf 0 (an era of a key).
-pub fn occasional_count(sk: &LeanXmssExpandedSecretKey) -> Option<u32> {
+/// Fails unless ERC-8570 gives the key leaves for a registration: a key from leaf 0 with more than 2^15 leaves.
+fn check_leaves(sk: &SigningKey) -> Result<(), Error> {
     let leaves = sk.leaf_indices();
-    (*leaves.start() == 0).then(|| occasional_count_below(*leaves.end()))
-}
-
-/// [`occasional_count`] of a key with the leaves `0..=last`.
-pub fn occasional_count_below(last: u32) -> u32 {
-    (u64::from(last) + 1).min(u64::from(OCCASIONAL_COUNT)) as u32
+    if *leaves.start() != 0 {
+        return Err(Error::Invalid("the key does not start at leaf 0".into()));
+    }
+    if *leaves.end() < 1 << 15 {
+        return Err(Error::Invalid(format!(
+            "this trial key is too small to register: it has {} leaves. Make a key of height {MIN_B} or more",
+            leaves.end() + 1
+        )));
+    }
+    Ok(())
 }
 
 /// Signs the proof of possession of `sk` for `request` and builds the registration.
@@ -255,7 +253,7 @@ pub fn occasional_count_below(last: u32) -> u32 {
 /// The signature is checked as the contract checks it before it is returned. If that check fails the leaf stays
 /// recorded, which is safe: a recorded leaf is never signed at again.
 pub fn register(
-    sk: &LeanXmssExpandedSecretKey,
+    sk: &SigningKey,
     vrf_root: &[u8; 40],
     request: &Request,
     history: &mut Interchange,
@@ -264,13 +262,13 @@ pub fn register(
     check_bls_pubkey(&request.bls_pubkey)?;
     check_sweep_threshold(request.sweep_threshold)?;
     let xmss_pubkey = sk.public_key().to_bytes();
-    let count = occasional_count(sk).ok_or_else(|| Error::Invalid("the key does not start at leaf 0".into()))?;
+    check_leaves(sk)?;
     let message = pop_message(request.eip8483, request.chain_id.into(), &request.bls_pubkey, &xmss_pubkey);
-    let leaf = protection::occasional_leaf(&message, &history.history(&xmss_pubkey), count)
-        .ok_or_else(|| Error::UsedUp(format!("0x{}", hex::encode(&xmss_pubkey)), count - 1))?;
+    let leaf = protection::occasional_leaf(&message, &history.history(&xmss_pubkey))
+        .ok_or_else(|| Error::UsedUp(format!("0x{}", hex::encode(&xmss_pubkey))))?;
     history.record(&xmss_pubkey, leaf);
     persist(history).map_err(Error::Persist)?;
-    let signature = sign_pop(sk, &message, leaf).expect("the leaf is inside the key").to_bytes();
+    let signature = sk.sign(&message, leaf).expect("the leaf is inside the key").to_bytes();
     let pq_data: [u8; PQ_DATA_LEN] = [xmss_pubkey, *vrf_root].concat().try_into().unwrap();
     let calldata =
         validator_calldata(request.eip8483, &request.bls_pubkey, &pq_data, request.sweep_threshold, &signature);
@@ -291,6 +289,9 @@ pub struct Entry {
 
 /// The keys of an entry that say who made it and not what it registers. They may differ from what this version writes.
 const NOTES: [&str; 4] = ["network_name", "eip8483_source", "tool", "tool_version"];
+/// Why [`read_entries`] does not take a file from before ethereum/ERCs PR 2454. Its keys come from other paths, so this
+/// version never makes one of them.
+pub const OLD_ENTRY: &str = "path has no generation. An older pqkeygen made this file. Use that version for it";
 /// The most bytes of a registration file.
 pub const MAX_FILE: u64 = 64 << 20;
 /// The most registrations that one file gets, so that it stays below [`MAX_FILE`]. An entry has 10.3 KB.
@@ -335,7 +336,12 @@ impl Entry {
             .and_then(|s| strict_json::printable(s, 40).parse())?;
         let chain_id = o.get("chain_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
         let chain_id = chain_id.ok_or("chain_id is not a chain id")?;
-        let index = text("path")?.rsplit('/').next().and_then(|i| i.parse().ok()).ok_or("path has no index")?;
+        let path = text("path")?;
+        if Path::is_old_form(path) {
+            return Err(OLD_ENTRY.into());
+        }
+        // The path is compared with the rest below.
+        let index = Path::parse(path).ok_or("path is not an ERC-8517 path")?.account;
         Path::validator(chain_id, index).map_err(|e| e.to_string())?;
         let calldata = hex::decode(text("calldata")?).ok_or("calldata is not hex")?;
         let leaf = check_validator_calldata(eip8483, chain_id.into(), &calldata).map_err(|e| e.to_string())?;
@@ -410,6 +416,13 @@ pub fn read_entries(bytes: &[u8]) -> Result<Vec<Entry>, String> {
         entries.push(e);
     }
     Ok(entries)
+}
+
+/// Whether an older pqkeygen wrote this registration file: every entry has a path without a generation.
+pub fn is_older_file(bytes: &[u8]) -> bool {
+    let old = |v: &Value| v["path"].as_str().is_some_and(Path::is_old_form);
+    let list = strict_json::strict(bytes).ok().and_then(|v| v.as_array().cloned());
+    list.is_some_and(|l| !l.is_empty() && l.iter().all(old))
 }
 
 /// The registration file with `entries`.

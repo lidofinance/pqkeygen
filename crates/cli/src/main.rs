@@ -26,10 +26,10 @@ use std::time::Instant;
 use pqkeygen_backend::{DeviceKind, Spec, SubtreeBackend};
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
-use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
-use pqkeygen_core::keystore::{self, Kdf, Keystore};
+use pqkeygen_core::keygen::{self, KeyOutput, KeySpec, Options, VrfChoice};
+use pqkeygen_core::keystore::{self, Kdf, Keystore, Public};
 use pqkeygen_core::network::{self, Network};
-use pqkeygen_core::{ecc, hex, output};
+use pqkeygen_core::{ecc, hex, output, protection};
 use zeroize::Zeroizing;
 
 #[cfg(not(test))]
@@ -59,7 +59,7 @@ generate options:
                              if it is a discrete GPU with a VRF kernel, else the CPU (metal too: there the CPU
                              VRF runs alongside leanXMSS)
   --b B                      leaf indices 0..2^B (default 32, the full key)
-  --pruned                   allow B < 32 (test keys; pruned keys may not be allowed on mainnet)
+  --pruned                   allow B from 16 to 31: small trial keys for development networks, never for mainnet
   --checkpoint-dir DIR       default OUT/checkpoints
   --checkpoint-key-file F    MAC key for checkpoints, created if missing; without it a per-run random key is used
                              and a restarted run rebuilds everything
@@ -427,20 +427,22 @@ impl Common {
     }
 }
 
+/// For every run that makes or registers trial keys.
+fn trial_warning(b: u32) -> String {
+    format!("WARNING: TRIAL KEYS of height {b}, for development networks only. Never use them on mainnet.")
+}
+
 fn b_arg(args: &mut Args) -> Result<u32, String> {
     let b: u32 = args.num("--b")?.unwrap_or(32);
     let pruned = args.flag("--pruned");
-    if !(pqkeygen_backend::MIN_B..=32).contains(&b) {
-        return Err(format!("--b must be {} to 32", pqkeygen_backend::MIN_B));
+    if !(protection::MIN_B..=32).contains(&b) {
+        return Err(format!("--b must be {} to 32", protection::MIN_B));
     }
     if b < 32 && !pruned {
         return Err(format!("--b {b} builds a pruned key; pass --pruned to allow it"));
     }
     if b < 32 {
-        eprintln!(
-            "WARNING: pruned key (leaf indices 0..2^{b}). Pruned keys may not be allowed on mainnet. \
-             They get no keystore."
-        );
+        eprintln!("{}", trial_warning(b));
     }
     Ok(b)
 }
@@ -458,7 +460,7 @@ fn generate(mut args: Args) -> Result<(), String> {
         .map_err(|e| format!("--mnemonic-language: {e}"))?;
     let (passphrase_file, no_passphrase) = passphrase_args(&mut args)?;
     let password_file = args.value("--keystore-password-file")?;
-    let no_keystore = args.flag("--no-keystore") || b < 32;
+    let no_keystore = args.flag("--no-keystore");
     let kdf = match args.value("--kdf")?.as_deref() {
         None | Some("scrypt") => Kdf::SCRYPT,
         Some("pbkdf2") => Kdf::PBKDF2,
@@ -472,6 +474,7 @@ fn generate(mut args: Args) -> Result<(), String> {
     if mnemonic_file.is_none() && !sys::stdin_is_tty() {
         return Err("stdin is not a terminal: pass --mnemonic-file (and the other secret files) instead".into());
     }
+    keystore::check_height(chain_id, b).map_err(|e| e.to_string())?;
     if chain_id == 1 {
         accept_mainnet(args.flag("--i-accept-mainnet"))?;
     }
@@ -497,14 +500,12 @@ fn generate(mut args: Args) -> Result<(), String> {
     output::check_mnemonic(&c.out, &seed[..]).map_err(|e| e.to_string())?;
     let registered = register::Old::read(&out)?;
     let before = |path: &Path| {
+        let keys = registered.pubkeys(path);
+        output::one_height(&out, path, &seed[..], b, &keys).map_err(|e| e.to_string())?;
         let p = output::public_param(&seed[..], path, b).map_err(|e| e.to_string())?;
         let done = output::before_build(&out, path, force, Some(&gvr), Some(&p)).map_err(|e| e.to_string())?;
-        let of_key = |e: &pqkeygen_core::register::Entry| {
-            let r = &e.registration;
-            (r.request.chain_id, e.index) == (chain_id, path.account) && r.xmss_pubkey.starts_with(&p)
-        };
         if done.is_none()
-            && registered.entries().any(of_key)
+            && keys.iter().any(|k| k.starts_with(&p))
             && !output::has_history(&out, path).map_err(|e| e.to_string())?
         {
             return Err(format!(
@@ -579,8 +580,8 @@ fn generate(mut args: Args) -> Result<(), String> {
             let account_seed = derive::account_seed(&seed[..], path).map_err(|e| e.to_string())?;
             let seeds = KeySeeds::from_account_seed(&account_seed);
             let spec = KeySpec { path: *path, b };
-            let ks = |pubkey: &[u8; 40]| -> Result<Option<Keystore>, String> {
-                password.as_ref().map(|pw| make_keystore(&account_seed, pw, pubkey, path, kdf)).transpose()
+            let ks = |key: &KeyOutput| -> Result<Option<Keystore>, String> {
+                password.as_ref().map(|pw| make_keystore(&account_seed, pw, key, spec, kdf)).transpose()
             };
             let store = Store { keystore: &ks, gvr: Some(&gvr), force, seed: Some(&seed[..]), second_copy_of: None };
             let new = build_one(&mut c, &seeds, &spec, &store, &say)?;
@@ -644,24 +645,28 @@ fn confirm_language(languages: &[MnemonicLanguage], chosen: bool) -> Result<(), 
     }
 }
 
-/// The ERC-8519 keystore of one account, read back once: the password check (which covers the pubkey) and the
-/// secret.
+/// The ERC-8519 keystore of one account, read back once: the password check (which covers the public key, the VRF root and
+/// the heights) and the secret.
 fn make_keystore(
     account_seed: &[u8; 32],
     pw: &str,
-    pubkey: &[u8; 40],
-    path: &Path,
+    key: &KeyOutput,
+    KeySpec { path, b }: KeySpec,
     kdf: Kdf,
 ) -> Result<Keystore, String> {
-    let ks = keystore::encrypt(account_seed, pw, pubkey, &path.to_string(), kdf).map_err(|e| e.to_string())?;
-    let back = Keystore::from_json(&ks.to_json()).and_then(|k| k.decrypt(pw)).map_err(|e| e.to_string())?;
+    let path = &path;
+    let public = Public { pubkey: &key.pubkey, xmss_b: b, vrf: Some((&key.vrf_root, b)) };
+    let ks = keystore::encrypt(account_seed, pw, &public, path, kdf).map_err(|e| e.to_string())?;
+    let back = Keystore::from_json(&ks.to_json())
+        .and_then(|k| k.decrypt(pw, path.chain_id, path.role))
+        .map_err(|e| e.to_string())?;
     if back[..] != account_seed[..] {
         return Err(format!("{path}: keystore round trip gave another secret"));
     }
     Ok(ks)
 }
 
-type KeystoreFn<'a> = dyn Fn(&[u8; 40]) -> Result<Option<Keystore>, String> + 'a;
+type KeystoreFn<'a> = dyn Fn(&KeyOutput) -> Result<Option<Keystore>, String> + 'a;
 
 /// How a key is stored.
 struct Store<'a> {
@@ -705,9 +710,10 @@ fn build_one(
         }
     };
     wiped.map_err(|e| e.to_string())?;
-    let ks = (store.keystore)(&key.pubkey)?;
+    let ks = (store.keystore)(&key)?;
     let new = output::NewKey {
         spec,
+        seeds,
         key: &key,
         keystore: ks.as_ref(),
         gvr: store.gvr,
@@ -738,7 +744,7 @@ fn build_one(
         r.vrf_backend,
         r.verify_s,
         r.total_s,
-        c.out.join(output::KEYS_DIR).join(&entry.nodes().file).display()
+        c.out.join(output::KEYS_DIR).join(&entry.xmss_cache.file).display()
     ));
     if r.passes >= 2 {
         say(&format!("{} passes, {} mismatched nodes, {} extra builds", r.passes, r.mismatches.len(), r.extra_builds));

@@ -33,11 +33,13 @@ use pqkeygen_backend::tree::{VrfKeyContext, XmssKeyContext};
 use pqkeygen_backend::{BackendInfo, DeviceKind, SubtreeBackend, VrfJob, XmssJob};
 use sha2::{Digest, Sha256};
 
+use crate::cache;
 use crate::ckpt::{self, CkptKey, Scheme, UnitStore};
 use crate::derive::{KeySeeds, Path};
 use crate::ecc;
 use crate::hex;
 use crate::passes::{self, TreeCounts, TreeJob};
+use crate::signer::SigningKey;
 use crate::xmss_ref::{Upper, XmssRef};
 
 pub use crate::passes::{MAX_PASSES, Progress, TreeProgress};
@@ -259,9 +261,9 @@ pub struct KeyOutput {
     /// `P | root`.
     pub pubkey: [u8; 40],
     pub vrf_root: [u8; 40],
-    /// leanVM's cache: LE32 first leaf | LE32 last leaf | the level-10 nodes.
+    /// The ERC-8519 XMSS cache.
     pub xmss_cache: Vec<u8>,
-    /// leanVM's VRF cache: LE32 first slot | LE32 last slot | the cached nodes.
+    /// The ERC-8519 VRF cache.
     pub vrf_cache: Vec<u8>,
     pub verification: Verification,
     pub report: Report,
@@ -490,6 +492,9 @@ fn build_and_verify(
         verification.xmss_sampled_nodes, verification.xmss_auth_paths
     ));
     drop(row);
+    let xmss_file = SigningKey::from_leanvm_cache(&seeds.xmss, &pk, &xmss_cache)
+        .ok_or_else(|| Error::Verify("the nodes above the leanXMSS cache do not give the public key".into()))?
+        .cache_file();
 
     let vnodes_all: Vec<[u8; 40]> = read_units(&vstore, vfirst, vcount)?;
     let vrf_root = vctx.assemble(&vnodes_all).ok_or_else(|| Error::Verify("leanVRF fold: wrong node count".into()))?;
@@ -501,6 +506,7 @@ fn build_and_verify(
     ));
     check_accepted::<20>("leanXMSS", &xmss_cache, &xc.digests)?;
     check_accepted::<40>("leanVRF", &vrf_cache, &vc.digests)?;
+    let vrf_file = cache::vrf_file(spec.b, &vrf_cache);
     report.verify_s = tv.elapsed().as_secs_f64();
 
     if cpu_faults > 0 {
@@ -528,7 +534,7 @@ fn build_and_verify(
         )));
     }
     report.total_s = t0.elapsed().as_secs_f64();
-    Ok(KeyOutput { pubkey: pk.to_bytes(), vrf_root, xmss_cache, vrf_cache, verification, report })
+    Ok(KeyOutput { pubkey: pk.to_bytes(), vrf_root, xmss_cache: xmss_file, vrf_cache: vrf_file, verification, report })
 }
 
 /// Checks (b) and (c) of the leanXMSS key; (a) ran per chunk during the build.

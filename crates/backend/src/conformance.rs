@@ -10,7 +10,7 @@ use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
 
 use crate::cpu::Cpu;
-use crate::tree::{VrfKeyContext, XmssKeyContext};
+use crate::tree::{VrfKeyContext, XmssKeyContext, level_above};
 use crate::{Error, SubtreeBackend, VrfJob, VrfValue, XmssDigest, XmssJob};
 
 /// The suite's seed. TEST ONLY, public.
@@ -124,14 +124,14 @@ pub fn xmss_spread_b32(backend: &mut dyn SubtreeBackend) -> Check {
 
 /// The files of the full 2^32 test key.
 pub struct Full32 {
-    /// The leanXMSS nodes: a `.treecache`, or leanVM's cache.
+    /// The leanXMSS nodes: an ERC-8519 XMSS cache, or leanVM's cache.
     pub nodes: PathBuf,
     pub vrf: PathBuf,
 }
 
-/// The full32 test key in PQKEYGEN_FULL32_DIR: the `--out` directory of `build-test-seed` (docs/testing.md, "The full test key"),
-/// or a key folder from before `validator_keys`. `None`, with a line that says so, if the variable is not set or the
-/// files are not there.
+/// The full32 test key in PQKEYGEN_FULL32_DIR: the `--out` directory of `build-test-seed` (docs/testing.md, "The full
+/// test key"), one of an older version, or a key folder from before `validator_keys`. `None`, with a line that says so,
+/// if the variable is not set or the files are not there.
 pub fn full32() -> Option<Full32> {
     let Some(dir) = std::env::var_os("PQKEYGEN_FULL32_DIR").map(PathBuf::from) else {
         eprintln!("SKIP full32 checks: PQKEYGEN_FULL32_DIR is not set");
@@ -149,29 +149,51 @@ pub fn full32() -> Option<Full32> {
         [f] => Some(f.clone()),
         _ => None,
     };
-    let found = one("treecache").zip(one("vrfcache")).map(|(nodes, vrf)| Full32 { nodes, vrf });
+    // 0.1.0-alpha.5 and older named the XMSS cache .treecache.
+    let found =
+        one("xmsscache").or_else(|| one("treecache")).zip(one("vrfcache")).map(|(nodes, vrf)| Full32 { nodes, vrf });
     if found.is_none() {
         eprintln!("SKIP full32 checks: no full test key in {}", dir.display());
     }
     found
 }
 
+/// The length of the header of a full key's cache with nodes of `node` bytes, and the level of the nodes. The header is
+/// leanVM's leaf or slot range (8 bytes, then nodes at `leanvm_level`), or that of ERC-8519: version, level and the same
+/// range (10 bytes). `None` if it is neither.
+pub fn full_cache(cache: &[u8], node: usize, leanvm_level: u32) -> Option<(usize, u32)> {
+    const RANGE: [u8; 8] = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    let level = u32::from(*cache.get(1)?);
+    if cache.starts_with(&RANGE) && cache.len() == 8 + (node << (32 - leanvm_level)) {
+        return Some((8, leanvm_level));
+    }
+    let erc = cache[0] == 1 && cache[2..].starts_with(&RANGE);
+    (erc && level <= 32 && cache.len() == 10 + (node << (32 - level))).then_some((10, level))
+}
+
 /// Ranges of the full32 test key against its nodes on disk: the first 4096 nodes, the last 1024, and 4096 from the
 /// middle at an unaligned start.
 pub fn xmss_full32(backend: &mut dyn SubtreeBackend, cache: &Path, scale: u32) -> Check {
     let bytes = std::fs::read(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    // leanVM's cache starts with the leaf range (8 bytes), the ERC-8519 tree cache with version and level (2).
-    let header = bytes.len().checked_sub((1 << 22) * 20);
-    let Some(header) = header.filter(|&h| h == 8 || (h == 2 && bytes[..2] == [1, 10])) else {
-        return Err(format!("{}: {} bytes, not a full cache", cache.display(), bytes.len()));
-    };
+    let (header, level) = full_cache(&bytes, 20, crate::XMSS_CACHED_LEVEL)
+        .ok_or_else(|| format!("{}: {} bytes, not a full cache", cache.display(), bytes.len()))?;
+    // An ERC-8519 cache has a higher level than the backend's nodes: compare the nodes above them.
+    let up = level.checked_sub(crate::XMSS_CACHED_LEVEL).ok_or("a cache below level 10")?;
+    let pp = XmssKeyContext::pruned(FULL32_SEED, 32).unwrap().public_param();
     let job = XmssJob::new(FULL32_SEED, 32).unwrap();
     let mut total = 0;
     for (first, count) in [(0u32, 4096 / scale), ((1 << 22) - 1024 / scale, 1024 / scale), (1_234_567, 4096 / scale)] {
         let got = xmss_nodes(backend, &job, first, count, 1000)?;
+        // The whole subtrees in the range.
+        let (from, to) = (first.next_multiple_of(1 << up), (first + count) >> up << up);
+        let mut nodes = got[(from - first) as usize..(to - first) as usize].to_vec();
+        for l in 0..up {
+            let no = |_, _| unreachable!("a full tree has no surrogate");
+            nodes = level_above(&pp, (crate::XMSS_CACHED_LEVEL + l) as usize, from >> l, &nodes, no);
+        }
         let want: Vec<XmssDigest> =
-            (first..first + count).map(|j| bytes[header + 20 * j as usize..][..20].try_into().unwrap()).collect();
-        match compare(&format!("full32 nodes {first}..{}", first + count), first.into(), &got, &want)? {
+            (from >> up..to >> up).map(|j| bytes[header + 20 * j as usize..][..20].try_into().unwrap()).collect();
+        match compare(&format!("full32 nodes {from}..{to}"), (from >> up).into(), &nodes, &want)? {
             Outcome::Pass(n) => total += n,
             Outcome::Unsupported => unreachable!(),
         }
@@ -245,21 +267,26 @@ pub fn vrf_full_root(backend: &mut dyn SubtreeBackend, cache: Option<&Path>) -> 
     if hex(&root) != FULL32_VRF_ROOT {
         return Err(format!("vrf full32 root {}, want {FULL32_VRF_ROOT}", hex(&root)));
     }
-    if let Some(cache) = cache {
-        let bytes = std::fs::read(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-        if bytes[8..] != *got.as_flattened() {
-            return Err(format!("vrf full32 nodes differ from {}", cache.display()));
-        }
+    if let Some(cache) = cache
+        && vrf_cache_nodes(cache)? != *got.as_flattened()
+    {
+        return Err(format!("vrf full32 nodes differ from {}", cache.display()));
     }
     Ok(Outcome::Pass(n as usize))
 }
 
+/// The nodes of a full key's VRF cache file, without the header.
+pub fn vrf_cache_nodes(cache: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = std::fs::read(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    match full_cache(&bytes, 40, 16) {
+        Some((header, 16)) => Ok(bytes.split_off(header)),
+        _ => Err(format!("{}: {} bytes, not a full VRF cache of level 16", cache.display(), bytes.len())),
+    }
+}
+
 /// Selected VRF nodes of the full32 test key against its VRF cache file.
 pub fn vrf_full32(backend: &mut dyn SubtreeBackend, cache: &Path) -> Check {
-    let bytes = std::fs::read(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    if bytes.len() != 8 + (1 << 16) * 40 {
-        return Err(format!("{}: {} bytes, not a full VRF cache", cache.display(), bytes.len()));
-    }
+    let nodes = vrf_cache_nodes(cache)?;
     let job = VrfJob::new(FULL32_SEED, 0..=u32::MAX).unwrap();
     let js = [0u64, 1, 4097, 65534, 65535];
     let mut got = Vec::new();
@@ -271,7 +298,7 @@ pub fn vrf_full32(backend: &mut dyn SubtreeBackend, cache: &Path) -> Check {
         }
         got.push(out[0]);
     }
-    let want: Vec<VrfValue> = js.iter().map(|&j| bytes[8 + 40 * j as usize..][..40].try_into().unwrap()).collect();
+    let want: Vec<VrfValue> = js.iter().map(|&j| nodes[40 * j as usize..][..40].try_into().unwrap()).collect();
     compare("vrf full32 nodes", 0, &got, &want)
 }
 

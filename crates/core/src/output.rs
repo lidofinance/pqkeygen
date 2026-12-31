@@ -4,10 +4,8 @@
 //! manifest.json                          one entry per finished key
 //! validator_keys/
 //!   keystore-<key>-<time>.json           ERC-8519: the account seed under the operator's password
-//!   keystore-<key>-<time>.treecache      ERC-8519 tree cache (version 1, level 10), full keys
-//!   keystore-<key>-<time>.vrfcache       leanVM's leanVRF cache (LE32 first slot | LE32 last slot | cached nodes)
-//!   keystore-<key>-<time>.xmsscache      leanVM's leanXMSS cache (LE32 first leaf | LE32 last leaf | level-10
-//!                                        nodes), for pruned keys
+//!   keystore-<key>-<time>.xmsscache      ERC-8519 XMSS cache ([`crate::cache`])
+//!   keystore-<key>-<time>.vrfcache       ERC-8519 VRF cache
 //!   signing_protection-<key>-<time>.json EIP-8559: the leaves the key has used
 //! ```
 //!
@@ -29,10 +27,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path as FsPath;
 
 use lean_vrf::VrfKey;
-use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey};
-use pqkeygen_backend::XmssJob;
+use lean_xmss::LeanXmssPublicKey;
+use pqkeygen_backend::tree::XmssKeyContext;
 use sha2::{Digest, Sha256};
 
+use crate::cache;
 use crate::ckpt::{create_private_dir, write_private};
 use crate::derive::{self, KeySeeds, MnemonicLanguage, Path, Role};
 use crate::ecc::{Ecc, Status};
@@ -40,6 +39,7 @@ use crate::hex;
 use crate::keygen::{KeyOutput, KeySpec, Mismatch, Report, Verification};
 use crate::keystore::Keystore;
 use crate::protection::{self, Interchange};
+use crate::signer::SigningKey;
 
 /// What the run knew beyond the key: its unix time (the `<time>` of the file names), the machine's ECC state, how the
 /// operator accepted a single pass (`prompt` or `flag`; `None` with two or more passes), and the mnemonic's word lists
@@ -61,7 +61,7 @@ pub fn single_pass_warning(ecc: &Ecc) -> String {
 error on it goes uncorrected and unreported, and with a single pass no second build is compared to catch it."
                 .to_string(),
             "Fix: run with --passes 2 (or 3), on a machine with ECC memory if you can. Otherwise back up the
-.treecache file (.xmsscache for a pruned key) together with the mnemonic.",
+.xmsscache file together with the mnemonic.",
         ),
         Status::Present | Status::InBand => (
             format!(
@@ -70,8 +70,7 @@ remove it).{}",
                 ecc.status,
                 if ecc.status == Status::InBand { " The firmware may protect only a part of the memory." } else { "" }
             ),
-            "Fix: run with --passes 2, or back up the .treecache file (.xmsscache for a pruned key) together with the
-mnemonic.",
+            "Fix: run with --passes 2, or back up the .xmsscache file together with the mnemonic.",
         ),
     };
     format!(
@@ -81,7 +80,7 @@ about 0.006% chance (by default 258 of a full key's 4,194,304 nodes).
   - A wrong node changes the public key. The key you register then does NOT match the key the mnemonic gives.
   - If the cache files are lost, rebuilding from the mnemonic gives a different key, and that validator key is
     lost for good. The mnemonic alone is not a full backup.
-  - The 1,024 leaves under the wrong node give invalid signatures.
+  - The 8,192 leaves around the wrong node give invalid signatures.
 {fix}"
     )
 }
@@ -98,8 +97,9 @@ that repeats in every pass. For important keys, use {consider}."
 
 pub const LEANVM_DESCRIBE: &str = env!("PQKEYGEN_LEANVM_DESCRIBE");
 pub const LEANVM_COMMIT: &str = env!("PQKEYGEN_LEANVM_COMMIT");
-/// 3: a key entry can have `second_copy_of`.
-pub const MANIFEST_VERSION: u32 = 3;
+/// 4: the paths have the generation of ethereum/ERCs PR 2454. The same mnemonic gives other keys under a lower version, and
+/// the station takes an index of such a folder as free. The keystores and caches are those of ERC-8519 since PR 2458.
+pub const MANIFEST_VERSION: u32 = 4;
 pub const MANIFEST: &str = "manifest.json";
 /// The folder of the key files, EthStaker's name.
 pub const KEYS_DIR: &str = "validator_keys";
@@ -155,13 +155,14 @@ pub struct KeyEntry {
     pub chain_id: u32,
     pub role: u32,
     pub account: u32,
+    pub generation: u32,
     /// The `<time>` in the names of the key's files.
     pub time: u64,
     /// leanXMSS public key, `P | root`, hex.
     pub pubkey: String,
     pub vrf_root: String,
     pub b: u32,
-    /// `b < 32`: a key over leaf indices `0..2^b` only, not the ERC-8519 full key.
+    /// `b < 32`: a trial key over leaf indices `0..2^b` only, for development networks.
     pub pruned: bool,
     pub leaf_indices: [u32; 2],
     pub vrf_slots: [u32; 2],
@@ -169,9 +170,8 @@ pub struct KeyEntry {
     pub keystore: Option<String>,
     /// The EIP-8559 file. `None` for a key from raw test seeds, until `register` writes one. No hash, because the file changes with every signature.
     pub signing_protection: Option<String>,
-    /// The leanXMSS nodes, in exactly one of two formats: `treecache` for full keys, `xmss_cache` for pruned ones.
-    pub treecache: Option<FileInfo>,
-    pub xmss_cache: Option<FileInfo>,
+    /// The leanXMSS and VRF nodes, as ERC-8519 caches.
+    pub xmss_cache: FileInfo,
     pub vrf_cache: FileInfo,
     /// The mnemonic's BIP-39 word list (`english`, `japanese`, ...), or `none` for a key from raw test seeds. A
     /// mnemonic valid in more than one list, with none named, records each joined with `|`
@@ -231,7 +231,7 @@ pub struct Names {
     time: u64,
 }
 
-/// `m_5326_3600_<chain id>_<role>_<index>`.
+/// `m_5326_3600_<chain id>_<role>_<index>_<generation>`.
 fn key_name(path: &Path) -> String {
     path.to_string().replace('/', "_")
 }
@@ -243,20 +243,16 @@ impl Names {
     pub fn keystore(&self) -> String {
         format!("keystore-{}-{}.json", self.key, self.time)
     }
-    pub fn treecache(&self) -> String {
-        format!("keystore-{}-{}.treecache", self.key, self.time)
-    }
-    pub fn vrfcache(&self) -> String {
-        format!("keystore-{}-{}.vrfcache", self.key, self.time)
-    }
-    pub fn xmsscache(&self) -> String {
-        format!("keystore-{}-{}.xmsscache", self.key, self.time)
+    /// The XMSS cache and the VRF cache.
+    pub fn caches(&self) -> [String; 2] {
+        ["xmsscache", "vrfcache"].map(|x| format!("keystore-{}-{}.{x}", self.key, self.time))
     }
     pub fn signing_protection(&self) -> String {
         format!("signing_protection-{}-{}.json", self.key, self.time)
     }
-    fn all(&self) -> [String; 5] {
-        [self.keystore(), self.treecache(), self.vrfcache(), self.xmsscache(), self.signing_protection()]
+    fn all(&self) -> [String; 4] {
+        let [xmss, vrf] = self.caches();
+        [self.keystore(), xmss, vrf, self.signing_protection()]
     }
 }
 
@@ -267,7 +263,7 @@ impl KeyEntry {
             1 => Role::Builder,
             r => return Err(Error::Folder(format!("role {r}"))),
         };
-        Path::new(self.chain_id, role, self.account).map_err(|e| Error::Folder(e.to_string()))
+        Path::new(self.chain_id, role, self.account, self.generation).map_err(|e| Error::Folder(e.to_string()))
     }
 
     /// The names of the key's files. The entry has passed [`Manifest::from_json`] or comes from [`write_key`].
@@ -275,14 +271,14 @@ impl KeyEntry {
         Names { key: self.path.replace('/', "_"), time: self.time }
     }
 
-    /// The file with the leanXMSS nodes.
-    pub fn nodes(&self) -> &FileInfo {
-        self.treecache.as_ref().or(self.xmss_cache.as_ref()).expect("one of the two")
+    /// The keystore has the heights of this key.
+    pub fn has_heights_of(&self, ks: &Keystore) -> bool {
+        ks.heights() == (self.b, Some(self.b))
     }
 
-    /// The public files: the nodes and the VRF cache.
+    /// The public files.
     pub fn caches(&self) -> [&FileInfo; 2] {
-        [self.nodes(), &self.vrf_cache]
+        [&self.xmss_cache, &self.vrf_cache]
     }
 
     /// The two entries are of one build of one key: every file hash and build time is the same. What happened to the key
@@ -300,21 +296,25 @@ impl KeyEntry {
     fn check(&self) -> Result<(), String> {
         let path = self.key_path().map_err(|e| e.to_string())?;
         if path.to_string() != self.path {
-            return Err(format!("{}: chain_id, role and account give {path}", self.path));
+            return Err(format!("{}: chain_id, role, account and generation give {path}", self.path));
+        }
+        // The rest of the tool finds a key by its account, so a second generation beside the first would be mixed up.
+        if self.generation != 0 {
+            return Err(format!("{}: this pqkeygen has keys of generation 0 only", self.path));
         }
         let names = Names::new(&path, self.time);
-        let named = |f: &Option<FileInfo>, want: String| f.as_ref().is_none_or(|f| f.file == want);
         let same = |f: &Option<String>, want: String| f.as_ref().is_none_or(|f| *f == want);
         let good = same(&self.keystore, names.keystore())
             && same(&self.signing_protection, names.signing_protection())
-            && named(&self.treecache, names.treecache())
-            && named(&self.xmss_cache, names.xmsscache())
-            && self.vrf_cache.file == names.vrfcache();
+            && self.caches().map(|f| f.file.clone()) == names.caches();
         if !good {
             return Err(format!("{}: a file name does not fit the path and time", self.path));
         }
-        if self.treecache.is_some() == self.xmss_cache.is_some() {
-            return Err(format!("{}: want one of treecache and xmss_cache", self.path));
+        if self.b > 32 {
+            return Err(format!("{}: b = {} is not from 0 to 32", self.path, self.b));
+        }
+        if self.pruned != (self.b < 32) {
+            return Err(format!("{}: pruned does not fit b = {}", self.path, self.b));
         }
         for (what, h) in [("pubkey", &self.pubkey), ("vrf_root", &self.vrf_root)] {
             if hex::decode_array::<40>(h).is_none() {
@@ -330,17 +330,27 @@ impl KeyEntry {
     }
 }
 
-/// Says so if a manifest is of another version. Its fields can mean something else, so nothing else of it is read.
-fn other_version(bytes: &[u8]) -> Option<String> {
+fn version(bytes: &[u8]) -> Option<u32> {
     #[derive(serde::Deserialize)]
     struct Version {
         manifest_version: u32,
     }
-    let v = serde_json::from_slice::<Version>(bytes).ok()?.manifest_version;
+    Some(serde_json::from_slice::<Version>(bytes).ok()?.manifest_version)
+}
+
+/// Whether an older pqkeygen wrote the manifest. `None`: it is damaged, and nobody knows.
+pub fn is_older_manifest(bytes: &[u8]) -> Option<bool> {
+    version(bytes).map(|v| v < MANIFEST_VERSION)
+}
+
+/// Says so if a manifest is of another version. Its fields can mean something else, so nothing else of it is read.
+fn other_version(bytes: &[u8]) -> Option<String> {
+    let v = version(bytes)?;
+    let age = if v < MANIFEST_VERSION { "an old" } else { "a newer" };
     (v != MANIFEST_VERSION).then(|| {
         format!(
-            "manifest_version {v}, and this pqkeygen reads only {MANIFEST_VERSION}. Another version of pqkeygen made \
-             these keys. Use that version for them"
+            "manifest_version {v}, and this pqkeygen reads only {MANIFEST_VERSION}. These key files have {age} format. \
+             Use the version of pqkeygen that made them"
         )
     })
 }
@@ -490,24 +500,6 @@ pub fn ranges(v: &[u32]) -> String {
     parts.join(", ")
 }
 
-/// The ERC-8519 tree cache of a full key's leanVM cache: version 1, level 10, the `2^22` nodes. `None` for a
-/// pruned key, whose nodes are not the full tree's.
-pub fn erc8519_tree_cache(xmss_cache: &[u8]) -> Option<Vec<u8>> {
-    let full = xmss_cache.len() == 8 + (20 << 22) && xmss_cache[..8] == FULL_RANGE;
-    full.then(|| [&TREE_CACHE_HEADER[..], &xmss_cache[8..]].concat())
-}
-
-/// The leanVM cache of a full key's ERC-8519 tree cache, the reverse of [`erc8519_tree_cache`]. `None` for any other
-/// version, level or length.
-pub fn leanvm_cache(tree_cache: &[u8]) -> Option<Vec<u8>> {
-    let good = tree_cache.len() == 2 + (20 << 22) && tree_cache[..2] == TREE_CACHE_HEADER;
-    good.then(|| [&FULL_RANGE[..], &tree_cache[2..]].concat())
-}
-
-/// LE32 first leaf 0, LE32 last leaf 2^32 - 1.
-const FULL_RANGE: [u8; 8] = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
-const TREE_CACHE_HEADER: [u8; 2] = [1, 10];
-
 fn io(path: &FsPath) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |e| Error::Read(path.display().to_string(), e)
 }
@@ -545,7 +537,8 @@ fn key_files(out: &FsPath, key: Option<&str>) -> Result<Vec<String>, Error> {
     v.retain(|n| {
         let rest = n.strip_prefix("keystore-").or_else(|| n.strip_prefix("signing_protection-"));
         rest.is_some_and(|r| r.starts_with(&start))
-            && [".json", ".treecache", ".vrfcache", ".xmsscache"].iter().any(|x| n.ends_with(x))
+            // 0.1.0-alpha.5 and older wrote .treecache files. They still are files of a key.
+            && [".json", ".xmsscache", ".vrfcache", ".treecache"].iter().any(|x| n.ends_with(x))
     });
     Ok(v)
 }
@@ -783,9 +776,62 @@ pub fn done(out: &FsPath, path: &Path) -> Result<Option<KeyEntry>, Error> {
 /// The public parameter `P` of the key of `path` and `b` under a BIP-39 seed: the first 20 bytes of its public key. It
 /// comes from the seed and the leaf range alone, so it needs no build.
 pub fn public_param(seed: &[u8], path: &Path, b: u32) -> Result<[u8; 20], Error> {
+    let key = XmssKeyContext::pruned(&key_seeds(seed, path)?.xmss, b);
+    Ok(key.ok_or_else(|| Error::Folder(format!("{path}: b = {b}")))?.public_param())
+}
+
+/// The seeds of the key of `path` under a BIP-39 seed.
+pub fn key_seeds(seed: &[u8], path: &Path) -> Result<KeySeeds, Error> {
     let account_seed = derive::account_seed(seed, path).map_err(|e| Error::Folder(e.to_string()))?;
-    let job = XmssJob::new(&KeySeeds::from_account_seed(&account_seed).xmss, b);
-    Ok(*job.ok_or_else(|| Error::Folder(format!("{path}: b = {b}")))?.public_param())
+    Ok(KeySeeds::from_account_seed(&account_seed))
+}
+
+/// The first of `heights` at which the leanXMSS seed `xmss` gives one of `keys`. It compares the public parameter.
+fn find_height(xmss: &[u8; 32], keys: &[[u8; 40]], heights: impl Iterator<Item = u32>) -> Option<u32> {
+    let mut params = heights.filter_map(|b| Some((b, XmssKeyContext::pruned(xmss, b)?.public_param())));
+    params.find(|(_, p)| keys.iter().any(|k| k.starts_with(p))).map(|(b, _)| b)
+}
+
+/// The height at which the BIP-39 seed gives the public key `pubkey` at `path`. `None`: the key is of another seed or
+/// path.
+pub fn height_of(seed: &[u8], path: &Path, pubkey: &[u8; 40]) -> Option<u32> {
+    find_height(&key_seeds(seed, path).ok()?.xmss, &[*pubkey], 0..=32)
+}
+
+/// The height of a key in `keys` that comes from the leanXMSS seed `xmss` and has another height than `b`. ERC-8519 forbids
+/// one leanXMSS seed for two heights. The VRF secrets of the two keys would be the same too.
+pub fn other_height(xmss: &[u8; 32], b: u32, keys: &[[u8; 40]]) -> Option<u32> {
+    find_height(xmss, keys, (0..=32).filter(|h| *h != b))
+}
+
+/// The error for a key of [`other_height`] `h` in `place`. `here` says which height the key here has, `fix` what to do.
+pub fn two_heights(path: &Path, place: impl std::fmt::Display, h: u32, here: &str, fix: &str) -> Error {
+    Error::Folder(format!(
+        "{path}: {place} already has a key of height {h} for this index, and {here}. One index must not have keys of two \
+         heights. {fix}"
+    ))
+}
+
+/// Fails if the directory knows a key of `path` from this seed with another height than `b`: the manifest, a used-leaf file
+/// or `registered`, the public keys that registration files have for the index.
+pub fn one_height(out: &FsPath, path: &Path, seed: &[u8], b: u32, registered: &[[u8; 40]]) -> Result<(), Error> {
+    let mut known = registered.to_vec();
+    if exists(out)? {
+        known.extend(read_manifest(out)?.get(path).and_then(|e| hex::decode_array(&e.pubkey)));
+        for name in key_files(out, Some(&key_name(path)))?.iter().filter(|n| n.starts_with("signing_protection-")) {
+            let file = out.join(KEYS_DIR).join(name);
+            // A file that cannot be read stops the run where it is used.
+            let history = Interchange::parse_any(&fs::read(&file).map_err(io(&file))?);
+            known.extend(history.iter().flat_map(|h| h.pubkeys()));
+        }
+    }
+    other_height(&key_seeds(seed, path)?.xmss, b, &known).map_or(Ok(()), |h| Err(use_other_b(path, out, h, b)))
+}
+
+/// [`two_heights`] for a run with `--b`.
+pub fn use_other_b(path: &Path, place: &FsPath, h: u32, b: u32) -> Error {
+    let fix = format!("Use --b {h}, or another index. Nothing was changed or signed");
+    two_heights(path, place.display(), h, &format!("this run is for height {b}"), &fix)
 }
 
 /// Fails unless every finished key of the manifest comes from the BIP-39 seed `seed`. Two mnemonics have the same paths,
@@ -830,6 +876,18 @@ pub fn check_mnemonic(out: &FsPath, seed: &[u8]) -> Result<(), Error> {
                 file.display(),
                 ks.pubkey,
                 e.pubkey
+            )));
+        }
+        if ks.vrf_root.as_ref() != Some(&e.vrf_root) {
+            return Err(Error::Folder(format!(
+                "{} has another VRF root than {MANIFEST}. Nothing was changed",
+                file.display()
+            )));
+        }
+        if !e.has_heights_of(&ks) {
+            return Err(Error::Folder(format!(
+                "{} has another key height than {MANIFEST}. Nothing was changed",
+                file.display()
             )));
         }
     }
@@ -898,8 +956,8 @@ pub fn before_build(
 
 fn another_key(path: &Path, pubkey: &str) -> Error {
     Error::Folder(format!(
-        "{path}: this run gives another key than the one in the manifest (pubkey {pubkey}). Another --b, or one of the \
-         two builds had a fault. Nothing was changed. Use another directory for the new key"
+        "{path}: this run gives another key than the one in the manifest (pubkey {pubkey}). One of the two builds had a \
+         fault. Nothing was changed"
     ))
 }
 
@@ -923,6 +981,7 @@ fn read_history(out: &FsPath, path: &Path, time: u64, gvr: Option<&[u8; 32]>) ->
 /// A built key and how to store it.
 pub struct NewKey<'a> {
     pub spec: &'a KeySpec,
+    pub seeds: &'a KeySeeds,
     pub key: &'a KeyOutput,
     pub keystore: Option<&'a Keystore>,
     /// The chain's genesis validators root, for the key's empty EIP-8559 file. `None`, for raw test seeds, writes no such
@@ -953,6 +1012,12 @@ pub enum Written {
 pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Written, Error> {
     let NewKey { spec, key, run, .. } = *new;
     let path = &spec.path;
+    // Before anything is written.
+    load_caches(new.seeds, spec.b, &key.pubkey, &key.vrf_root, &key.xmss_cache, &key.vrf_cache)
+        .map_err(|what| Error::Check(format!("{path}: the {what} does not fit the key")))?;
+    let format = |name: &str, level| {
+        format!("ERC-8519 {name} cache: version 1 | level {level} | LE32 first | LE32 last | nodes")
+    };
     let _lock = Lock::acquire(out)?;
     let keys_dir = out.join(KEYS_DIR);
     create_private_dir(&keys_dir)?;
@@ -1035,21 +1100,10 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         written.push((name.clone(), sha256.clone()));
         Ok(FileInfo { file: name, format: format.into(), bytes: bytes.len() as u64, sha256 })
     };
-    let vrf_cache =
-        put(names.vrfcache(), "leanvm-0.25 leanVRF cache: LE32 first | LE32 last | cached nodes", &key.vrf_cache)?;
+    let [xmss_name, vrf_name] = names.caches();
+    let vrf_cache = put(vrf_name, &format("VRF", cache::vrf_level(spec.b)), &key.vrf_cache)?;
     step("vrfcache");
-    let (treecache, xmss_cache) = match erc8519_tree_cache(&key.xmss_cache) {
-        Some(tc) => {
-            if leanvm_cache(&tc).as_ref() != Some(&key.xmss_cache) {
-                return Err(Error::Check(format!("{path}: the .treecache does not give the nodes back")));
-            }
-            (Some(put(names.treecache(), "ERC-8519 tree cache: version 1 | level 10 | nodes", &tc)?), None)
-        }
-        None => {
-            let format = "leanvm-0.25 leanXMSS cache: LE32 first | LE32 last | level-10 nodes";
-            (None, Some(put(names.xmsscache(), format, &key.xmss_cache)?))
-        }
-    };
+    let xmss_cache = put(xmss_name, &format("XMSS", cache::XMSS_LEVEL), &key.xmss_cache)?;
     step("nodes");
     let keystore = match new.keystore {
         Some(ks) => Some(put(names.keystore(), "", ks.to_json().as_bytes())?.file),
@@ -1078,6 +1132,7 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         chain_id: path.chain_id,
         role: path.role as u32,
         account: path.account,
+        generation: path.generation,
         time,
         pubkey: hex::encode(&key.pubkey),
         vrf_root: hex::encode(&key.vrf_root),
@@ -1087,7 +1142,6 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         vrf_slots: [0, spec.last()],
         keystore,
         signing_protection: has_history.then(|| names.signing_protection()),
-        treecache,
         xmss_cache,
         vrf_cache,
         mnemonic_language: match run.mnemonic_languages.as_slice() {
@@ -1173,28 +1227,40 @@ pub fn check_caches(out: &FsPath, e: &KeyEntry) -> Result<(), Error> {
     Ok(())
 }
 
-/// Loads a finished key from its seeds and caches through leanVM, which checks the nodes against `pubkey` and the
-/// entry's VRF root. The caller vouches for `pubkey`: from a keystore, or from a test seed.
+/// Loads a key of height `b` from its seeds and the bytes of its two caches. It checks the nodes against `pubkey` and
+/// `vrf_root`, and the proofs of the first and the last slot. The error names the cache that does not fit.
+fn load_caches(
+    seeds: &KeySeeds,
+    b: u32,
+    pubkey: &[u8; 40],
+    vrf_root: &[u8; 40],
+    xmss: &[u8],
+    vrf: &[u8],
+) -> Result<(SigningKey, VrfKey), &'static str> {
+    let sk = cache::xmss_nodes(xmss, b)
+        .and_then(|nodes| SigningKey::load(&seeds.xmss, b, &LeanXmssPublicKey::from_bytes(pubkey), nodes));
+    let vrf = cache::vrf_leanvm(vrf, b).and_then(|bytes| VrfKey::from_cache_bytes(*seeds.vrf, vrf_root, bytes));
+    Ok((sk.ok_or("XMSS cache")?, vrf.ok_or("VRF cache")?))
+}
+
+/// Loads a finished key from its seeds and caches. The caller vouches for `pubkey`, `vrf_root` and the height of the entry:
+/// from a keystore whose password is checked, or from a test seed.
 pub fn load_key(
     out: &FsPath,
     e: &KeyEntry,
     seeds: &KeySeeds,
     pubkey: &[u8; 40],
-) -> Result<(LeanXmssExpandedSecretKey, VrfKey), Error> {
+    vrf_root: &[u8; 40],
+) -> Result<(SigningKey, VrfKey), Error> {
     let read = |f: &FileInfo| {
         let path = out.join(KEYS_DIR).join(&f.file);
         fs::read(&path).map_err(io(&path))
     };
-    let nodes = read(e.nodes())?;
-    let cache = if e.treecache.is_some() { leanvm_cache(&nodes) } else { Some(nodes) };
-    let sk = cache
-        .and_then(|c| {
-            LeanXmssExpandedSecretKey::from_cache_bytes(&seeds.xmss, &LeanXmssPublicKey::from_bytes(pubkey), &c)
-        })
-        .ok_or_else(|| Error::Check(format!("{} does not load under this seed and public key", e.nodes().file)))?;
-    let root: [u8; 40] = hex::decode_array(&e.vrf_root).ok_or_else(|| Error::Check("vrf_root".into()))?;
-    let vrf = VrfKey::from_cache_bytes(*seeds.vrf, &root, &read(&e.vrf_cache)?).ok_or_else(|| {
-        Error::Check(format!("{} does not load under this seed and the manifest's VRF root", e.vrf_cache.file))
-    })?;
-    Ok((sk, vrf))
+    let (xmss, vrf) = (read(&e.xmss_cache)?, read(&e.vrf_cache)?);
+    load_caches(seeds, e.b, pubkey, vrf_root, &xmss, &vrf).map_err(|what| {
+        let file = if what == "XMSS cache" { &e.xmss_cache.file } else { &e.vrf_cache.file };
+        Error::Check(format!(
+            "{file} is not the {what} of this key: another format, height, seed, public key or VRF root"
+        ))
+    })
 }

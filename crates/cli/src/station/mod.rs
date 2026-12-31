@@ -31,11 +31,12 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path as FsPath, PathBuf};
 
-use pqkeygen_backend::{Kind, Spec, SubtreeBackend, VrfJob, XmssJob};
+use pqkeygen_backend::{Kind, Spec, SubtreeBackend, VrfJob, XMSS_CACHED_LEVEL};
+use pqkeygen_core::cache::XMSS_LEVEL;
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
-use pqkeygen_core::keygen::{self, KeySpec, Options, VrfChoice};
-use pqkeygen_core::keystore::{Kdf, Keystore, encode_password};
+use pqkeygen_core::keygen::{self, KeyOutput, KeySpec, Options, VrfChoice};
+use pqkeygen_core::keystore::{self, Kdf, Keystore, encode_password};
 use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, MANIFEST, Manifest, OlderKey};
 use pqkeygen_core::validators::List;
@@ -47,8 +48,8 @@ use crate::progress::{self, View, hms};
 use crate::speed::Speed;
 use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use registration::{
-    Brought, IN_SIGNER, Public, check_older, forget_waiting, leaves_first, never_erased, readable,
-    registration_problems, root_problems, used_before,
+    Brought, IN_SIGNER, Public, check_exports, check_older, forget_waiting, is_public, leaves_first, never_erased,
+    readable, registration_problems, root_problems, used_before,
 };
 use state::{CKPT_DIR, CKPT_KEY, Expected, Mode, NetworkRecord, RUN_RECORD_VERSION, SUMMARY_FILE, SUMS_FILE, State};
 use term::Term;
@@ -180,16 +181,20 @@ struct Params {
     list: Option<List>,
 }
 
-/// Bytes that the public files of `n` keys of height `b` take on a stick, with room for the small files.
-fn key_bytes(b: u32, n: usize) -> u64 {
+/// Bytes of the nodes of a key of height `b`, with its leanXMSS nodes at `level`, and room for the small files.
+fn node_bytes(b: u32, level: u32) -> u64 {
     let vrf = VrfJob::new(&[0; 32], 0..=((1u64 << b) - 1) as u32).expect("non-empty");
-    let nodes = (1u64 << (b - 10)) * 20 + (vrf.nodes().end() - vrf.nodes().start() + 1) * 40;
-    (nodes + (64 << 10)) * n as u64
+    (1u64 << (b - level)) * 20 + (vrf.nodes().end() - vrf.nodes().start() + 1) * 40 + (64 << 10)
 }
 
-/// What the KEYSTORE USB needs: the keys and the checkpoints of the one in work.
+/// Bytes that the public files of `n` keys of height `b` take on a stick.
+fn key_bytes(b: u32, n: usize) -> u64 {
+    node_bytes(b, XMSS_LEVEL) * n as u64
+}
+
+/// What the KEYSTORE USB needs: the keys, and twice the nodes of the one in work for its checkpoints.
 fn keystore_need(b: u32, n: usize) -> u64 {
-    key_bytes(b, n + 2) + (4 << 20)
+    key_bytes(b, n) + 2 * node_bytes(b, XMSS_CACHED_LEVEL) + (4 << 20)
 }
 
 fn public_need(b: u32, n: usize) -> u64 {
@@ -835,10 +840,10 @@ impl<'a> Station<'a> {
                 continue;
             }
             if fixed.is_none() && p.network.chain_id != 1 {
-                self.say("Key height 32 makes a full key. A height from 10 to 31 makes a small trial key for a");
-                self.say("rehearsal. Trial keys may not be valid on mainnet.");
+                self.say("Key height 32 makes a full key. A height from 16 to 31 makes a small trial key for a");
+                self.say("rehearsal. Trial keys are for development networks only, never for mainnet.");
                 p.b = self.number("Key height", 32u32)?;
-                if !(pqkeygen_backend::MIN_B..=32).contains(&p.b) {
+                if !(protection::MIN_B..=32).contains(&p.b) {
                     continue;
                 }
             }
@@ -868,7 +873,7 @@ impl<'a> Station<'a> {
             self.say(&format!(
                 "Key height       {}{}",
                 p.b,
-                if p.b < 32 { " (TRIAL KEY, pruned)" } else { " (full key)" }
+                if p.b < 32 { " (TRIAL KEY, for development networks only)" } else { " (full key)" }
             ));
             self.say(&format!("Passes           {}", p.passes));
             self.say(&format!("Backend          {}", self.spec_name()));
@@ -894,12 +899,14 @@ impl<'a> Station<'a> {
             if let Some(ks) = check {
                 let pw = self.password_or_menu("Keystore password of these keys")?;
                 let json = std::fs::read_to_string(ks).map_err(|e| format!("{}: {e}", ks.display()))?;
-                match Keystore::from_json(&json).and_then(|k| k.decrypt(&pw)) {
-                    Ok(_) => return Ok(pw),
-                    Err(_) => {
+                match Keystore::from_json(&json).and_then(|k| k.check_password(&pw)) {
+                    Ok(()) => return Ok(pw),
+                    Err(keystore::Error::Checksum) => {
                         self.say("That password does not open the keystores.");
                         continue;
                     }
+                    // Another password does not help.
+                    Err(e) => return Err(format!("{}: {e}", ks.display())),
                 }
             }
             self.say("\nThe keystore password opens the key files. Your signer asks for it. It does");
@@ -1267,15 +1274,26 @@ impl<'a> Station<'a> {
 
     /// Screen 6, keystore USB: picked, erased, LUKS2 with a new passphrase other than the keystore password, mounted.
     /// `need` is the room for the run.
-    fn new_keystore_usb(&self, keystore_password: &str, need: u64, brought: &Brought) -> Result<Opened, String> {
+    /// `public` is the PUBLIC USB, if the station knows it by now.
+    fn new_keystore_usb(
+        &self,
+        keystore_password: &str,
+        need: u64,
+        brought: &Brought,
+        public: Option<&Disk>,
+    ) -> Result<Opened, String> {
         self.screen("KEYSTORE stick");
         let before = self.disk_names();
         self.say("Insert the KEYSTORE stick. The station erases and encrypts it (LUKS2).");
         self.say("It gets the keystores, the checkpoints and the run record.");
+        if public.is_some() {
+            self.say("Leave the PUBLIC stick in.");
+        }
         self.ask_or_menu("[Enter] when it is in")?;
         let hide = |d: &Disk| {
             let list = brought.is_stick(d).then_some("the stick with the files from your online computer");
-            never_erased(d).or(list)
+            let public = public.and_then(|p| is_public(d, p, self.host.is_same(p)));
+            never_erased(d).or(list).or(public)
         };
         let d = loop {
             let d = self.pick_disk("KEYSTORE", &hide, &before)?;
@@ -1433,9 +1451,14 @@ impl<'a> Station<'a> {
         };
         if !secret.made_here {
             check_older(brought.runs.iter(), p.network.chain_id, &p.accounts, &secret.seed[..])?;
+            check_exports(&brought.exports, p.network.chain_id, &p.accounts, p.b, &secret.seed[..])?;
         }
+        let public = match secret.made_here {
+            true => None,
+            false => Some(self.look_at_public(p.network.chain_id, &p.accounts, &secret.seed[..])?),
+        };
         let n = p.accounts.len();
-        let ks = self.new_keystore_usb(&password, keystore_need(p.b, n), &brought)?;
+        let ks = self.new_keystore_usb(&password, keystore_need(p.b, n), &brought, public.as_ref())?;
         let state = self.state(mode, &p, &secret, &brought);
         // Before the PUBLIC USB: a run that stops there can be resumed. The leaves come first, so that it has them.
         if !secret.made_here {
@@ -1487,6 +1510,7 @@ impl<'a> Station<'a> {
                 .map(|r| stick::Run {
                     folder: r.folder,
                     keys: r.keys.map(other_keys),
+                    older: r.older,
                     registered: r.registered.map(other_registered),
                 })
                 .collect();
@@ -1529,7 +1553,12 @@ impl<'a> Station<'a> {
                 }
                 for k in r.keys.iter().flatten().filter(|k| k.path == h.path) {
                     self.say(&format!("  in {}: {}", r.folder, backup::date(k.time)));
-                    if k.pubkey != h.pubkey {
+                    if k.b != h.b {
+                        self.say(&format!(
+                            "  with height {} in place of {}: one index must not have keys of two heights",
+                            k.b, h.b
+                        ));
+                    } else if k.pubkey != h.pubkey {
                         self.say("  with another public key: one of the two was not built right");
                     } else if k.time < older.as_ref().map_or(h.time, |o| o.time) {
                         older = Some(OlderKey { folder: r.folder.clone(), time: k.time });
@@ -1613,6 +1642,7 @@ impl<'a> Station<'a> {
         if earlier.keys.iter().any(|m| m.chain_id != chain_id || m.b != b || m.role != 0) {
             return Err("the keys differ in chain id, height or role; recover one kind at a time".into());
         }
+        keystore::check_height(chain_id, b).map_err(|e| e.to_string())?;
         let expected = earlier.keys.iter().map(|m| Expected {
             account: m.account,
             pubkey: m.pubkey.clone(),
@@ -1680,7 +1710,7 @@ impl<'a> Station<'a> {
         // The PUBLIC USB can still be in: it has a registration that the new stick needs, and is never erased here.
         let source = Brought::from_stick(&d);
         let need = keystore_need(b, p.accounts.len());
-        let ks = self.new_keystore_usb(&password, need, &source)?;
+        let ks = self.new_keystore_usb(&password, need, &source, None)?;
         let state = State { expected, ..self.state(Mode::Recover, &p, &secret, &source) };
         // The leaves first: a resumed run has them.
         earlier.store(&ks.root, state.started_unix)?;
@@ -1729,6 +1759,18 @@ impl<'a> Station<'a> {
             }
             self.say("This mnemonic, or its passphrase, is not the one this run started with.");
         };
+        // The command line can have put keys into the folder of a stopped run. A finished key is not built again.
+        for e in &manifest.keys {
+            let path = e.key_path().map_err(|e| e.to_string())?;
+            let p = output::public_param(&secret.seed[..], &path, e.b).map_err(|e| e.to_string())?;
+            if !e.pubkey.starts_with(&pqkeygen_core::hex::encode(&p)) {
+                self.on_stop.set(None);
+                return Err(format!(
+                    "the finished key {path} on this KEYSTORE stick is of another mnemonic. The mnemonic of this run \
+                     cannot rebuild it. Start again with another KEYSTORE stick. Keep this stick if you need its keys"
+                ));
+            }
+        }
         let existing = entries.iter().find_map(|e| e.keystore.as_ref()).map(|n| ks.root.join(KEYS_DIR).join(n));
         let password = self.keystore_password(existing.as_deref(), Some(&ks.luks))?;
         let pub_root = match state.mode {
@@ -1848,8 +1890,9 @@ impl<'a> Station<'a> {
                     let account_seed = derive::account_seed(&secret.seed[..], &path).map_err(|e| e.to_string())?;
                     let seeds = KeySeeds::from_account_seed(&account_seed);
                     let spec = KeySpec { path, b: state.b };
-                    let ks =
-                        |pk: &[u8; 40]| crate::make_keystore(&account_seed, password, pk, &path, Kdf::SCRYPT).map(Some);
+                    let ks = |key: &KeyOutput| {
+                        crate::make_keystore(&account_seed, password, key, spec, Kdf::SCRYPT).map(Some)
+                    };
                     let say = |line: &str| view.line(line, line);
                     let store = crate::Store {
                         keystore: &ks,
@@ -1966,7 +2009,11 @@ impl<'a> Station<'a> {
         s.push_str(&format!("leanvm        {}\n", output::LEANVM_DESCRIBE));
         s.push_str(&format!("iso sha256    {}\n", state.iso_sha256.as_deref().unwrap_or("unknown")));
         s.push_str(&format!("network       {} (chain id {})\n", state.network, state.chain_id));
-        s.push_str(&format!("key height    {}{}\n", state.b, if state.b < 32 { " (trial key, pruned)" } else { "" }));
+        s.push_str(&format!(
+            "key height    {}{}\n",
+            state.b,
+            if state.b < 32 { " (trial key, for development networks only)" } else { "" }
+        ));
         s.push_str(&format!("passes        {}\n", state.passes));
         s.push_str(&format!("mnemonic      {}\n", state.languages.join("|")));
         s.push_str("validators\n");
@@ -2048,7 +2095,8 @@ impl<'a> Station<'a> {
         self.say(&format!("\n{KEYBOARD}"));
         loop {
             let password = self.password_or_menu("Keystore password")?;
-            if first.as_ref().is_none_or(|k| k.decrypt(&password).is_ok()) {
+            let wrong = |k: &Keystore| matches!(k.check_password(&password), Err(keystore::Error::Checksum));
+            if !first.as_ref().is_some_and(wrong) {
                 return Ok(Some(password));
             }
             self.say("That password does not open the first keystore on this stick.");
@@ -2145,7 +2193,17 @@ impl<'a> Station<'a> {
             // Without the folder of this run, the registrations are those of an earlier run, under other names.
             let there = root.join(&own);
             let there = there.is_dir().then_some(there.as_path());
-            for why in registration_problems(&out, &manifest, there).iter().filter(|w| w.starts_with("PUBLIC")) {
+            let mut problems = registration_problems(&out, &manifest, there);
+            problems.retain(|w| w.starts_with("PUBLIC"));
+            // A file that differs is named already. This is one that only the PUBLIC stick has.
+            if problems.is_empty() {
+                let of_run = runs.iter().filter(|r| r.folder == own || r.folder == run.folder);
+                problems.extend(of_run.filter_map(|r| {
+                    let why = r.registered.as_ref().err()?;
+                    Some(format!("PUBLIC stick: {} cannot be read: {why}", r.folder))
+                }));
+            }
+            for why in problems {
                 bad += 1;
                 self.say(&format!("  FAIL  {why}"));
             }
@@ -2228,18 +2286,24 @@ fn key_problems(
         .and_then(|j| Keystore::from_json(&j).map_err(|e| e.to_string()));
     match ks {
         Ok(ks) if ks.pubkey != m.pubkey => check(Err("keystore pubkey differs from the manifest".into())),
-        Ok(ks) => match (password.map(|p| ks.decrypt(p)), pqkeygen_core::hex::decode_array::<40>(&ks.pubkey)) {
-            (None, Some(_)) => {}
-            (Some(Ok(seed)), Some(pubkey)) => {
-                let seeds = KeySeeds::from_account_seed(&seed);
-                if caches {
-                    check(output::load_key(out, m, &seeds, &pubkey).map(|_| ()).map_err(text));
-                } else if XmssJob::new(&seeds.xmss, m.b).is_none_or(|j| !pubkey.starts_with(j.public_param())) {
-                    check(Err("the keystore's seed is of another key".into()));
+        Ok(ks) if ks.vrf_root.as_ref() != Some(&m.vrf_root) => {
+            check(Err("keystore VRF root differs from the manifest".into()))
+        }
+        Ok(ks) if !m.has_heights_of(&ks) => check(Err("keystore key height differs from the manifest".into())),
+        Ok(ks) => {
+            let path = m.key_path().map_err(text);
+            let decode = pqkeygen_core::hex::decode_array::<40>;
+            match password.zip(path.ok()).map(|(pw, p)| ks.seeds(pw, p.chain_id, p.role)) {
+                None => {}
+                Some(Ok(seeds)) if caches => {
+                    let (pubkey, root) = (decode(&m.pubkey).expect("checked"), decode(&m.vrf_root).expect("checked"));
+                    check(output::load_key(out, m, &seeds, &pubkey, &root).map(|_| ()).map_err(text));
                 }
+                Some(Ok(_)) => {}
+                Some(Err(keystore::Error::Checksum)) => check(Err("the password does not open the keystore".into())),
+                Some(Err(e)) => check(Err(e.to_string())),
             }
-            _ => check(Err("the password does not open the keystore".into())),
-        },
+        }
         Err(e) => check(Err(format!("keystore: {e}"))),
     }
     problems
@@ -2251,7 +2315,7 @@ fn of_this_run(root: &FsPath, state: &State) -> Result<(), String> {
     let mut known = std::collections::BTreeSet::new();
     for &a in &state.accounts {
         let n = output::Names::new(&Path::validator(state.chain_id, a).map_err(|e| e.to_string())?, state.started_unix);
-        known.extend([n.treecache(), n.vrfcache(), n.xmsscache()]);
+        known.extend(n.caches());
     }
     let dir = root.join(KEYS_DIR);
     let entries = match std::fs::read_dir(&dir) {
@@ -2307,7 +2371,7 @@ fn copy_public(out: &FsPath, pub_root: &FsPath, m: &KeyEntry, manifest: &Manifes
     synced.map_err(|e| public_failed(format!("{}: {e}", pub_root.display())))
 }
 
-/// A treecache has 80 MiB.
+/// An XMSS cache of a full key has 10 MiB.
 const MAX_PUBLIC_FILE: u64 = 256 << 20;
 
 /// Every file under `root/validator_keys`, the manifest and the summary, as `sha256  relative/path` lines, sorted.

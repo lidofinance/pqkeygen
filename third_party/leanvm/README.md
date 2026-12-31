@@ -15,10 +15,13 @@ workspace excludes `third_party` and uses these crates as path dependencies. Car
 `UPSTREAM` lists the copied paths and the patches applied on top. `ci/check-leanvm-vendor.sh` rebuilds this directory
 from upstream and fails if one byte differs. Nothing else here is pqkeygen's.
 
-## Patch
+## Patches
 
 `patches/leanvm-expose-subtrees.patch` (in the pqkeygen repo root) is commit 627b0d85 of the `feat/expose-subtrees`
 branch of github.com/cnupy/leanVM, written by `git format-patch`. It exposes the subtree code that key generation
 already uses: `lean_xmss::internals::{subtree, surrogate, CACHED_LEVEL}` and `lean_vrf::internals::{subtrees, surrogate,
 layer}`, with tests. pqkeygen's key contexts, fold and cache writer (`crates/backend/src/tree.rs`) call them. Drop the
 patch when upstream has the change.
+
+`patches/leanvm-expose-wots-sign.patch` changes `pub(crate)` to `pub` for `lean_xmss::internals::wots_sign`. pqkeygen
+signs with it from an ERC-8519 cache of level 13 (`crates/core/src/signer.rs`), which leanVM does not load.

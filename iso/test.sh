@@ -27,8 +27,9 @@ docker run --rm "${kvm[@]}" -v "$here:/src:ro" -v "$iso:/iso/$(basename "$iso"):
 set -euo pipefail
 trap "chown -R $HOST_UID /work" EXIT
 echo "Acquire::https::CaInfo \"/run/host-ca.crt\";" >/etc/apt/apt.conf.d/99host-ca
-apt-get update -qq --snapshot "$SNAPSHOT"
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --snapshot "$SNAPSHOT" \
+echo "APT::Update::Error-Mode \"any\";" >/etc/apt/apt.conf.d/80error-mode
+bash /src/retry.sh apt-get update -qq --snapshot "$SNAPSHOT"
+DEBIAN_FRONTEND=noninteractive bash /src/retry.sh apt-get install -y -qq --no-install-recommends --snapshot "$SNAPSHOT" \
     qemu-system-x86 ovmf mtools exfatprogs python3 xorriso >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; exit 1; }
 rc=0
 for s in "$@"; do

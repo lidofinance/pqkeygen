@@ -4,12 +4,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use lean_xmss::LeanXmssPublicKey;
+use pqkeygen_core::cache;
 use pqkeygen_core::derive::{self, KeySeeds, Path as KeyPath};
 use pqkeygen_core::hex;
-use pqkeygen_core::keystore::{self, Kdf};
+use pqkeygen_core::keystore::{self, Kdf, Public};
 use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, Names};
-use pqkeygen_core::protection::{self, Interchange, occasional_leaf};
+use pqkeygen_core::protection::{self, Interchange, OCCASIONAL_COUNT, occasional_leaf};
 use pqkeygen_core::register::{self, Eip8483};
+use pqkeygen_core::signer::SigningKey;
 use serde_json::Value;
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -70,7 +73,7 @@ fn list_file(dir: &Path, data: Value) -> PathBuf {
     f
 }
 
-/// `generate` of a pruned b = 12 bundle for accounts 0 and 1 in `dir/out`, with no keystore.
+/// `generate` of a pruned b = 16 bundle for accounts 0 and 1 in `dir/out`, with no keystore.
 fn generate_with(dir: &Path, extra: &[&str]) -> Output {
     let file = network_file(dir);
     let o = run(generate_cmd(dir, &["--network-file", file.to_str().unwrap()], extra));
@@ -83,7 +86,7 @@ fn generate_cmd(dir: &Path, network: &[&str], extra: &[&str]) -> Command {
     let mut c = Command::new(bin());
     c.arg("generate")
         .args(network)
-        .args(["--validators", "0..2", "--b", "12", "--pruned"])
+        .args(["--validators", "0..2", "--b", "16", "--pruned"])
         .args(["--no-keystore", "--allow-network", "--no-passphrase", "--i-accept-single-pass", "--mnemonic-file"])
         .arg(m)
         .arg("--out")
@@ -152,7 +155,7 @@ fn from_mnemonic(dir: &Path) -> Vec<String> {
     vec![
         "--from-mnemonic".into(),
         "--b".into(),
-        "12".into(),
+        "16".into(),
         "--pruned".into(),
         "--no-passphrase".into(),
         "--i-accept-single-pass".into(),
@@ -199,14 +202,21 @@ fn check_entry(e: &Value, out: &Path, account: u32, bls: &str) -> (u32, Vec<u8>)
     // The leaf is ERC-8570's for this message, on a key with no history.
     let bls48: [u8; 48] = hex::decode_array(bls).unwrap();
     let msg = register::pop_message(Eip8483::HegotaDevnet1, CHAIN.into(), &bls48, &pk);
-    assert_eq!(Some(leaf), occasional_leaf(&msg, &[], 1 << 12));
+    assert_eq!(Some(leaf), occasional_leaf(&msg, &[]));
     // The signature is leanVM's `sign` of that message at that leaf.
     let seeds = KeySeeds::from_account_seed(
         &derive::account_seed(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], &path(account)).unwrap(),
     );
-    let sk = lean_xmss::LeanXmssExpandedSecretKey::pruned(&seeds.xmss, 12).unwrap();
+    let sk = lean_xmss::LeanXmssExpandedSecretKey::pruned(&seeds.xmss, 16).unwrap();
     assert_eq!(calldata[130..], lean_xmss::sign(&sk, &msg, leaf).to_bytes());
     (leaf, calldata)
+}
+
+/// ERC-8570's leaf for the proof of a key whose history has `used`.
+fn next_leaf(pubkey: &str, bls: &str, used: u32) -> u32 {
+    let (pk, bls) = (hex::decode_array(pubkey).unwrap(), hex::decode_array(bls).unwrap());
+    let message = register::pop_message(Eip8483::HegotaDevnet1, CHAIN.into(), &bls, &pk);
+    occasional_leaf(&message, &[(used, used)]).unwrap()
 }
 
 fn history(file: &Path, account_pk: &str) -> Vec<(u32, u32)> {
@@ -214,18 +224,22 @@ fn history(file: &Path, account_pk: &str) -> Vec<(u32, u32)> {
     f.history(&hex::decode_array(account_pk).unwrap())
 }
 
-/// Adds an ERC-8519 keystore to a pruned test key, which generate never does, so keystore mode can be run on
-/// a key that builds in a second.
+/// Adds an ERC-8519 keystore to a key that [`generate_with`] made. `generate` has no KDF costs as low as the tests use.
 fn add_keystore(out: &Path, path: &KeyPath, kdf: Kdf) {
     let seed = derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
     let account_seed = derive::account_seed(&seed[..], path).unwrap();
     let mut all = output::read_manifest(out).unwrap();
     let m = all.get(path).unwrap().clone();
-    let pk = hex::decode_array::<40>(&m.pubkey).unwrap();
-    let ks = keystore::encrypt(&account_seed, PASSWORD, &pk, &path.to_string(), kdf).unwrap();
+    let [pk, root] = [&m.pubkey, &m.vrf_root].map(|h| hex::decode_array::<40>(h).unwrap());
+    let ks = keystore::encrypt(&account_seed, PASSWORD, &public(&pk, &root), path, kdf).unwrap();
     std::fs::write(out.join(KEYS_DIR).join(m.names().keystore()), ks.to_json()).unwrap();
     all.put(KeyEntry { keystore: Some(m.names().keystore()), ..m });
     std::fs::write(out.join("manifest.json"), all.to_json()).unwrap();
+}
+
+/// The public part of a trial key of height 16.
+fn public<'a>(pubkey: &'a [u8; 40], vrf_root: &'a [u8; 40]) -> Public<'a> {
+    Public { pubkey, xmss_b: 16, vrf: Some((vrf_root, 16)) }
 }
 
 /// Copies `out` without the EIP-8559 files and registrations.
@@ -276,22 +290,24 @@ fn mnemonic_and_keystore_give_the_same_registration() {
     let ks_args = ["--no-history", "--keystore-password-file", pw.to_str().unwrap()];
     let o = run(register_cmd(&dir, &out2, &ks_args));
     assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("WARNING: TRIAL KEYS of height 16, for development networks only"), "{}", stderr(&o));
     let second = registrations(&out2);
     for a in 0..2usize {
         assert_eq!(hex::decode(second[a]["calldata"].as_str().unwrap()).unwrap(), calls[a].1, "account {a}");
     }
 
-    // With the updated EIP-8559 files and the registration lost, the leaf is used, so the next one up is taken (ERC-8570).
+    // With the updated EIP-8559 files and the registration lost, the leaf is used, and ERC-8570 gives another one.
     std::fs::remove_dir_all(out2.join("pq_registrations")).unwrap();
     let o = run(register_cmd(&dir, &out2, &ks_args[1..]));
     assert!(o.status.success(), "{}", stderr(&o));
     let third = registrations(&out2);
     for a in 0..2usize {
         let leaf = calls[a].0;
-        assert_eq!(third[a]["leaf_index"], (leaf + 1) % (1 << 12));
+        let next = next_leaf(&entry(&out2, a as u32).pubkey, BLS[a], leaf);
+        assert_eq!(third[a]["leaf_index"], next);
         let file = sp(&out2, a as u32);
         let pk = entry(&out2, a as u32).pubkey;
-        assert_eq!(history(&file, &pk), vec![(leaf, leaf), ((leaf + 1) % 4096, (leaf + 1) % 4096)]);
+        assert_eq!(history(&file, &pk), vec![(leaf, leaf), (next, next)]);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -368,7 +384,7 @@ fn refusals() {
     // A key whose leaves are all used: refused, and its file is unchanged.
     let pk0 = hex::decode_array::<40>(&entry(&out, 0).pubkey).unwrap();
     let mut used = Interchange::new(gvr());
-    for leaf in 0..4096 {
+    for leaf in 0..OCCASIONAL_COUNT {
         used.record(&pk0, leaf);
     }
     protection::write(&f0, &used).unwrap();
@@ -430,14 +446,15 @@ fn a_registered_key_does_not_sign_again() {
     let first = newest(&out)[0].clone();
     let leaf = used(0);
 
-    // Again: no password is needed, and no new file is written.
-    let o = run(register_list(&dir, &out, one(None), &[]));
+    // Again: no new file is written. The password is needed, because the keystore says which VRF root is right.
+    refused(&mut register_list(&dir, &out, one(None), &[]), &out, "pass --keystore-password-file");
+    let o = run(register_list(&dir, &out, one(None), &extra));
     assert!(o.status.success() && stderr(&o).contains("0 signed, 1 signed before"), "{}", stderr(&o));
     assert_eq!((files(&out).len(), used(0)), (1, leaf.clone()));
 
     // Another sweep threshold needs --accept-changes, and then the old signature is in a new call.
     refused(&mut register_list(&dir, &out, one(Some(64)), &extra), &out, "Pass --accept-changes");
-    let o = run(register_list(&dir, &out, one(Some(64)), &["--accept-changes"]));
+    let o = run(register_list(&dir, &out, one(Some(64)), &extra).arg("--accept-changes"));
     assert!(stderr(&o).contains("CHANGED: the sweep threshold was 0 ETH, now 64 ETH"), "{}", stderr(&o));
     assert!(o.status.success());
     let second = newest(&out)[0].clone();
@@ -600,7 +617,8 @@ fn deposit_file_validators_file_and_check() {
     std::fs::copy(&list, dir.join("validators.json")).unwrap();
     let mut c = Command::new(bin());
     c.args(["register", "--yes", "--allow-network", "--registration-contract", "hegota-devnet-1", "--network-file"]);
-    let o = run(c.arg(&net).arg("--from-json").arg(&list).arg("--out").arg(&out));
+    c.arg(&net).arg("--from-json").arg(&list).arg("--out").arg(&out);
+    let o = run(c.args(["--keystore-password-file", &pw]));
     assert!(o.status.success() && stderr(&o).contains("0 signed, 2 signed before"), "{}", stderr(&o));
     assert!(stderr(&o).contains(&code), "the same code on both screens");
 
@@ -699,8 +717,10 @@ fn networks_without_a_known_contract() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const FULL32_SEED: &[u8; 32] = b"full32-TEST-seed-NOT-A-REAL-KEY!";
+
 /// The output directory of the full test key, for `--bundle`: `dir` as it is, or a copy in `to` of a key folder from
-/// before `validator_keys`, which had the same files under other names.
+/// before `validator_keys`, which had leanVM's caches.
 fn full32_out(dir: &Path, to: &Path) -> PathBuf {
     if dir.join(KEYS_DIR).exists() {
         return dir.to_path_buf();
@@ -708,32 +728,47 @@ fn full32_out(dir: &Path, to: &Path) -> PathBuf {
     let mut m: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
     let n = Names::new(&KeyPath::validator(1, 0).unwrap(), m["created_unix"].as_u64().unwrap());
     std::fs::create_dir_all(to.join(KEYS_DIR)).unwrap();
-    for (old, field, new) in
-        [("keystore.treecache", "treecache", n.treecache()), ("vrf.cache", "vrf_cache", n.vrfcache())]
-    {
-        std::fs::copy(dir.join(old), to.join(KEYS_DIR).join(&new)).unwrap();
-        m[field]["file"] = new.into();
+    let pubkey = hex::decode_array(m["pubkey"].as_str().unwrap()).unwrap();
+    let [xmss, vrf] = ["xmss.cache", "vrf.cache"].map(|f| std::fs::read(dir.join(f)).unwrap());
+    let key = SigningKey::from_leanvm_cache(FULL32_SEED, &LeanXmssPublicKey::from_bytes(&pubkey), &xmss).unwrap();
+    let erc = [key.cache_file(), cache::vrf_file(32, &vrf)];
+    for ((bytes, field), new) in erc.iter().zip(["xmss_cache", "vrf_cache"]).zip(n.caches()) {
+        std::fs::write(to.join(KEYS_DIR).join(&new), bytes).unwrap();
+        m[field] =
+            serde_json::json!({ "file": new, "format": "", "bytes": bytes.len(), "sha256": output::sha256_hex(bytes) });
     }
-    m["xmss_cache"] = Value::Null;
-    m["mnemonic_language"] = "none".into(); // missing in the oldest manifests
     m["time"] = m["created_unix"].clone();
+    // Today's path, and the fields that the oldest manifests do not have.
+    m["path"] = KeyPath::validator(1, 0).unwrap().to_string().into();
+    m["generation"] = 0.into();
+    for (field, value) in [
+        ("mnemonic_language", "none".into()),
+        ("vrf_choice", "auto".into()),
+        ("passes", serde_json::to_value(output::PassesRecord::default()).unwrap()),
+        ("ecc", "unknown".into()),
+        ("ecc_warning", true.into()),
+    ] {
+        if m[field].is_null() {
+            m[field] = value;
+        }
+    }
     let doc = serde_json::json!({ "manifest_version": output::MANIFEST_VERSION, "tool": "pqkeygen", "keys": [m] });
     std::fs::write(to.join("manifest.json"), doc.to_string()).unwrap();
     to.to_path_buf()
 }
 
-/// The full 2^32-leaf test key (test-seed mode, PQKEYGEN_FULL32_DIR; skipped when missing) signs from its .treecache:
-/// there is no .xmsscache. The history goes to a file of the test, never into the shared directory.
+/// The full 2^32-leaf test key (test-seed mode, PQKEYGEN_FULL32_DIR; skipped when missing) signs from its
+/// ERC-8519 caches. The history goes to a file of the test, never into the shared directory.
 #[test]
-fn full_test_key_from_its_treecache() {
+fn full_test_key_from_its_caches() {
     if pqkeygen_backend::conformance::full32().is_none() {
         return;
     }
     let dir = tmp("full32");
     let bundle = full32_out(Path::new(&std::env::var("PQKEYGEN_FULL32_DIR").unwrap()), &dir.join("key"));
     let [e] = &output::read_manifest(&bundle).unwrap().keys[..] else { panic!("one key") };
-    assert!(e.treecache.is_some() && !bundle.join(KEYS_DIR).join(e.names().xmsscache()).exists());
-    let seed = hex::encode(b"full32-TEST-seed-NOT-A-REAL-KEY!");
+    assert!(!e.pruned && e.xmss_cache.bytes == 10_485_770);
+    let seed = hex::encode(FULL32_SEED);
     let list = list_file(&dir, serde_json::json!([{ "pubkey": BLS[0], "sweep_threshold": 2048 }]));
     let file = dir.join("sp.json");
     let mut c = Command::new(bin());
@@ -754,7 +789,7 @@ fn full_test_key_from_its_treecache() {
     let regs = registrations(&dir);
     let calldata = hex::decode(regs[0]["calldata"].as_str().unwrap()).unwrap();
     let leaf = register::check_validator_calldata(Eip8483::Pr13058, CHAIN.into(), &calldata).unwrap();
-    assert!(leaf < 1 << 20);
+    assert!(leaf < OCCASIONAL_COUNT);
     assert_eq!(calldata[128..130], [0x08, 0x00], "big-endian sweep threshold");
     let f = protection::read(&file, &gvr()).unwrap().unwrap();
     assert_eq!(f.history(&calldata[48..88].try_into().unwrap()), vec![(leaf, leaf)]);
@@ -796,8 +831,9 @@ fn ethstaker_uses_the_same_folder() {
     let o = run(register_cmd(&dir, &out, &["--keystore-password-file", pw.to_str().unwrap()]));
     assert!(o.status.success(), "{}", stderr(&o));
     for (p, theirs) in paths.iter().zip(theirs) {
-        let next = (theirs[0].0 + 1) % (1 << 12);
-        assert_eq!(used(p), [theirs[0], (next, next)], "the same message, so the next leaf up");
+        let e = output::done(&out, p).unwrap().unwrap();
+        let next = next_leaf(&e.pubkey, BLS[p.account as usize], theirs[0].0);
+        assert_eq!(used(p), [theirs[0], (next, next)], "the same message at another leaf");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -835,7 +871,7 @@ fn ethstaker_reads_the_same_list() {
         let mut c = Command::new(&python);
         c.arg("-I").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ci/ethstaker-from-json.py")).arg(&checkout);
         c.arg(dir.join("validators.json")).arg(network_file(&dir)).arg(dir.join("mnemonic.txt"));
-        c.arg("4096").arg(start.unwrap_or("-")).arg(files(&out).pop().unwrap());
+        c.arg("65536").arg(start.unwrap_or("-")).arg(files(&out).pop().unwrap());
         let o = run(c);
         eprintln!("{}", String::from_utf8_lossy(&o.stdout));
         assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stdout));
@@ -875,7 +911,7 @@ fn a_second_copy_is_refused() {
     // generate names it too, and the other key registers.
     assert!(
         stderr(&generate_with(&dir, &[]))
-            .contains("WARNING: m/5326/3600/31337/0/1 is a second copy of the key in pqkeygen-older")
+            .contains("WARNING: m/5326/3600/31337/0/1/0 is a second copy of the key in pqkeygen-older")
     );
     let list = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
     let o = run(register_list(&dir, &out, list, &mnemonic.iter().map(String::as_str).collect::<Vec<_>>()));
@@ -956,6 +992,260 @@ fn a_registration_of_a_foreign_key_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A key that pqkeygen up to 0.1.0-alpha.5 registered has a used leaf outside today's range. Its proof is used again, the
+/// leaf stays in the used-leaf file, and a registration for another contract is at a new leaf.
+#[test]
+fn a_registration_at_a_leaf_of_the_old_range() {
+    let dir = tmp("old-range");
+    let (out, pw) = with_keystores(&dir);
+    let keystore = ["--keystore-password-file", pw.as_str()];
+    let list = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    let k = entry(&out, 0);
+    let seed = derive::mnemonic_to_seed(MNEMONIC, "").unwrap();
+    let seeds = KeySeeds::from_account_seed(&derive::account_seed(&seed[..], &path(0)).unwrap());
+    let sk = lean_xmss::LeanXmssExpandedSecretKey::pruned(&seeds.xmss, 16).unwrap();
+    let (leaf, xmss_pubkey) = (54_321, sk.public_key().to_bytes());
+    let vrf_root = hex::decode_array(&k.vrf_root).unwrap();
+    let bls_pubkey = hex::decode_array(BLS[0]).unwrap();
+    let eip8483 = Eip8483::HegotaDevnet1;
+    let message = register::pop_message(eip8483, CHAIN.into(), &bls_pubkey, &xmss_pubkey);
+    let signature = lean_xmss::sign(&sk, &message, leaf).to_bytes();
+    let pq_data = [xmss_pubkey, vrf_root].concat().try_into().unwrap();
+    let calldata = register::validator_calldata(eip8483, &bls_pubkey, &pq_data, 0, &signature);
+    let request = register::Request { eip8483, chain_id: CHAIN, bls_pubkey, sweep_threshold: 0 };
+    let registration = register::Registration { request, xmss_pubkey, vrf_root, leaf, signature, calldata };
+    plant(&out, register::Entry { index: 0, network_name: "pqkeygen-test".into(), registration });
+
+    let o = run(&mut register_list(&dir, &out, list.clone(), &keystore));
+    assert!(o.status.success() && stderr(&o).contains("signed before at leaf 54321"), "{}", stderr(&o));
+    assert_eq!(newest(&out)[0].registration.leaf, leaf);
+    assert_eq!(history(&sp(&out, 0), &k.pubkey), [(leaf, leaf)]);
+
+    let c = register_list(&dir, &out, list, &keystore);
+    let args = c.get_args().map(|a| if a == "hegota-devnet-1" { "hegota-devnet-2".into() } else { a.to_owned() });
+    let o = run(Command::new(bin()).args(args));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let used = history(&sp(&out, 0), &k.pubkey);
+    assert!(used.len() == 2 && used[0] == (leaf, leaf) && used[1].1 < OCCASIONAL_COUNT, "{used:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A keystore whose public parameter is not of its seed is refused before the caches are read.
+#[test]
+fn a_keystore_with_another_public_parameter() {
+    let dir = tmp("public-param");
+    let (out, pw) = with_keystores(&dir);
+    let mut all = output::read_manifest(&out).unwrap();
+    let mut k = all.get(&path(0)).unwrap().clone();
+    let mut pubkey = hex::decode_array::<40>(&k.pubkey).unwrap();
+    pubkey[0] ^= 1;
+    let root = hex::decode_array(&k.vrf_root).unwrap();
+    let seed = derive::account_seed(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], &path(0)).unwrap();
+    let ks = keystore::encrypt(&seed, PASSWORD, &public(&pubkey, &root), &path(0), Kdf::Pbkdf2 { c: 16 }).unwrap();
+    std::fs::write(out.join(KEYS_DIR).join(k.names().keystore()), ks.to_json()).unwrap();
+    std::fs::write(out.join(KEYS_DIR).join(&k.names().caches()[0]), "damaged").unwrap();
+    std::fs::remove_file(sp(&out, 0)).unwrap();
+    let mut file = Interchange::new(gvr());
+    file.add_key(&pubkey);
+    protection::write(&out.join(KEYS_DIR).join(k.names().signing_protection()), &file).unwrap();
+    k.pubkey = hex::encode(&pubkey);
+    all.put(k);
+    std::fs::write(out.join("manifest.json"), all.to_json()).unwrap();
+    let list = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    let extra = ["--keystore-password-file", pw.as_str()];
+    refused(&mut register_list(&dir, &out, list, &extra), &out, "the public parameter P differs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The public key and the VRF root of a registration are the keystore's. With another root in the manifest, or the keystore
+/// of another key, nothing is signed, and no older registration goes into a new file.
+#[test]
+fn the_registration_has_to_fit_the_keystore() {
+    let dir = tmp("keystore-root");
+    let (out, pw) = with_keystores(&dir);
+    let keystore = ["--keystore-password-file", pw.as_str()];
+    let manifest = out.join("manifest.json");
+    let good = std::fs::read_to_string(&manifest).unwrap();
+    let bad = good.replace(&entry(&out, 0).vrf_root, &"ee".repeat(40));
+    assert_ne!(good, bad);
+    let why = "the manifest's VRF root is not the keystore's";
+    let list = |a: usize| serde_json::json!([{ "pubkey": BLS[a], "index": a }]);
+
+    std::fs::write(&manifest, &bad).unwrap();
+    refused(&mut register_list(&dir, &out, list(0), &keystore), &out, why);
+    std::fs::write(&manifest, &good).unwrap();
+    let o = run(&mut register_list(&dir, &out, list(0), &keystore));
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    // Signed before: in the list, and beside another key of the list, which must not sign either.
+    std::fs::write(&manifest, &bad).unwrap();
+    refused(register_list(&dir, &out, list(0), &keystore).arg("--accept-changes"), &out, why);
+    refused(&mut register_list(&dir, &out, list(1), &keystore), &out, why);
+    std::fs::write(&manifest, &good).unwrap();
+
+    // The keystore of key 1 under the name and path of key 0. The checksum does not cover the path.
+    let file = |a| out.join(KEYS_DIR).join(entry(&out, a).names().keystore());
+    let own = std::fs::read(file(0)).unwrap();
+    let other = std::fs::read_to_string(file(1)).unwrap();
+    std::fs::write(file(0), other.replace(&path(1).to_string(), &path(0).to_string())).unwrap();
+    let why = "the manifest's public key is not the keystore's";
+    refused(&mut register_list(&dir, &out, list(0), &keystore), &out, why);
+    refused(&mut register_list(&dir, &out, list(1), &keystore), &out, why);
+    std::fs::write(file(0), own).unwrap();
+    let o = run(&mut register_list(&dir, &out, list(1), &keystore));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--from-mnemonic` takes the VRF root of a key that has signed before from its keystore, after the password check. Here
+/// somebody changed the root in the manifest and in the clear field of the keystore.
+#[test]
+fn from_mnemonic_checks_the_keystore_of_a_registered_key() {
+    let dir = tmp("mnemonic-root");
+    let (out, pw) = with_keystores(&dir);
+    let password = ["--keystore-password-file", pw.as_str()];
+    let list = |a: usize| serde_json::json!([{ "pubkey": BLS[a], "index": a }]);
+    assert!(run(&mut register_list(&dir, &out, list(0), &password)).status.success());
+    let mnemonic = from_mnemonic(&dir);
+    let mnemonic: Vec<&str> = mnemonic.iter().map(String::as_str).collect();
+    let both = [&mnemonic[..], &password].concat();
+
+    let k = entry(&out, 0);
+    let (manifest, file) = (out.join("manifest.json"), out.join(KEYS_DIR).join(k.names().keystore()));
+    let good = [&manifest, &file].map(|f| std::fs::read_to_string(f).unwrap());
+    let bad = "ee".repeat(40);
+    for (f, text) in [&manifest, &file].iter().zip(&good) {
+        std::fs::write(f, text.replace(&k.vrf_root, &bad)).unwrap();
+    }
+    // Key 1 signs, and key 0 would go along with the changed root. Then key 0 in the list.
+    refused(&mut register_list(&dir, &out, list(1), &both), &out, "wrong password, or the keystore was modified");
+    let mut c = register_list(&dir, &out, list(0), &both);
+    refused(c.arg("--accept-changes"), &out, "wrong password, or the keystore was modified");
+    for (f, text) in [&manifest, &file].iter().zip(&good) {
+        std::fs::write(f, text).unwrap();
+    }
+
+    refused(&mut register_list(&dir, &out, list(1), &mnemonic), &out, "pass --keystore-password-file");
+    // Only the manifest changed: the mnemonic check compares it with the keystore before anything else.
+    std::fs::write(&manifest, good[0].replace(&k.vrf_root, &bad)).unwrap();
+    refused(&mut register_list(&dir, &out, list(1), &both), &out, "has another VRF root than manifest.json");
+    std::fs::write(&manifest, &good[0]).unwrap();
+    let away = dir.join("away.json");
+    std::fs::rename(&file, &away).unwrap();
+    refused(
+        &mut register_list(&dir, &out, list(1), &both),
+        &out,
+        "is missing. Put it back, or make it again with generate --force. Nothing was signed",
+    );
+    std::fs::rename(&away, &file).unwrap();
+    let o = run(&mut register_list(&dir, &out, list(1), &both));
+    assert!(o.status.success() && stderr(&o).contains("1 signed, 0 signed before"), "{}", stderr(&o));
+    let now = newest(&out);
+    assert_eq!(now.len(), 2);
+    assert!(now.iter().all(|e| hex::encode(&e.registration.vrf_root) != bad));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The way out if the keystore of a registered key is gone: `generate --force` writes it again and keeps the used leaves.
+/// The key does not sign again, and the other key of the folder can register.
+#[test]
+fn a_lost_keystore_of_a_registered_key_is_made_again() {
+    let dir = tmp("lost-keystore");
+    let (out, pw) = with_keystores(&dir);
+    let password = ["--keystore-password-file", pw.as_str()];
+    let list = |a: usize| serde_json::json!([{ "pubkey": BLS[a], "index": a }]);
+    assert!(run(&mut register_list(&dir, &out, list(0), &password)).status.success());
+    let mnemonic = from_mnemonic(&dir);
+    let both = [&mnemonic.iter().map(String::as_str).collect::<Vec<_>>()[..], &password].concat();
+    let (first, used, key) = (newest(&out).remove(0), std::fs::read(sp(&out, 0)).unwrap(), entry(&out, 0));
+    assert_eq!(history(&sp(&out, 0), &key.pubkey), [(first.registration.leaf, first.registration.leaf)]);
+
+    std::fs::remove_file(out.join(KEYS_DIR).join(key.names().keystore())).unwrap();
+    let why = "is missing. Put it back, or make it again with generate --force. Nothing was signed";
+    refused(&mut register_list(&dir, &out, list(1), &both), &out, why);
+    refused(&mut register_list(&dir, &out, list(0), &password), &out, why);
+
+    generate_with(&dir, &["--force"]);
+    // The run had --no-keystore.
+    add_keystore(&out, &path(0), Kdf::Pbkdf2 { c: 16 });
+    assert_eq!(std::fs::read(sp(&out, 0)).unwrap(), used, "the used leaves stay");
+    assert_eq!((entry(&out, 0).pubkey, entry(&out, 0).time), (key.pubkey, key.time));
+
+    let o = run(&mut register_list(&dir, &out, list(1), &both));
+    assert!(o.status.success() && stderr(&o).contains("1 signed, 0 signed before"), "{}", stderr(&o));
+    let now = newest(&out);
+    assert_eq!(now.len(), 2);
+    assert_eq!(now[0].registration.calldata, first.registration.calldata);
+    assert_eq!(std::fs::read(sp(&out, 0)).unwrap(), used);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key made with --no-keystore: the build says which VRF root is right. It has to be in the list for that.
+#[test]
+fn a_registered_key_without_a_keystore_is_built_again() {
+    let dir = tmp("no-keystore-root");
+    generate_with(&dir, &[]);
+    let out = dir.join("out");
+    let mnemonic = from_mnemonic(&dir);
+    let mnemonic: Vec<&str> = mnemonic.iter().map(String::as_str).collect();
+    let one = |a: usize| serde_json::json!([{ "pubkey": BLS[a], "index": a }]);
+    let both = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }, { "pubkey": BLS[1], "index": 1 }]);
+    assert!(run(&mut register_list(&dir, &out, one(0), &mnemonic)).status.success());
+
+    refused(&mut register_list(&dir, &out, one(1), &mnemonic), &out, "has no keystore that proves its VRF root");
+    refused(&mut register_list(&dir, &out, one(0), &[]), &out, "the key has no keystore. Use --from-mnemonic");
+    let manifest = out.join("manifest.json");
+    let good = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, good.replace(&entry(&out, 0).vrf_root, &"ee".repeat(40))).unwrap();
+    let mut c = register_list(&dir, &out, both.clone(), &mnemonic);
+    refused(c.arg("--accept-changes"), &out, "the key rebuilt from the mnemonic");
+    std::fs::write(&manifest, good).unwrap();
+    let o = run(&mut register_list(&dir, &out, both, &mnemonic));
+    let text = stderr(&o);
+    assert!(o.status.success() && text.contains("1 signed, 1 signed before"), "{text}");
+    assert!(
+        text.contains("Keys to build  2, about ") && text.contains("signed before, built again to check it"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The keystore of a key in the old format, and one of another network under the right name.
+#[test]
+fn a_keystore_that_does_not_fit_is_named() {
+    let dir = tmp("old-format");
+    let (out, pw) = with_keystores(&dir);
+    let k = entry(&out, 0);
+    let file = out.join(KEYS_DIR).join(k.names().keystore());
+    let list = serde_json::json!([{ "pubkey": BLS[0], "index": 0 }]);
+    let extra = ["--keystore-password-file", pw.as_str()];
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for field in ["chain_id", "role", "vrf_root"] {
+        old.as_object_mut().unwrap().remove(field).unwrap();
+    }
+    std::fs::write(&file, old.to_string()).unwrap();
+    refused(&mut register_list(&dir, &out, list.clone(), &extra), &out, "this keystore has the old format");
+
+    let seed = derive::account_seed(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], &path(0)).unwrap();
+    let [pk, root] = [&k.pubkey, &k.vrf_root].map(|h| hex::decode_array::<40>(h).unwrap());
+    let other = KeyPath::validator(2, 0).unwrap();
+    let mut ks = keystore::encrypt(&seed, PASSWORD, &public(&pk, &root), &other, Kdf::Pbkdf2 { c: 16 }).unwrap();
+    ks.path = path(0).to_string();
+    std::fs::write(&file, ks.to_json()).unwrap();
+    refused(&mut register_list(&dir, &out, list.clone(), &extra), &out, "this keystore is for chain id 2 and role 0");
+
+    // Another VRF height under a right checksum: the manifest shows it before a cache is read.
+    let heights = Public { pubkey: &pk, xmss_b: 16, vrf: Some((&root, 17)) };
+    let ks = keystore::encrypt(&seed, PASSWORD, &heights, &path(0), Kdf::Pbkdf2 { c: 16 }).unwrap();
+    std::fs::write(&file, ks.to_json()).unwrap();
+    let why = "the manifest's key height is not the keystore's";
+    refused(&mut register_list(&dir, &out, list.clone(), &extra), &out, why);
+    let mnemonic = from_mnemonic(&dir);
+    let mnemonic: Vec<&str> = mnemonic.iter().map(String::as_str).collect();
+    refused(&mut register_list(&dir, &out, list, &mnemonic), &out, "has another key height than manifest.json");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The end of a run names the registrations that the file has and the list does not.
 #[test]
 fn registrations_outside_the_list_are_named() {
@@ -995,7 +1285,10 @@ fn a_changed_vrf_root_without_a_manifest() {
     let text = stderr(&o);
     assert!(!o.status.success() && text.contains("Pass --yes to confirm that"), "{text}");
     assert!(text.contains("signed before, built again to check it") && !text.contains("not again"), "{text}");
-    assert!(text.contains("Keys to build  2, about ") && text.contains("1 of them signed before."), "{text}");
+    assert!(
+        text.contains("Keys to build  2, about ") && text.contains("1 of them signed before and have no keystore"),
+        "{text}"
+    );
     assert!(!text.contains("rebuilding b="), "{text}");
     plant(&out, right.with_vrf_root([0xee; 40]).unwrap());
     let o = run(&mut register_list(&dir, &out, list, &mnemonic));

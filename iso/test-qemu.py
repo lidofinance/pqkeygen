@@ -345,6 +345,15 @@ def keystore_usb(q):
     return out
 
 
+def look_at_public(q, plug=False):
+    """With an own mnemonic the station reads the PUBLIC stick before it erases the KEYSTORE stick."""
+    q.expect(r"Insert the PUBLIC stick.*?\[Enter\] when it is in: ", 60)
+    if plug:
+        q.plug("pub")
+    q.send("")
+    q.ask(r"Disk number.*?: ", "")
+
+
 def used_public(q):
     """The PUBLIC stick is in already and is used as it is."""
     q.ask(r"\[Enter\] when it is in: ", "", 60)
@@ -402,7 +411,7 @@ def public_side(before, tag, indices, reg_hash):
     check(f"{tag}: the registration file has the sha256 on the screen",
           len(regs) > 0 and hashlib.sha256(now[regs[-1]]).hexdigest() == reg_hash)
     entries = json.loads(now[regs[-1]])
-    got = [(int(e["path"].split("/")[-1]), e["bls_pubkey"], e["sweep_threshold"]) for e in entries]
+    got = [(int(e["path"].split("/")[-2]), e["bls_pubkey"], e["sweep_threshold"]) for e in entries]
     want = [(i, bls(i + 1), 64 if i == indices[-1] else 0) for i in indices]
     check(f"{tag}: one registration for each validator of the list", got == want, str([g[0] for g in got]))
     with open(f"{work}/registration-{tag}.json", "wb") as f:
@@ -424,15 +433,18 @@ def details(q, count, b):
     q.ask(r"Again: ", PW)
 
 
-def usb(q):
+def usb(q, own_mnemonic=False):
+    if own_mnemonic:
+        look_at_public(q, plug=True)
     out = keystore_usb(q)
     print("   | " + "\n   | ".join(out.strip().splitlines()[-3:]))
     q.expect(r"\[Enter\] when it is in: ", 60)
-    q.plug("pub")
+    if not own_mnemonic:
+        q.plug("pub")
     q.send("")
     out = q.expect(r"Disk number.*?: ")
     print("   | " + "\n   | ".join(out.strip().splitlines()[-3:]))
-    check("PUBLIC disk offered as NEW, the KEYSTORE disk not offered", "NEW" in out and "LUKS" not in out)
+    check("PUBLIC disk offered, the KEYSTORE disk not", "LUKS" not in out and ("NEW" in out or own_mnemonic))
     q.send("")
     out = q.ask(r"\[o\] another stick   \[f\] erase and format this one   \[m\] menu: ", "f")
     check("a stick without a file system is not used as it is", "it has no FAT32 or exFAT file system" in out)
@@ -646,7 +658,7 @@ def scenario_resume():
         out = q.ask(r"Mnemonic accepted: .*?\[Y/n\]: ", "")
         check("mnemonic language detected", "language english" in out)
         q.ask(r"Mnemonic passphrase.*?: ", "")
-        usb(q)
+        usb(q, own_mnemonic=True)
         q.expect(r"key 2 of 3", 1800)
         # A unit is stored when all its nodes are built, which is an eighth of this key.
         q.expect(r"This key +\[[#-]+\] +[3-7]\d%", 900)
@@ -728,7 +740,7 @@ def scenario_cut():
         q.ask(r"Word +1 of 24: ", MNEMONIC24)
         q.ask(r"\[Y/n\]: ", "")
         q.ask(r"Mnemonic passphrase.*?: ", "")
-        usb(q)
+        usb(q, own_mnemonic=True)
         q.expect(stored, 1800)
         q.slow_writes("ks", 8192)
         before = q.written("ks")
@@ -736,7 +748,7 @@ def scenario_cut():
         while q.written("ks") < before + (24 << 10) and time.time() < end:
             time.sleep(0.2)
         check("cut: the KEYSTORE stick was taking the key", q.written("ks") >= before + (24 << 10))
-        check("cut: nothing of it is on the PUBLIC stick", not any("cache" in f for f in stick_files("pub")))
+        check("cut: nothing of it is on the PUBLIC stick", not any(f.endswith("cache") for f in stick_files("pub")))
     finally:
         q.kill()
     print("QEMU killed while key 1 was written (power cut)")
@@ -746,12 +758,12 @@ def scenario_cut():
         q.expect(stored, 1800)
         q.slow_writes("pub", 4096)
         end = time.time() + 120
-        while not any("cache" in f for f in stick_files("pub")) and time.time() < end:
+        while not any(f.endswith("cache") for f in stick_files("pub")) and time.time() < end:
             time.sleep(0.2)
     finally:
         q.kill()
     now = stick_files("pub")
-    check("cut: the PUBLIC stick has a part of key 1", any("cache" in f for f in now)
+    check("cut: the PUBLIC stick has a part of key 1", any(f.endswith("cache") for f in now)
           and not any(f.endswith("manifest.json") for f in now), str(sorted(now)))
     print("QEMU killed while key 1 was copied to the PUBLIC stick (power cut)")
     q = Qemu("cut-3", disks=("ks", "pub"))
@@ -796,6 +808,7 @@ def scenario_register():
         q.ask(r"Choice: ", "2")
         bring(q)
         brought_details(q, 2, 16)
+        look_at_public(q)
         out = keystore_usb(q)
         check("register: the stick with the list is not offered for the keystores", "Not offered: " in out
               and "FAT32" not in out)
@@ -826,7 +839,8 @@ def scenario_later():
         q.send("")
         q.ask(r"Choice: ", "2")
         bring(q)
-        brought_details(q, 6, 12)
+        brought_details(q, 6, 16)
+        look_at_public(q)
         keystore_usb(q)
         used_public(q)
         start(q)
@@ -911,6 +925,7 @@ def scenario_backup():
         q.ask(r"Choice: ", "2")
         bring(q)
         brought_details(q, 2, 16)
+        look_at_public(q)
         keystore_usb(q)
         used_public(q)
         start(q)

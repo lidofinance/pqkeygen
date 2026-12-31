@@ -48,8 +48,8 @@ of a tree with that node in it. This happened once. The first full CPU build of 
 A wrong node has these results:
 
 - The public key is not the one that the mnemonic gives.
-- While its `.treecache` exists, the key works, except for the 1,024 leaves under the wrong node. Their signatures fail
-  verification.
+- While its `.xmsscache` exists, the key works, except for 8,192 leaves. A signer computes the subtree of 8,192 leaves
+  around a wrong node again, and the result does not fit the cache. Signatures at these leaves fail verification.
 - If the cache is lost, a rebuild from the mnemonic gives the correct tree and another public key. The registered key is
   lost for good.
 - Security does not suffer. Nobody knows the one-time keys behind a wrong node.
@@ -165,8 +165,8 @@ marker as easily as a unit. The passes add nothing against that attacker.
   password in text helpers. It also covers the secrets of a leanVRF subtree, whose largest block has 3.7 MB.
 - The mnemonic, passphrase, BIP-39 seed, account seeds and key seeds sit in `Zeroizing` buffers.
 - leanVM's key contexts (`crates/backend/src/tree.rs`) wipe their seed copies and the VRF secrets of each subtree.
-  leanVM's `LeanXmssExpandedSecretKey` (used for the cache check) wipes its seed and `SK.prf` on drop. Its `VrfKey` does
-  not wipe its seed copy.
+  leanVM's `LeanXmssExpandedSecretKey` (used for the cache check) and the key that signs (`crates/core/src/signer.rs`)
+  wipe their seed and `SK.prf` on drop. leanVM's `VrfKey` does not wipe its seed copy.
 - The process disables core dumps (`RLIMIT_CORE = 0`), marks itself non-dumpable (Linux only) and sets umask 077. It
   does not lock memory. The caches are large and GPU drivers map a lot.
 - GPU backends receive the seed and every intermediate value. `wipe` zeroes every device and host-visible buffer after
