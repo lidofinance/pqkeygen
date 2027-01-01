@@ -16,7 +16,8 @@ You answer questions and type no commands. This is the recommended way to make k
 
 You need:
 
-- **A PC.** Secure Boot and ECC memory make it safer. [Which ISO](#which-iso) says what each ISO runs on.
+- **A PC** with at least 4 GB of memory. Secure Boot and ECC memory make it safer. [Which ISO](#which-iso) says what
+  each ISO runs on.
 - **Three USB sticks**: one for the ISO, one KEYSTORE stick and one PUBLIC stick. A full key takes about 13 MB on each
   of the last two. The build needs 180 MB more on the KEYSTORE stick. The station erases the KEYSTORE stick. It uses a
   PUBLIC stick with FAT32 or exFAT as it is, and leaves your files on it alone.
@@ -43,7 +44,17 @@ To register the keys, you also need a list of your validators:
 |---|---|---|
 | `nvidia` | an NVIDIA GPU | RTX 5060 Ti, 2 passes: 28 min 41 s, measured with the command line |
 | `vulkan` | an AMD or Intel GPU, also one inside the processor | estimates of the station for 2 passes: 8 h on an AMD laptop (Renoir), 34 h on an Intel N100 |
+| `rocm` | an AMD GPU, best an RX 7000 or RX 9000 card, with ROCm or Vulkan | see `vulkan` |
+| `sycl` | an Intel Arc card, with SYCL or Vulkan | [tell us](../README.md#feedback) the two times that it shows |
 | `cpu` | the CPU | i7-13700, 8 threads: about 7 h a pass (an estimate) |
+
+The `rocm` ISO measures ROCm (`hip`) and Vulkan for some seconds, shows both times and takes the faster one. The `sycl`
+ISO does the same with SYCL and Vulkan. If one of the two does not run on your GPU, the station uses the other one. If
+neither runs, the CPU builds the keys. On the screen before the build, `o` changes to the other one.
+
+The `sycl` ISO has Intel's driver for Arc A and Arc B cards and for the graphics chips in Intel processors since the 11th
+generation. The `rocm` ISO has ROCm code for RX 6000, 7000 and 9000 cards, Vega cards and the graphics chips in
+Ryzen processors. Other GPUs use Vulkan.
 
 On every ISO the CPU checks each key before it is written: it computes a random sample of the key's nodes again
 ([checks](checks.md)).
@@ -301,6 +312,24 @@ an error, for example a stick that was pulled out.
 Type the mnemonic again, also if the station made it. The station keeps the finished keys. It completes the folder of
 the run on the PUBLIC stick, or makes it again on another stick.
 
+If a build on the `rocm` or `sycl` ISO says `no part finished for 10 minutes`, turn the computer off. Start it again,
+resume the run, and press `o` on the screen before the build. The other backend goes on with what is built. You can also
+resume the run with the `vulkan` ISO.
+
+If the GPU stops with an error, the station leaves that backend out until the computer starts again. Resume goes on with
+the next one, and in the end with the CPU.
+
+**If a node of a key is wrong**, the CPU's check fails and the run stops. The check takes a sample of each key. Finished
+keys of the run can be wrong too, and those that the same GPU built in other runs.
+
+- If a GPU built a finished key of the run, or a part of it, the run ends for good. The same happens if the station is not
+  sure. Resume, registration and backup refuse the run on every computer. Do not use its keys. Start a new run with
+  another KEYSTORE stick and another PUBLIC stick, or format both on another computer first. You can use the same mnemonic.
+- If not, resume builds the key again from the start. The station leaves every GPU backend out that built a part of the
+  key, until the computer starts again.
+
+The same rule holds if the speed test before a resume finds a wrong node.
+
 A power cut can damage the file system of the PUBLIC stick. If the station cannot write to that stick, take another one,
 or repair this one on another computer. The keys are safe on the KEYSTORE stick.
 
@@ -401,6 +430,8 @@ You need Docker, bash and git. `iso/build.sh` takes the output of `container/bui
     container/build.sh cpu && iso/build.sh                 # out/iso/pqkeygen-cpu.iso
     container/build.sh cuda && iso/build.sh -v nvidia      # out/iso/pqkeygen-nvidia.iso
     container/build.sh vulkan && iso/build.sh -v vulkan    # out/iso/pqkeygen-vulkan.iso
+    container/build.sh rocm && iso/build.sh -v rocm        # out/iso/pqkeygen-rocm.iso
+    container/build.sh sycl && iso/build.sh -v sycl        # out/iso/pqkeygen-sycl.iso
 
 Check the ISO against its `.sha256` file. Then [write it to a stick](#write-the-iso).
 

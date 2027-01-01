@@ -8,7 +8,7 @@ use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::validators::{File, List};
 use sha2::{Digest, Sha256};
 
-use crate::register::other_record;
+use crate::register::{FAILED_RUN, other_record};
 pub use crate::register::{RUN_RECORD, RUN_RECORD_VERSION};
 use pqkeygen_core::output::OlderKey;
 pub const CKPT_DIR: &str = "checkpoints";
@@ -154,7 +154,7 @@ impl State {
             Ok(b) => {
                 let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("{RUN_RECORD}: {e}"))?;
                 if v["version"] != RUN_RECORD_VERSION {
-                    return Err(other_record(&v["version"].to_string()));
+                    return Err(other_record(&v["version"]));
                 }
                 serde_json::from_value(v).map(Some).map_err(|e| format!("{RUN_RECORD}: {e}"))
             }
@@ -170,6 +170,15 @@ impl State {
     /// Writes the record (temporary file, fsync, rename, fsync of the directory).
     pub fn save(&self, root: &Path) -> Result<(), String> {
         pqkeygen_core::ckpt::write_private(&path(root), self.to_json().as_bytes()).map_err(|e| e.to_string())?;
+        pqkeygen_core::output::sync_dir(root).map_err(|e| e.to_string())
+    }
+
+    /// Marks the run on the stick as failed for good: no station and no command line goes on with it or signs with its keys.
+    pub fn fail(&self, root: &Path) -> Result<(), String> {
+        let mut v = serde_json::to_value(self).expect("serializes");
+        v["version"] = FAILED_RUN.into();
+        let text = serde_json::to_string_pretty(&v).expect("serializes");
+        pqkeygen_core::ckpt::write_private(&path(root), text.as_bytes()).map_err(|e| e.to_string())?;
         pqkeygen_core::output::sync_dir(root).map_err(|e| e.to_string())
     }
 

@@ -6,6 +6,7 @@
 //!   pqkeygen register --network NAME --from-json FILE --out DIR [options]
 //!   pqkeygen validators-file | check-registration   (on an online computer, before and after register)
 //!   pqkeygen station   (the menu of the offline keygen ISO; see station/mod.rs)
+//!   pqkeygen speed --backend B   (one backend's speed test; the station runs it, see speed.rs)
 //!
 //! Secrets never come as flags. The mnemonic, BIP-39 passphrase and keystore password come from the terminal (no
 //! echo) or from files (`/dev/fd/N` works). Without --mnemonic-file, stdin must be a terminal.
@@ -183,6 +184,8 @@ fn main() -> ExitCode {
         "check-registration" => lists::check_registration(args),
         #[cfg(target_os = "linux")]
         "station" => station::run(args),
+        #[cfg(target_os = "linux")]
+        "speed" => speed::run(args),
         #[cfg(not(target_os = "linux"))]
         "station" => Err("the station runs on Linux only (the offline keygen ISO)".into()),
         "-h" | "--help" | "help" => {
@@ -584,7 +587,10 @@ fn generate(mut args: Args) -> Result<(), String> {
                 password.as_ref().map(|pw| make_keystore(&account_seed, pw, key, spec, kdf)).transpose()
             };
             let store = Store { keystore: &ks, gvr: Some(&gvr), force, seed: Some(&seed[..]), second_copy_of: None };
-            let new = build_one(&mut c, &seeds, &spec, &store, &say)?;
+            let new = build_one(&mut c, &seeds, &spec, &store, &say).map_err(|e| match e.fault {
+                Fault::WrongNode => e.why + &also_suspect(&c.out),
+                _ => e.why,
+            })?;
             built += usize::from(new);
             match view {
                 Some(view) if new => view.key_done(path.account, "OK"),
@@ -611,6 +617,25 @@ fn gpu_temp() -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 fn gpu_temp() -> Option<String> {
     None
+}
+
+/// After a wrong node: the finished keys in `out` that a GPU built, or can have built a part of. Other wrong nodes can be in
+/// them. The backend that runs now need not be the one that gave the wrong node.
+fn also_suspect(out: &std::path::Path) -> String {
+    let keys = match output::read_manifest(out) {
+        Ok(m) => m.keys,
+        Err(e) => return format!("\nThe finished keys in {} can be wrong too: {e}", out.display()),
+    };
+    let paths: Vec<&str> = keys.iter().filter(|k| !k.cpu_only()).map(|k| k.path.as_str()).collect();
+    if paths.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nFinished keys in {} that a GPU built can be wrong too: a check of a key samples its nodes. Do not register or \
+         import them. Build them again with another backend in a new folder:\n  {}",
+        out.display(),
+        paths.join("\n  ")
+    )
 }
 
 /// Prints the mnemonic's word list. A detected list is confirmed on a terminal, default yes: a wrong list would
@@ -677,6 +702,52 @@ struct Store<'a> {
     second_copy_of: Option<output::OlderKey>,
 }
 
+/// Why [`build_one`] stopped.
+struct BuildError {
+    why: String,
+    fault: Fault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// The backend gave an error. What it built until then stays.
+    Backend,
+    /// The CPU's checks refuse a node of this key. No build uses its checkpoints again.
+    WrongNode,
+    /// The memory of the computer.
+    Memory,
+    Other,
+}
+
+impl Fault {
+    fn of(e: &keygen::Error) -> Self {
+        match e {
+            keygen::Error::Backend(_) => Self::Backend,
+            keygen::Error::Verify(_) => Self::WrongNode,
+            keygen::Error::Memory(_) => Self::Memory,
+            keygen::Error::Ckpt(_) | keygen::Error::Invalid(_) => Self::Other,
+        }
+    }
+}
+
+impl From<String> for BuildError {
+    fn from(why: String) -> Self {
+        Self { why, fault: Fault::Other }
+    }
+}
+
+impl From<&str> for BuildError {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl From<BuildError> for String {
+    fn from(e: BuildError) -> Self {
+        e.why
+    }
+}
+
 /// Builds one key, stores it with [`output::write_key`], then removes its checkpoints. `say` gets every log line,
 /// without the path. `false` if another process finished the key in the meantime.
 fn build_one(
@@ -685,7 +756,7 @@ fn build_one(
     spec: &KeySpec,
     store: &Store,
     say: &(dyn Fn(&str) + Sync),
-) -> Result<bool, String> {
+) -> Result<bool, BuildError> {
     let path = spec.path;
     let elsewhere = |e: &output::KeyEntry| {
         say(&format!("another pqkeygen finished this key first (pubkey {}); its files stay", e.pubkey));
@@ -694,22 +765,22 @@ fn build_one(
     say(&format!("building b={} on {}", spec.b, c.backend.info().kind));
     let r = keygen::build_key(seeds, spec, c.backend.as_mut(), &c.ckpt_dir, &c.ckpt_key, &c.opts, say);
     // Wipe the device after every key, also after a failure.
-    let wiped = c.backend.wipe();
+    let wiped = c.backend.wipe().map_err(|e| BuildError { why: e.to_string(), fault: Fault::Backend });
     let key = match r {
         Ok(key) => key,
         Err(e) => {
             // The other process has removed the checkpoints this build was using.
             if !store.force
-                && !matches!(e, keygen::Error::Verify(_))
+                && matches!(Fault::of(&e), Fault::Backend | Fault::Other)
                 && let Ok(Some(e)) = output::done(&c.out, &path)
             {
-                wiped.map_err(|e| e.to_string())?;
+                wiped?;
                 return elsewhere(&e);
             }
-            return Err(format!("{path}: {e}"));
+            return Err(BuildError { why: format!("{path}: {e}"), fault: Fault::of(&e) });
         }
     };
-    wiped.map_err(|e| e.to_string())?;
+    wiped?;
     let ks = (store.keystore)(&key)?;
     let new = output::NewKey {
         spec,
@@ -730,7 +801,8 @@ fn build_one(
             return Err(format!(
                 "{path}: another process stored another key (pubkey {}) while this one was built. Nothing was changed",
                 e.pubkey
-            ));
+            )
+            .into());
         }
     };
     keygen::remove_checkpoints(&c.ckpt_dir, &path).map_err(|e| e.to_string())?;

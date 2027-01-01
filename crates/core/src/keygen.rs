@@ -56,6 +56,9 @@ pub enum Error {
     Ckpt(#[from] ckpt::Error),
     #[error("VERIFICATION FAILED: {0}")]
     Verify(String),
+    /// A memory fault of the computer. It says nothing about the backend.
+    #[error("VERIFICATION FAILED, a memory fault: {0}")]
+    Memory(String),
     #[error("{0}")]
     Invalid(String),
 }
@@ -234,6 +237,8 @@ pub struct Report {
     pub vrf_choice: String,
     /// The backend that built the leanVRF nodes.
     pub vrf_backend: String,
+    /// Every backend that built a part of the key, in earlier runs too: see [`builders`].
+    pub builders: Vec<String>,
     /// Builds of every cached node, and what chose the number: `default` (the device kind) or `flag`.
     pub passes: u32,
     pub passes_chosen_by: String,
@@ -298,7 +303,7 @@ fn read_units<const L: usize>(store: &UnitStore, first: u64, count: u64) -> Resu
         let body = store
             .load(j0, n as u32)
             .ok_or_else(|| Error::Invalid(format!("unit {j0} vanished")))?
-            .map_err(|why| Error::Invalid(format!("unit changed after it was checked: {why}")))?;
+            .map_err(|why| Error::Memory(format!("unit changed after it was checked: {why}")))?;
         nodes.extend_from_slice(body.as_chunks::<L>().0);
         j0 += n;
     }
@@ -314,16 +319,16 @@ fn check_accepted<const L: usize>(what: &str, cache: &[u8], digests: &[[u8; 32]]
     if same {
         return Ok(());
     }
-    Err(Error::Verify(format!(
-        "a {what} node changed after it was checked: a memory fault, or another process uses the same checkpoints"
+    Err(Error::Memory(format!(
+        "a {what} node changed after it was checked, or another process uses the same checkpoints"
     )))
 }
 
 /// Builds and verifies one validator's leanXMSS key and leanVRF tree. Checkpoints go under `ckpt_root`; the
 /// caller removes them ([`remove_checkpoints`]) once the output is stored.
 ///
-/// A failed verification removes them too. It says that some node is wrong, but not which others are: a rerun would take
-/// the units over and draw new samples, which can miss them.
+/// A failed verification notes that beside them, and no build uses them again. It says that some node is wrong, but not
+/// which others are: a rerun would take the units over and draw new samples, which can miss them.
 pub fn build_key(
     seeds: &KeySeeds,
     spec: &KeySpec,
@@ -333,11 +338,22 @@ pub fn build_key(
     opts: &Options,
     log: Log,
 ) -> Result<KeyOutput, Error> {
+    let dir = checkpoint_dir(ckpt_root, &spec.path);
+    let io = |e| ckpt::Error::Io(dir.display().to_string(), e);
+    if dir.join(FAILED).try_exists().map_err(io)? {
+        set_aside(ckpt_root, &spec.path).map_err(io)?;
+    }
+    // Under their new name nothing uses them, so it does not matter if this fails.
+    let _ = clear_failed(ckpt_root, &spec.path);
     let r = build_and_verify(seeds, spec, backend, ckpt_root, ckpt_key, opts, log);
-    let Err(Error::Verify(why)) = r else { return r };
-    Err(Error::Verify(match remove_checkpoints(ckpt_root, &spec.path) {
-        Ok(()) => format!("{why}. The checkpoints of this key are removed: the next run builds all of it again"),
-        Err(e) => format!("{why}. Delete {} before the next run: {e}", ckpt_root.display()),
+    let (kind, why): (fn(String) -> Error, _) = match &r {
+        Err(Error::Verify(why)) => (Error::Verify, why),
+        Err(Error::Memory(why)) => (Error::Memory, why),
+        _ => return r,
+    };
+    Err(kind(match r.as_ref().map_err(|e| note_failed(ckpt_root, &spec.path, e)) {
+        Err(Err(e)) => format!("{why}. Delete {} before the next run: {e}", dir.display()),
+        _ => format!("{why}. The next run builds all of this key again"),
     }))
 }
 
@@ -357,6 +373,7 @@ fn build_and_verify(
         return Err(Error::Invalid(format!("--passes {n_passes}: 1 to {MAX_PASSES}")));
     }
     let vrf_on_device = vrf_on_backend(opts.vrf, &info)?;
+    let builders = add_builder(ckpt_root, &spec.path, &info.to_string())?;
     let ecc_before = ecc::read_in(&opts.edac_dir);
     let job = XmssJob::new(&seeds.xmss, spec.b).ok_or_else(|| Error::Invalid(format!("b = {}", spec.b)))?;
     let p = *job.public_param();
@@ -373,6 +390,7 @@ fn build_and_verify(
         vrf_choice: opts.vrf.to_string(),
         passes: n_passes,
         passes_chosen_by: if opts.passes.is_some() { "flag" } else { "default" }.into(),
+        builders,
         ..Report::default()
     };
     let threads = Cpu::new(opts.threads).threads();
@@ -409,19 +427,23 @@ fn build_and_verify(
         progress: &opts.progress.vrf,
     };
 
+    // At once: the other tree can go on for minutes.
+    let note = |e: &Error| {
+        let _ = note_failed(ckpt_root, &spec.path, e);
+    };
     let cpu_vrf = |log: Log| -> Result<TreeCounts, Error> {
         let mut cpu = Cpu::new(opts.threads);
         let mut compute = |j0: u64, n: u64, out: &mut [[u8; 40]]| {
             cpu.vrf_subtree_roots(&vrf_job, j0..j0 + n, out).map_err(Error::from)
         };
-        passes::run_tree(&vjob(1), &mut compute, &vrecompute, log)
+        passes::run_tree(&vjob(1), &mut compute, &vrecompute, log).inspect_err(note)
     };
 
     let xmss = |backend: &mut dyn SubtreeBackend| -> Result<TreeCounts, Error> {
         let mut compute = |j0: u64, n: u64, out: &mut [[u8; 20]]| {
             backend.xmss_subtree_roots(&job, j0 as u32..(j0 + n) as u32, out).map_err(Error::from)
         };
-        passes::run_tree(&xjob, &mut compute, &xrecompute, log)
+        passes::run_tree(&xjob, &mut compute, &xrecompute, log).inspect_err(note)
     };
 
     // leanXMSS on the backend. leanVRF on the backend after it; or on the CPU after it when the backend's device is
@@ -528,7 +550,7 @@ fn build_and_verify(
         ));
     }
     if let Some(n) = ue.filter(|&n| n > 0) {
-        return Err(Error::Verify(format!(
+        return Err(Error::Memory(format!(
             "EDAC counted {n} uncorrected memory error{} while this key was built",
             if n == 1 { "" } else { "s" }
         )));
@@ -621,10 +643,136 @@ fn verify_vrf(
     Ok(())
 }
 
+fn checkpoint_dir(ckpt_root: &FsPath, path: &Path) -> PathBuf {
+    ckpt_root.join(format!("{}-{}-{}", path.chain_id, path.role as u32, path.account))
+}
+
+/// Beside the units of a key: a line for every backend that built some of them.
+const BUILDERS: &str = "builders";
+/// The builder of units that have no such file.
+pub const UNKNOWN_BUILDER: &str = "unknown";
+
+/// Beside the units of a key that failed: why.
+const FAILED: &str = "failed";
+const WRONG_NODE: &str = "wrong node\n";
+const MEMORY_FAULT: &str = "memory fault\n";
+/// After the name of a folder with such units, before a number.
+const WRONG_NODE_DIR: &str = ".failed-";
+const MEMORY_FAULT_DIR: &str = ".stale-";
+
+/// Notes a failed check beside the units. A wrong node replaces a memory fault.
+fn note_failed(ckpt_root: &FsPath, path: &Path, e: &Error) -> Result<(), ckpt::Error> {
+    let file = checkpoint_dir(ckpt_root, path).join(FAILED);
+    match e {
+        Error::Verify(_) => ckpt::write_private(&file, WRONG_NODE.as_bytes()),
+        Error::Memory(_) if !file.exists() => ckpt::write_private(&file, MEMORY_FAULT.as_bytes()),
+        _ => Ok(()),
+    }
+}
+
+/// The folders of a key's units that were set aside.
+fn aside(ckpt_root: &FsPath, path: &Path, what: &str) -> std::io::Result<Vec<PathBuf>> {
+    let prefix = format!("{}-{}-{}{what}", path.chain_id, path.role as u32, path.account);
+    let mut found = Vec::new();
+    match std::fs::read_dir(ckpt_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        r => {
+            for d in r? {
+                let d = d?;
+                if d.file_name().to_string_lossy().starts_with(&prefix) {
+                    found.push(d.path());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the key had a wrong node and its units are not all deleted yet.
+pub fn had_wrong_node(ckpt_root: &FsPath, path: &Path) -> std::io::Result<bool> {
+    match std::fs::read_to_string(checkpoint_dir(ckpt_root, path).join(FAILED)) {
+        Ok(why) if why != MEMORY_FAULT => return Ok(true),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    Ok(!aside(ckpt_root, path, WRONG_NODE_DIR)?.is_empty())
+}
+
+/// Renames the folder with the units of a key, in one step. No build uses them after that.
+pub fn set_aside(ckpt_root: &FsPath, path: &Path) -> std::io::Result<()> {
+    let dir = checkpoint_dir(ckpt_root, path);
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let memory = std::fs::read_to_string(dir.join(FAILED)).is_ok_and(|why| why == MEMORY_FAULT);
+    let what = if memory { MEMORY_FAULT_DIR } else { WRONG_NODE_DIR };
+    let name = dir.file_name().expect("it has one").to_string_lossy().into_owned();
+    let free = (0..1000).map(|n| dir.with_file_name(format!("{name}{what}{n}"))).find(|p| !p.exists());
+    std::fs::rename(&dir, free.ok_or(std::io::ErrorKind::AlreadyExists)?)?;
+    std::fs::File::open(ckpt_root)?.sync_all()
+}
+
+/// Deletes the units that were set aside, and the list of their builders last.
+pub fn clear_failed(ckpt_root: &FsPath, path: &Path) -> std::io::Result<()> {
+    for what in [WRONG_NODE_DIR, MEMORY_FAULT_DIR] {
+        for dir in aside(ckpt_root, path, what)? {
+            for d in std::fs::read_dir(&dir)? {
+                let d = d?;
+                if d.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(d.path())?;
+                }
+            }
+            std::fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// The backends that built the checkpoints of one validator, as [`BackendInfo`] prints them, those after a wrong node
+/// included. Empty without checkpoints.
+pub fn builders(ckpt_root: &FsPath, path: &Path) -> std::io::Result<Vec<String>> {
+    let mut all = Vec::new();
+    let dir = checkpoint_dir(ckpt_root, path);
+    if dir.try_exists()? {
+        all.extend(builders_in(&dir)?);
+    }
+    for dir in aside(ckpt_root, path, WRONG_NODE_DIR)? {
+        all.extend(builders_in(&dir)?);
+    }
+    Ok(all)
+}
+
+fn builders_in(dir: &FsPath) -> std::io::Result<Vec<String>> {
+    match std::fs::read_to_string(dir.join(BUILDERS)) {
+        Ok(text) if !text.trim().is_empty() => return Ok(text.lines().map(String::from).collect()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    for d in std::fs::read_dir(dir)? {
+        let d = d?;
+        if d.file_type()?.is_dir() && std::fs::read_dir(d.path())?.next().is_some() {
+            return Ok(vec![UNKNOWN_BUILDER.into()]);
+        }
+    }
+    Ok(vec![])
+}
+
+/// Notes a backend before it builds its first unit of a key. Returns all of them.
+fn add_builder(ckpt_root: &FsPath, path: &Path, backend: &str) -> Result<Vec<String>, Error> {
+    let io = |e| ckpt::Error::Io(ckpt_root.display().to_string(), e);
+    let dir = checkpoint_dir(ckpt_root, path);
+    ckpt::create_private_dir(&dir)?;
+    let mut all = builders_in(&dir).map_err(io)?;
+    if !all.iter().any(|b| b == backend) {
+        all.push(backend.into());
+        ckpt::write_private(&dir.join(BUILDERS), (all.join("\n") + "\n").as_bytes())?;
+    }
+    Ok(all)
+}
+
 /// Removes the checkpoint units of one validator.
 pub fn remove_checkpoints(ckpt_root: &FsPath, path: &Path) -> std::io::Result<()> {
-    let dir = ckpt_root.join(format!("{}-{}-{}", path.chain_id, path.role as u32, path.account));
-    match std::fs::remove_dir_all(dir) {
+    match std::fs::remove_dir_all(checkpoint_dir(ckpt_root, path)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

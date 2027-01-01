@@ -28,7 +28,9 @@ Scenarios:
   full     the PUBLIC stick has no room: the station says so, and formats it only when told to.
   nvshell  direct kernel boot of the ISO's kernel and initrd with rdinit=/bin/bash and the ISO's command line:
            loads the nvidia modules under module.sig_enforce=1 and prints their signer (nvidia variant).
-  gpudrivers  the same shell in the vulkan variant: the AMD and Intel drivers load (there is no such GPU in QEMU).
+  gpudrivers  the same shell in the vulkan, rocm and sycl variants: the AMD and Intel drivers load (there is no such
+           GPU in QEMU). In the rocm variant the HIP runtime starts and says that it finds no GPU. In the sycl variant
+           the same with the SYCL runtime and Intel's Level Zero driver.
 
 secboot: OVMF with Secure Boot on and Microsoft's keys enrolled. usb/virtio/ahci: the ISO written to a 2 GiB disk
 image (as dd does to a stick), booted as a USB mass-storage disk, a virtio disk or a SATA disk. Two network cards
@@ -1104,6 +1106,26 @@ def scenario_gpudrivers():
         out = q.expect(r"\n__END__\n", 60)
         print(out.strip())
         check("lockdown and signed modules", "[confidentiality]" in out and "\nY\n" in out)
+        if "rocm" in os.path.basename(iso):
+            q.send("ls -l /dev/kfd; /usr/local/bin/pqkeygen list-backends 2>&1; /usr/local/bin/pqkeygen speed --backend hip; echo __HIP__")
+            out = q.expect(r"\n__HIP__\n", 120)
+            print(out.strip())
+            check("the kernel has the ROCm device", re.search(r"\nc\S+ .* /dev/kfd", out) is not None)
+            check("the HIP runtime starts", re.search(r"\nhip +built: .*no ROCm-capable device", out) is not None)
+            check("the speed test of hip gives an error", re.search(r"\nerror: .*no ROCm-capable device", out) is not None)
+        if "sycl" in os.path.basename(iso):
+            # Without its libraries SYCL lists no device either, and gives no error. So the loader has to say what it
+            # loads. The driver loads the compiler only for a GPU.
+            q.send("ZE_ENABLE_LOADER_DEBUG_TRACE=1 /usr/local/bin/pqkeygen list-backends 2>&1 | grep -aE '^(sycl|vulkan) |Loading Driver'; "
+                   "/usr/local/bin/pqkeygen speed --backend sycl; "
+                   "ldd /usr/local/lib/*.so* /usr/lib/x86_64-linux-gnu/{libze_intel_gpu.so.1,libigc.so.2} | grep -c '=> /'; "
+                   "ldd /usr/local/lib/*.so* /usr/lib/x86_64-linux-gnu/{libze_intel_gpu.so.1,libigc.so.2} 2>&1 | grep -iE 'not found|no such'; echo __SYCL__")
+            out = q.expect(r"\n__SYCL__\n", 120)
+            print(out.strip())
+            check("the Level Zero driver loads", "Loading Driver libze_intel_gpu.so.1 succeeded" in out)
+            check("SYCL starts and finds no device", re.search(r"\nsycl +built: no device", out) is not None)
+            check("the speed test of sycl gives an error", "\nerror: no GPU found" in out)
+            check("no library is missing", re.search(r"\n[1-9]\d+\n", out) is not None and "=> not found" not in out and "No such" not in out)
     finally:
         q.kill()
 

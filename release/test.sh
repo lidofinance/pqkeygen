@@ -146,6 +146,10 @@ expect ok "it has the ISO" -- grep -q 'pqkeygen-nvidia.iso$' "$GH_DIR/created"
 expect ok "the notes have the status line" "**For Ethereum devnets and testnets, not for mainnet.**" -- "$repo/release/notes.sh" "$a" yes
 expect ok "the notes say there is no attestation" "no build attestation" -- "$repo/release/notes.sh" "$a" no
 expect ok "the notes say where the source is" "apt source --snapshot 2" -- "$repo/release/notes.sh" "$a" yes
+echo iso >"$tmp/more/pqkeygen-rocm.iso"
+expect ok "the notes say what the rocm ISO is" "The \`rocm\` ISO is for AMD GPUs" -- "$repo/release/notes.sh" "$tmp/more" yes
+echo iso >"$tmp/more/pqkeygen-sycl.iso"
+expect ok "the notes say what the sycl ISO is" "The \`sycl\` ISO is for Intel Arc cards" -- "$repo/release/notes.sh" "$tmp/more" yes
 expect ok "the notes name NVIDIA's licence" "NVIDIA's driver licence" -- "$repo/release/notes.sh" "$nv" yes
 
 echo "== the notices of a binary"
@@ -156,6 +160,8 @@ mkdir -p "$lic/rust-$rust"
 echo "<p>std notices</p>" >"$lic/rust-$rust/COPYRIGHT-library.html"
 for f in NVIDIA-CUDA-EULA.txt HIP-LICENSE.md ROCm-Device-Libs-LICENSE.TXT libsycl-LICENSE.TXT unified-runtime-LICENSE.TXT \
     umf-LICENSE.TXT umf-third-party-programs.txt; do echo "text of $f" >"$lic/$f"; done
+dpcpp=$work/container/licenses/dpcpp-7.2.1
+cp "$dpcpp"/{zstd,emhash,level-zero,hwloc}-* "$lic/"
 # Called through expect.
 # shellcheck disable=SC2329
 notices() { (cd "$work" && bash container/notices.sh "$1" 1 "$vendor" "$lic" "$tmp/notices"); }
@@ -170,6 +176,11 @@ expect fail "leanVM's licence" "lean_xmss" -- without "$work/third_party/leanvm/
 expect fail "the standard library" "Rust standard library" -- without "$lic/rust-$rust/COPYRIGHT-library.html" notices cpu
 expect fail "the CUDA EULA" "libcudart_static" -- without "$lic/NVIDIA-CUDA-EULA.txt" notices cuda
 expect fail "a DPC++ runtime part" "unified-memory-framework" -- without "$lic/umf-third-party-programs.txt" notices sycl
+for p in zstd emhash level-zero hwloc; do
+    for f in "$lic/$p"-*; do expect fail "a part inside the DPC++ libraries: ${f##*/}" "$p" -- without "$f" notices sycl; done
+done
+expect ok "the DPC++ licence texts are as in ORIGIN.txt" -- \
+    bash -c 'cd "$1" && grep -v "^#" ORIGIN.txt | cut -d" " -f1-3 | sha256sum --quiet --strict -c' _ "$dpcpp"
 expect fail "a ROCm part" "HIP" -- without "$lic/HIP-LICENSE.md" notices rocm
 
 echo "== the notices of an ISO"
@@ -210,6 +221,10 @@ echo x >>"$tmp/image/usr/share/doc/nvidia-firmware-1/copyright"
 expect fail "an NVIDIA file changed" "differs" -- "$repo/iso/check-unmodified.sh" "$root" "$tmp/image"
 doc "$root" libnvidia-compute-1 "some other text"
 expect fail "another text instead of NVIDIA's" "libnvidia-compute-1: NVIDIA" -- iso_notices nvidia
+manifest bash
+expect fail "sycl without Intel's driver" "libigc2 or its licence is missing" -- iso_notices sycl
+for p in libze1 libze-intel-gpu1 libigc2; do doc "$root" "$p" "License: MIT"; done
+expect ok sycl "4 packages" -- iso_notices sycl
 
 if [ "$fail" = 0 ]; then echo "release/test.sh: $n checks passed"; fi
 exit "$fail"

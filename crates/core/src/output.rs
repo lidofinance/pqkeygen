@@ -205,6 +205,9 @@ pub struct KeyEntry {
     pub second_copy_of: Option<OlderKey>,
 }
 
+/// Between the backends of a key that more than one built.
+const BUILDER_SEPARATOR: &str = " + ";
+
 /// The passes, as stored.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PassesRecord {
@@ -257,6 +260,14 @@ impl Names {
 }
 
 impl KeyEntry {
+    /// Whether the CPU alone built this key. `false` if that is not certain: before 0.1.0-alpha.7 the entry named only the
+    /// last backend of a key that was cut.
+    pub fn cpu_only(&self) -> bool {
+        let r = &self.report;
+        let known = self.tool_version == env!("CARGO_PKG_VERSION") || r.xmss_units_reused + r.vrf_units_reused == 0;
+        known && self.vrf_backend == "cpu" && self.backend.split(BUILDER_SEPARATOR).all(|b| b.starts_with("cpu:"))
+    }
+
     pub fn key_path(&self) -> Result<Path, Error> {
         let role = match self.role {
             0 => Role::Validator,
@@ -1151,7 +1162,10 @@ pub fn write_key(out: &FsPath, new: &NewKey, step: &dyn Fn(&str)) -> Result<Writ
         tool_version: env!("CARGO_PKG_VERSION").into(),
         leanvm_describe: LEANVM_DESCRIBE.into(),
         leanvm_commit: LEANVM_COMMIT.into(),
-        backend: new.backend.to_string(),
+        backend: match key.report.builders.as_slice() {
+            [] => new.backend.to_string(),
+            all => all.join(BUILDER_SEPARATOR),
+        },
         vrf_choice: key.report.vrf_choice.clone(),
         vrf_backend: key.report.vrf_backend.clone(),
         passes: PassesRecord {

@@ -597,7 +597,7 @@ fn a_failed_key_is_built_again_from_the_start() {
     backend.edac = Some((1, edac.clone(), 0, 1));
     let (r, _) = build(&s, 16, &mut backend, &dir, &key, &o);
     let err = r.err().expect("an uncorrected memory error fails the key").to_string();
-    assert!(err.contains("uncorrected") && err.contains("The checkpoints of this key are removed"), "{err}");
+    assert!(err.contains("uncorrected") && err.contains("The next run builds all of this key again"), "{err}");
     let (r, _) = build(&s, 16, &mut Flaky::new(DeviceKind::DiscreteGpu, Fault::None), &dir, &key, &o);
     let out = r.unwrap();
     assert_eq!((out.report.xmss_reused, out.report.vrf_reused), (0, 0));

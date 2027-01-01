@@ -127,7 +127,7 @@ paths of ERC-8517 and the present keystore of ERC-8519 yet:
 a child process at every step of a registration, of a backup, of its update and of a restore.
 
 `iso/test.sh ISO WORKDIR SCENARIO...` boots the ISO in QEMU. CI runs `boot`, `new` and `register`, and `gpudrivers` on
-the `vulkan` ISO:
+the `vulkan`, `rocm` and `sycl` ISOs:
 
 | Scenario | What it does |
 |---|---|
@@ -139,7 +139,7 @@ the `vulkan` ISO:
 | `backup` | the ISO stick pulled out after the self-check; a backup, a registration and an update of the backup, with the other sticks out |
 | `restore` | after `backup`: a new KEYSTORE stick from the first backup and the PUBLIC stick |
 | `full` | a PUBLIC stick without room |
-| `gpudrivers` | the kernel's AMD and Intel GPU drivers load under lockdown |
+| `gpudrivers` | the kernel's AMD and Intel GPU drivers load under lockdown; on the `rocm` and `sycl` ISOs the HIP or SYCL runtime also starts |
 
 ## Fuzzing and memory checks
 

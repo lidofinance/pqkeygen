@@ -55,9 +55,19 @@ if [ "$VARIANT" = nvidia ]; then
 fi
 # vulkan: AMD and Intel GPUs with the kernel's own signed drivers, their firmware, and Mesa's Vulkan drivers. udev loads
 # the module of the card.
-if [ "$VARIANT" = vulkan ]; then
+if [ "$VARIANT" = vulkan ] || [ "$VARIANT" = rocm ] || [ "$VARIANT" = sycl ]; then
     extra=(--package=mesa-vulkan-drivers --package=libvulkan1 --package=linux-firmware-amd-graphics
            --package=linux-firmware-intel-graphics)
+fi
+# rocm: also Ubuntu's HIP runtime (universe), which brings the HSA runtime and the code object library. The amdgpu module
+# makes /dev/kfd.
+if [ "$VARIANT" = rocm ]; then extra+=("--repositories=main,universe" --package=libamdhip64-7); fi
+# sycl: also Ubuntu's Level Zero loader, Intel's Level Zero driver, and the compiler that makes the kernels for the card.
+# The driver loads the compiler by name, and no package depends on it: without libigc2 the GPU is listed, but every kernel
+# fails. The SYCL runtime comes with the binary, which finds it in ../lib.
+if [ "$VARIANT" = sycl ]; then
+    extra+=("--repositories=main,universe" --package=libze1 --package=libze-intel-gpu1 --package=libigc2)
+    install -D -m 0644 -t /build/bintree/usr/local/lib /src/bin/lib/*
 fi
 
 # Owner and modes as in git, whatever the checkout's umask was: mkosi copies them into the image.

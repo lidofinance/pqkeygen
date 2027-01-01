@@ -25,7 +25,7 @@ if [ -d /var/cache/pqkeygen-debs ]; then
 fi
 
 # Leave out network, wireless, Bluetooth and other drivers the station does not need. The GPU drivers of the
-# kernel stay only in the vulkan variant, which has their firmware; the nvidia variant brings its own modules and
+# kernel stay only in the vulkan, rocm and sycl variants, which have their firmware; the nvidia variant brings its own modules and
 # firmware.
 gpu="drivers/gpu/drm/amd drivers/gpu/drm/i915 drivers/gpu/drm/xe"
 keep=

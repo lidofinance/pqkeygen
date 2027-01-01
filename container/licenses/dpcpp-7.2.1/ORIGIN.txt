@@ -1,0 +1,12 @@
+# sha256  file  repository on github.com  tag  commit  path there
+410f3a23b4bbacbd246310d8c014a20af18cfc8c0d740ddf0f673ea20894da9c  libsycl-LICENSE.TXT  intel/llvm  v7.2.1  88b17fd4a5e3a9969873a5c5c586318052cd1fb2  sycl/LICENSE.TXT
+2241695d3d8deda2fb15d6ed6f7fede38c027f9e1bde1e9490c229be4f13bc51  unified-runtime-LICENSE.TXT  intel/llvm  v7.2.1  88b17fd4a5e3a9969873a5c5c586318052cd1fb2  unified-runtime/LICENSE.TXT
+8e10a337d86f516fb49730c26995cf0215ebb39340b82c65e0246441a82da64b  umf-LICENSE.TXT  oneapi-src/unified-memory-framework  v1.2.0  d8763834d68f9545db30bea5d092edd78ad3d748  LICENSE.TXT
+06666bca406e03627c81c1287678880801f717aa867ecb71cc39afd787a06e64  umf-third-party-programs.txt  oneapi-src/unified-memory-framework  v1.2.0  d8763834d68f9545db30bea5d092edd78ad3d748  licensing/third-party-programs.txt
+7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8  zstd-LICENSE.txt  facebook/zstd  v1.5.7  f8745da6ff1ad1e7bab384bd1f9d742439278e99  LICENSE
+1d70763678dc888a0dd463b85ebcbd0b1b65a682ffd946133deb79f5b063fa93  zstd-legacy-notices.txt  facebook/zstd  v1.5.7  f8745da6ff1ad1e7bab384bd1f9d742439278e99  lib/legacy/zstd_v0[567].c, one notice per copyright line
+e939a628c45752baa014eb71d504d1bea7d17621231192a9d1700c8f9c29f621  emhash-LICENSE.txt  ktprime/emhash  -  5e131ba09a5290823fe71099d9c35eb5df5345b6  LICENSE
+58a5eb53aa5a8ba7f9f1c3d502ad66373cdb71d10bd77984e539f09fffb6f699  emhash-hash_table8-notice.txt  ktprime/emhash  -  5e131ba09a5290823fe71099d9c35eb5df5345b6  hash_table8.hpp, the comment at the top
+f2e82047a47ca742088331ae2bc85b97949ed1e97dfa057cdafd03e8709fc0a2  level-zero-LICENSE.txt  oneapi-src/level-zero  v1.32.0  d3b3efbdaa27a0aef9a9812cc8fa4260557c1e7c  LICENSE
+a7e03d1ccef79f9a6369f7b7385231e1656339e3292bbac1b7113782d0d384f4  hwloc-COPYING.txt  open-mpi/hwloc  hwloc-2.13.0  32b399232a27ee04f317d743db44e7ba3e154d05  COPYING
+c8d87f9c318d8846326e1fae6f1c2721c34c1ef27b94ff86ec1f5a5da219d5d6  hwloc-base64-notice.txt  open-mpi/hwloc  hwloc-2.13.0  32b399232a27ee04f317d743db44e7ba3e154d05  hwloc/base64.c, its two notices

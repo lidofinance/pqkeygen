@@ -40,6 +40,8 @@ of the tag:
     iso/build.sh -v cpu && release/package.sh iso cpu out/iso dist
     iso/build.sh -v nvidia && release/package.sh iso nvidia out/iso dist
     iso/build.sh -v vulkan && release/package.sh iso vulkan out/iso dist
+    iso/build.sh -v rocm && release/package.sh iso rocm out/iso dist
+    iso/build.sh -v sycl && release/package.sh iso sycl out/iso dist
     release/compare.sh dist DOWNLOADED sums      # DOWNLOADED: the draft's files without SHA256SUMS
 
 ## What an admin sets up

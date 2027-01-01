@@ -228,8 +228,8 @@ FROM licenses-cpu AS licenses-rocm
 COPY --from=rocm-sdk /licenses/ /licenses/
 
 # The DPC++ release has no licence files, so the texts are in this repo, copied from the sources of the same version:
-# sycl/ and unified-runtime/ of intel/llvm v7.2.1, and unified-memory-framework v1.2.0, the version that
-# unified-runtime/source/common/CMakeLists.txt names there. A new DPC++ version needs a new directory.
+# The licences of DPC++ 7.2.1 and of the projects that are built into its libraries; ORIGIN.txt there says where each
+# text is from. A new DPC++ version needs a new directory.
 FROM licenses-cpu AS licenses-sycl
 COPY container/licenses/dpcpp-7.2.1/ /licenses/
 

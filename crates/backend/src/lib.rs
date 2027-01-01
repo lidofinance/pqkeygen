@@ -362,25 +362,24 @@ pub struct Listing {
 
 /// Every backend, and for each built one the devices it sees.
 pub fn list() -> Vec<Listing> {
-    Kind::ALL
-        .into_iter()
-        .map(|kind| {
-            let devices = match kind {
-                Kind::Cpu => Ok(vec![cpu::Cpu::new(0).info().device]),
-                #[cfg(feature = "cuda")]
-                Kind::Cuda => cuda::devices().map_err(|e| e.to_string()),
-                #[cfg(feature = "vulkan")]
-                Kind::Vulkan => vulkan::devices().map_err(|e| e.to_string()),
-                #[cfg(feature = "hip")]
-                Kind::Hip => hip::devices().map_err(|e| e.to_string()),
-                #[cfg(feature = "sycl")]
-                Kind::Sycl => sycl::devices().map_err(|e| e.to_string()),
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                Kind::Metal => metal::devices().map_err(|e| e.to_string()),
-                #[allow(unreachable_patterns)]
-                kind => Err(kind.how_to_build().to_string()),
-            };
-            Listing { kind, devices }
-        })
-        .collect()
+    Kind::ALL.into_iter().map(|kind| Listing { kind, devices: devices(kind) }).collect()
+}
+
+/// The devices that one backend sees, or why there are none.
+pub fn devices(kind: Kind) -> std::result::Result<Vec<String>, String> {
+    match kind {
+        Kind::Cpu => Ok(vec![cpu::Cpu::new(0).info().device]),
+        #[cfg(feature = "cuda")]
+        Kind::Cuda => cuda::devices().map_err(|e| e.to_string()),
+        #[cfg(feature = "vulkan")]
+        Kind::Vulkan => vulkan::devices().map_err(|e| e.to_string()),
+        #[cfg(feature = "hip")]
+        Kind::Hip => hip::devices().map_err(|e| e.to_string()),
+        #[cfg(feature = "sycl")]
+        Kind::Sycl => sycl::devices().map_err(|e| e.to_string()),
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        Kind::Metal => metal::devices().map_err(|e| e.to_string()),
+        #[allow(unreachable_patterns)]
+        kind => Err(kind.how_to_build().to_string()),
+    }
 }

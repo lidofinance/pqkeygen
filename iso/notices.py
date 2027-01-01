@@ -3,7 +3,7 @@
 
 usage: notices.py VARIANT MANIFEST ROOT BOOT BINDIR SOURCES OUT
 
-  VARIANT   cpu, nvidia or vulkan
+  VARIANT   cpu, nvidia, vulkan, rocm or sycl
   MANIFEST  mkosi's package list of ROOT
   ROOT      the system the ISO boots
   BOOT      the packages of the boot loaders, which are on the ISO outside ROOT: a directory with usr/share/doc
@@ -12,8 +12,8 @@ usage: notices.py VARIANT MANIFEST ROOT BOOT BINDIR SOURCES OUT
   OUT       prefix of the output: OUT.notices.txt, and OUT.sources.txt with the SOURCES lines of the ISO's packages
 
 Fails if a package has no copyright file or no source entry. For nvidia it also fails if NVIDIA's packages or their
-licence text are not in ROOT, or if the binary's notices lack the CUDA EULA. A BINDIR without notices is allowed for
-cpu, for local builds; release/package.sh refuses such an ISO.
+licence text are not in ROOT, or if the binary's notices lack the CUDA EULA. For rocm it fails without the HIP runtime
+and its licence, for sycl without Intel's Level Zero driver and compiler and theirs. A BINDIR without notices is allowed for the others, for local builds; release/package.sh refuses such an ISO.
 """
 
 import json
@@ -76,6 +76,13 @@ if variant == "nvidia":
             text = copyright_of(root, name)
             if "NVIDIA" not in text or line not in text:
                 errors.append(f"{name}: NVIDIA's licence text is missing")
+
+if variant == "rocm" and "License: Expat" not in copyright_of(root, "libamdhip64-7"):
+    errors.append("the HIP runtime or its licence is missing")
+if variant == "sycl":
+    for name in ["libze1", "libze-intel-gpu1", "libigc2"]:
+        if "License: MIT" not in copyright_of(root, name):
+            errors.append(f"{name} or its licence is missing")
 
 binary = read(os.path.join(bindir, "THIRD-PARTY-NOTICES.txt"))
 if variant == "nvidia" and "NVIDIA CUDA Toolkit" not in binary:

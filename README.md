@@ -16,8 +16,17 @@ There are two ways to make keys:
 
 ### Write the ISO to a USB stick
 
-1. Download `SHA256SUMS` and one ISO from the [releases](https://github.com/lidofinance/pqkeygen/releases): `nvidia` for
-   an NVIDIA GPU, `vulkan` for an AMD or Intel GPU, `cpu` for any other computer.
+1. Download `SHA256SUMS` and one ISO from the [releases](https://github.com/lidofinance/pqkeygen/releases):
+
+   | Your GPU | ISO |
+   |---|---|
+   | NVIDIA | `nvidia` |
+   | AMD RX 7000 or RX 9000 card | `rocm` |
+   | Intel Arc card | `sycl` |
+   | any other AMD or Intel GPU | `vulkan` |
+   | none of these | `cpu` |
+
+   If `rocm` or `sycl` does not start on your computer, take `vulkan`.
 2. Open a terminal in the folder with the two files.
 3. Check the ISO and write it to the stick with the commands below. **This erases the whole stick.**
 
