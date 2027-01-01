@@ -23,6 +23,8 @@ Other forms:
     container/build.sh all                    # the five, each on its own
     container/build.sh --no-vulkan rocm       # without the Vulkan backend
     container/build.sh -o /media/build --tests cuda   # output dir; also the conformance test binaries
+    container/build.sh tee-online             # pqkeygen-tee for the online computer, for Linux on x86_64 and ARM
+    container/build.sh --notices tee          # the image of the machine that it rents (tee-protocol.md)
     container/build.sh rocm-bench             # AMD rotate benchmark image, a docker-load tar (container/amd-bench/README.md)
 
 The script builds in throwaway containers with BuildKit and writes only files. It leaves no image in the Docker image

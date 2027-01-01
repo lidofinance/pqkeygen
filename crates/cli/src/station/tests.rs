@@ -11,6 +11,9 @@ use super::term::Script;
 use super::*;
 use pqkeygen_backend::cpu::Cpu;
 
+#[cfg(debug_assertions)]
+mod tee;
+
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const PW: &str = "correct horse battery";
 const LUKS: &str = "luks passphrase";
@@ -118,12 +121,13 @@ impl Host for Fake {
         let luks = self.luks.lock().unwrap().as_ref().map(|_| "PQKEYSTORE".to_string());
         let fs = |kind, serial| FileSystem { kind, label: "STICK".into(), serial };
         let public = self.public.lock().unwrap().map(|k| fs(k, 2));
-        let disk = |name: &str, luks, fs| Disk {
+        let disk = |name: &str, luks: Option<String>, fs| Disk {
             name: name.into(),
             seq: 1,
             bytes: 16 << 30,
             model: format!("Fake {name}"),
             usb: true,
+            uuid: luks.as_ref().map(|_| format!("uuid-{name}")),
             luks,
             fs,
         };
@@ -220,6 +224,14 @@ impl Host for Fake {
     }
 }
 
+/// The check of the fake cloud. A release build has no test root.
+#[cfg(debug_assertions)]
+use tee::checker;
+#[cfg(not(debug_assertions))]
+fn checker() -> &'static dyn Attestation {
+    Box::leak(Box::new(ConfidentialSpace::new()))
+}
+
 fn zero_entropy() -> Result<[u8; 32], String> {
     Ok([0; 32])
 }
@@ -247,6 +259,10 @@ fn station<'a>(term: &'a Script, host: &'a Fake) -> Station<'a> {
         open: |spec| pqkeygen_backend::open(spec, 0).map_err(|e| e.to_string()),
         export_room: std::cell::Cell::new(stick::MAX_EXPORTS),
         note: Default::default(),
+        has_image: true,
+        attestation: checker(),
+        rented: Default::default(),
+        clock_shift: Default::default(),
         on_stop: Default::default(),
     }
 }
@@ -794,6 +810,10 @@ fn blocks_with_a_network_interface() {
         open: |spec| pqkeygen_backend::open(spec, 0).map_err(|e| e.to_string()),
         export_room: std::cell::Cell::new(stick::MAX_EXPORTS),
         note: Default::default(),
+        has_image: true,
+        attestation: checker(),
+        rented: Default::default(),
+        clock_shift: Default::default(),
         on_stop: Default::default(),
     };
     st.main().unwrap();
@@ -4785,23 +4805,34 @@ fn copies_with_used_leaves_are_shown_first() {
 #[test]
 fn the_texts_about_two_copies_name_the_safe_way() {
     let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    // The screen has up to 10 rows around it.
-    assert!(MADE_TWICE.lines().count() <= 15, "{MADE_TWICE}");
-    let t = flat(MADE_TWICE);
-    assert!(
-        t.contains("Only if the other copy never registered or signed: take the other KEYSTORE stick. First check"),
-        "{t}"
-    );
-    assert!(t.contains("If the copy did, or you do not know, pick 3 (recover)."), "{t}");
-    assert_eq!(t.matches("First check that it has no other keys. Then destroy it").count(), 2, "{t}");
-    assert_eq!(t.matches("destroy").count(), 2, "{t}");
-    assert!(t.contains("Pick 5 again and type COPY."), "{t}");
-    let t = flat(WITHOUT_USED);
-    let first =
-        "Use the KEYSTORE stick that had them first. If it is lost, or if this copy has registered or signed, pick 3";
-    assert!(t.contains(first), "{t}");
-    assert!(t.contains("First check that it has no other keys. Then destroy it."), "{t}");
+    for (t, entry) in [(MADE_TWICE, "5"), (MADE_TWICE_9, "9")] {
+        // The screen has up to 10 rows around it.
+        assert!(t.lines().count() <= 15, "{t}");
+        let t = flat(t);
+        assert!(
+            t.contains("Only if the other copy never registered or signed: take the other KEYSTORE stick. First check"),
+            "{t}"
+        );
+        assert!(t.contains("If the copy did, or you do not know, pick 3 (recover)."), "{t}");
+        assert_eq!(t.matches("First check that it has no other keys. Then destroy it").count(), 2, "{t}");
+        assert_eq!(t.matches("destroy").count(), 2, "{t}");
+        assert!(t.contains(&format!("Pick {entry} again and type COPY.")), "{t}");
+        assert!(t.contains("If this copy has registered or signed, pick 3 (recover)."), "{t}");
+    }
+    for t in [WITHOUT_USED, WITHOUT_USED_9] {
+        let t = flat(t);
+        let first = "Use the KEYSTORE stick that had them first. If it is lost, or if this copy has registered or signed, \
+                     pick 3 (recover).";
+        assert!(t.contains(first), "{t}");
+        let bring = "For recover, bring every PUBLIC stick and the export of every signer that had the keys.";
+        assert!(t.contains(bring), "{t}");
+        assert!(t.contains("First check that it has no other keys. Then destroy it."), "{t}");
+    }
     assert!(flat(NOTHING_LEFT).contains("take the KEYSTORE stick that had them first. Only if it is lost, pick 3"));
+    let screens = include_str!("../../../../docs/tee-screens.txt");
+    for t in [WITHOUT_USED_9, MADE_TWICE_9, super::tee::NOT_SETTLED] {
+        assert!(screens.contains(t), "docs/tee-screens.txt has another text than:\n{t}");
+    }
 }
 
 /// The registrations in a copy of this run's folder are its own.

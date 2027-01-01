@@ -24,12 +24,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pqkeygen_backend::{DeviceKind, Spec, SubtreeBackend};
+use pqkeygen_backend::{DeviceKind, Spec, SubtreeBackend, XmssJob};
 use pqkeygen_core::ckpt::CkptKey;
 use pqkeygen_core::derive::{self, KeySeeds, Mnemonic, MnemonicLanguage, Path};
 use pqkeygen_core::keygen::{self, KeyOutput, KeySpec, Options, VrfChoice};
 use pqkeygen_core::keystore::{self, Kdf, Keystore, Public};
 use pqkeygen_core::network::{self, Network};
+use pqkeygen_core::seeds::AccountSeeds;
 use pqkeygen_core::{ecc, hex, output, protection};
 use zeroize::Zeroizing;
 
@@ -41,6 +42,9 @@ const USAGE: &str = "\
 usage:
   pqkeygen list-backends
   pqkeygen generate --network NAME --validators A..B --out DIR [options]
+  pqkeygen generate --account-seeds-file F --out DIR [options]
+                             keys from account seeds, for a rented machine that must not have the mnemonic
+                             (docs/tee-protocol.md). No keystores and no signing_protection files
   pqkeygen register --network NAME --from-json FILE --out DIR [options]
   pqkeygen validators-file --network NAME --deposit-data FILE|--pubkeys FILE [options]
   pqkeygen check-registration --network NAME --file FILE [options]
@@ -54,6 +58,8 @@ generate options:
   --validators A..B          accounts A to B-1; also A..=B or a single A. Required.
   --out DIR                  output directory (0700): manifest.json and validator_keys/. A rerun skips the keys the
                              manifest has and adds the others. Required.
+  --account-seeds-file F     in place of --network, --validators and the mnemonic: chain, indices and account seeds.
+                             /dev/stdin and /dev/fd/N work
   --backend SPEC             cpu (default), cuda[:N], vulkan[:N], hip[:N], sycl[:N] or metal[:N] (see list-backends)
   --threads N                CPU threads for the cpu backend, checks and the CPU VRF (default: all)
   --vrf cpu|gpu|auto         where the VRF tree is built: the CPU, the backend's GPU, or auto (default): the GPU
@@ -450,7 +456,95 @@ fn b_arg(args: &mut Args) -> Result<u32, String> {
     Ok(b)
 }
 
+/// `generate --account-seeds-file`: chain and indices come from the file too, which is a pipe on the rented machine. The
+/// used-leaf files and the keystores are made later, on the offline station.
+fn generate_from_seeds(mut args: Args) -> Result<(), String> {
+    let t0 = Instant::now();
+    let file = args.value("--account-seeds-file")?.expect("peeked");
+    let b = b_arg(&mut args)?;
+    let live = !args.flag("--plain-progress") && progress::stderr_can_show();
+    // There is nothing to encrypt, so the flag changes nothing.
+    args.flag("--no-keystore");
+    let mainnet = args.flag("--i-accept-mainnet");
+    let setup = common(&mut args)?;
+    args.done()?;
+    sys::warn_if_shared(&PathBuf::from(&file));
+    let from = std::fs::File::open(&file).map_err(|e| format!("{file}: {e}"))?;
+    let keys = AccountSeeds::read(from)?;
+    keystore::check_height(keys.chain_id(), b).map_err(|e| e.to_string())?;
+    if keys.chain_id() == 1 {
+        accept_mainnet(mainnet)?;
+    }
+    let mut c = setup.confirm()?;
+    let registered = register::Old::read(&c.out)?;
+    let before = |index: u32, seeds: &KeySeeds| {
+        let path = Path::validator(keys.chain_id(), index).map_err(|e| e.to_string())?;
+        output::one_height(&c.out, &path, &seeds.xmss, b, &registered.pubkeys(&path)).map_err(|e| e.to_string())?;
+        let job = XmssJob::new(&seeds.xmss, b).ok_or("--b")?;
+        let done = output::before_build(&c.out, &path, false, None, Some(job.public_param()));
+        Ok::<_, String>((path, done.map_err(|e| e.to_string())?))
+    };
+    let mut todo = Vec::new();
+    let mut finished = Vec::new();
+    for (index, seed) in keys.keys() {
+        let seeds = KeySeeds::from_account_seed(seed);
+        let (path, done) = before(*index, &seeds)?;
+        finished.push(done.is_some());
+        todo.push((path, seeds, done));
+    }
+    c.open_ckpt_key()?;
+    let view = live.then(|| {
+        progress::quiet_on_panic();
+        let passes = c.opts.passes.unwrap_or_else(|| keygen::passes_default(&c.backend.info()));
+        let screen = progress::Screen {
+            out: Box::new(|s| eprint!("{s}")),
+            size: Box::new(|| sys::terminal_size(2)),
+            gpu_temp: Box::new(|| None),
+            head: vec![],
+        };
+        progress::View::new(screen, c.opts.progress.clone(), passes, None, finished)
+    });
+    let view = view.as_ref();
+    let mut build_all = || -> Result<(), String> {
+        for (i, (path, seeds, done)) in todo.iter().enumerate() {
+            let say = |line: &str| {
+                let full = format!("{} {path}: {line}", elapsed(t0));
+                match view {
+                    Some(view) => view.line(line, &full),
+                    None => eprintln!("{full}"),
+                }
+            };
+            if let Some(e) = done {
+                say(&format!("done already (pubkey {}), skipped", e.pubkey));
+                if let Some(view) = view {
+                    view.key_skipped(i);
+                }
+                continue;
+            }
+            if let Some(view) = view {
+                view.start_key(i);
+            }
+            let spec = KeySpec { path: *path, b };
+            let store = Store { keystore: &|_| Ok(None), gvr: None, force: false, seed: None, second_copy_of: None };
+            build_one(&mut c, seeds, &spec, &store, &say).map_err(|e| with_suspects(e, &c.out))?;
+            if let Some(view) = view {
+                view.key_done(path.account, "OK");
+            }
+        }
+        c.backend.wipe().map_err(|e| e.to_string())
+    };
+    match view {
+        Some(view) => view.watch(build_all)?,
+        None => build_all()?,
+    }
+    c.warn_again();
+    Ok(())
+}
+
 fn generate(mut args: Args) -> Result<(), String> {
+    if args.peek("--account-seeds-file").is_some() {
+        return generate_from_seeds(args);
+    }
     let t0 = Instant::now();
     let Network { chain_id, genesis_validators_root: gvr, .. } = network_arg(&mut args)?;
     let accounts = parse_range(&args.value("--validators")?.ok_or("--validators is required")?)?;
@@ -504,7 +598,8 @@ fn generate(mut args: Args) -> Result<(), String> {
     let registered = register::Old::read(&out)?;
     let before = |path: &Path| {
         let keys = registered.pubkeys(path);
-        output::one_height(&out, path, &seed[..], b, &keys).map_err(|e| e.to_string())?;
+        let xmss = output::key_seeds(&seed[..], path).map_err(|e| e.to_string())?.xmss;
+        output::one_height(&out, path, &xmss, b, &keys).map_err(|e| e.to_string())?;
         let p = output::public_param(&seed[..], path, b).map_err(|e| e.to_string())?;
         let done = output::before_build(&out, path, force, Some(&gvr), Some(&p)).map_err(|e| e.to_string())?;
         if done.is_none()
@@ -587,10 +682,7 @@ fn generate(mut args: Args) -> Result<(), String> {
                 password.as_ref().map(|pw| make_keystore(&account_seed, pw, key, spec, kdf)).transpose()
             };
             let store = Store { keystore: &ks, gvr: Some(&gvr), force, seed: Some(&seed[..]), second_copy_of: None };
-            let new = build_one(&mut c, &seeds, &spec, &store, &say).map_err(|e| match e.fault {
-                Fault::WrongNode => e.why + &also_suspect(&c.out),
-                _ => e.why,
-            })?;
+            let new = build_one(&mut c, &seeds, &spec, &store, &say).map_err(|e| with_suspects(e, &c.out))?;
             built += usize::from(new);
             match view {
                 Some(view) if new => view.key_done(path.account, "OK"),
@@ -617,6 +709,13 @@ fn gpu_temp() -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 fn gpu_temp() -> Option<String> {
     None
+}
+
+fn with_suspects(e: BuildError, out: &std::path::Path) -> String {
+    match e.fault {
+        Fault::WrongNode => e.why + &also_suspect(out),
+        _ => e.why,
+    }
 }
 
 /// After a wrong node: the finished keys in `out` that a GPU built, or can have built a part of. Other wrong nodes can be in

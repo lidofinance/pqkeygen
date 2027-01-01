@@ -328,7 +328,8 @@ keys of the run can be wrong too, and those that the same GPU built in other run
 - If not, resume builds the key again from the start. The station leaves every GPU backend out that built a part of the
   key, until the computer starts again.
 
-The same rule holds if the speed test before a resume finds a wrong node.
+The same rule holds if the speed test before a resume finds a wrong node. A run of a rented machine ends after every
+[wrong node](tee-protocol.md#a-wrong-node).
 
 A power cut can damage the file system of the PUBLIC stick. If the station cannot write to that stick, take another one,
 or repair this one on another computer. The keys are safe on the KEYSTORE stick.
@@ -363,6 +364,14 @@ backup stick it also keeps the used leaves.
 **Recover cannot know any other leaf.** If a key signed anything else, copy your latest old `signing_protection` file
 over the new one before the key signs again. Keep the name of the new file. Its number is that of the new keystore.
 
+### Keys from a rented machine
+
+The menu does not have this entry yet. No machine image is published.
+
+Entry 9 is for operators without a graphics card. [tee.md](tee.md) describes both visits to the station. The secrets of
+the run stay on the KEYSTORE stick, in `tee-run.json`, until every key is finished. Until then, "resume" and "make a
+backup" refuse this stick.
+
 ### The export of a signer
 
 The export can have any file name. Put it in the top folder of the stick. The station opens no folders other than its
@@ -396,7 +405,8 @@ If this one has registered or signed, use recover in the same way.
 does not know the leaves that the other copy used.
 
 1. Take the other KEYSTORE stick. First check that it has no other keys. Then destroy it.
-2. Resume with another PUBLIC stick.
+2. Resume with another PUBLIC stick. A run of a rented machine needs its own PUBLIC stick: move the folder of each other
+   run from it to another stick, on another computer. Then pick 9 again.
 
 If the other copy has registered or signed, or you do not know, use recover as below.
 

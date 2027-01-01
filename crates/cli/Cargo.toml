@@ -26,3 +26,13 @@ getrandom.workspace = true
 unicode-normalization.workspace = true
 lean_xmss.workspace = true
 lean_vrf.workspace = true
+
+# Only the station uses it.
+[target.'cfg(target_os = "linux")'.dependencies]
+pqkeygen-tee = { path = "../tee" }
+
+[dev-dependencies]
+pqkeygen-tee = { path = "../tee" }
+base64ct = { version = "1", default-features = false, features = ["alloc"] }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }

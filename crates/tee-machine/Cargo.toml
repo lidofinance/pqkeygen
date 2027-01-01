@@ -1,0 +1,24 @@
+[package]
+name = "pqkeygen-tee-machine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# It runs in Google Confidential Space only. On other systems it is an empty program.
+[target.'cfg(target_os = "linux")'.dependencies]
+pqkeygen-core.workspace = true
+pqkeygen-tee = { path = "../tee" }
+libc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pqkeygen-backend.workspace = true
+pqkeygen-core.workspace = true
+pqkeygen-tee = { path = "../tee" }
+serde_json.workspace = true
+libc.workspace = true
+base64ct = { version = "1", default-features = false, features = ["alloc"] }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+zeroize.workspace = true

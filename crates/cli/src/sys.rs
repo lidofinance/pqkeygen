@@ -1,79 +1,47 @@
 //! Process setup and host checks (Linux and macOS).
 
-use std::alloc::{GlobalAlloc, Layout};
 use std::io::{BufRead, Write};
 use std::os::fd::AsRawFd;
 
 use zeroize::Zeroizing;
 
-/// An allocator that wipes every block of up to [`MAX_WIPED`] bytes before it frees it. Text helpers, the standard library
-/// and other crates make copies of a mnemonic or a password that nobody else wipes. Memory that a GPU library allocates
-/// itself is not covered, nor is the stack.
-pub struct Wiping<A>(pub A);
+pub use pqkeygen_core::process::{Wiping, harden};
 
-/// The largest blocks with secrets are those of a leanVRF subtree of a full key, 3,670,016 bytes, which leanVM does not
-/// wipe. Text, seeds and passwords are far smaller. Larger blocks are tree nodes, which are public. A CPU build takes less
-/// than 1% longer than with a limit of 64 KiB.
-const MAX_WIPED: usize = 4 << 20;
-
-// SAFETY: every call goes to `A` with the caller's own arguments. The default `realloc` allocates, copies and frees, so
-// the old block of a buffer that grows is wiped too.
-unsafe impl<A: GlobalAlloc> GlobalAlloc for Wiping<A> {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { self.0.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { self.0.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe {
-            if layout.size() <= MAX_WIPED {
-                p.write_bytes(0, layout.size());
-                // The compiler may drop writes to memory that is freed next. It has to assume that this reads them.
-                std::arch::asm!("/* {0} */", in(reg) p, options(nostack, preserves_flags, readonly));
-            }
-            self.0.dealloc(p, layout)
-        }
-    }
-}
-
-/// No core dumps, files private by default, and on Linux not ptrace-able by other users' processes. macOS has no
-/// PR_SET_DUMPABLE; there only the first two apply.
-pub fn harden() {
-    unsafe {
-        libc::umask(0o077);
-        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
-            eprintln!("warning: could not disable core dumps");
-        }
-        #[cfg(target_os = "linux")]
-        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-            eprintln!("warning: could not mark the process non-dumpable");
-        }
-    }
-}
-
-/// Network interfaces other than loopback whose state is up. An unreadable /sys/class/net is an error, not "none".
+/// Network interfaces other than loopback that are up, in the network namespace of this process. The kernel gives names and
+/// states together over netlink. /sys can belong to another namespace. A list that cannot be read is an error, not "none".
 #[cfg(target_os = "linux")]
 pub fn interfaces_up() -> Result<Vec<String>, String> {
-    interfaces_up_in(std::path::Path::new("/sys/class/net"))
+    interfaces_up_linux(&getifaddrs_entries()?)
 }
 
-/// Network interfaces that are up and have an address that can reach a network, from getifaddrs. Systems without
-/// /sys/class/net (macOS) use this.
+/// The rule for Linux: an interface counts if it is up and running, also without an address. An interface without a cable
+/// is not running. Loopback is always in the list, so a list without it is no proof.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn interfaces_up_linux(entries: &[IfAddr]) -> Result<Vec<String>, String> {
+    let has = |e: &IfAddr, flag: libc::c_int| e.flags & flag as u32 != 0;
+    if !entries.iter().any(|e| has(e, libc::IFF_LOOPBACK)) {
+        return Err("cannot list network interfaces: not even loopback is there".into());
+    }
+    let up = |e: &&IfAddr| !has(e, libc::IFF_LOOPBACK) && has(e, libc::IFF_UP) && has(e, libc::IFF_RUNNING);
+    let mut names: Vec<String> = entries.iter().filter(up).map(|e| e.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Network interfaces that are up and have an address that can reach a network, from getifaddrs. macOS uses
+/// this.
 #[cfg(not(target_os = "linux"))]
 pub fn interfaces_up() -> Result<Vec<String>, String> {
     interfaces_up_getifaddrs()
 }
 
 /// One getifaddrs entry: an interface name, its flags, and one of its addresses (if it is IPv4 or IPv6).
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct IfAddr {
     pub name: String,
     pub flags: u32,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub ip: Option<std::net::IpAddr>,
 }
 
@@ -98,8 +66,7 @@ pub fn interfaces_up_from(entries: &[IfAddr]) -> Vec<String> {
     out
 }
 
-/// Every interface address getifaddrs reports.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+/// Every interface address getifaddrs reports. On Linux every interface has an entry, also one without an address.
 pub fn getifaddrs_entries() -> Result<Vec<IfAddr>, String> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -136,26 +103,6 @@ pub fn getifaddrs_entries() -> Result<Vec<IfAddr>, String> {
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn interfaces_up_getifaddrs() -> Result<Vec<String>, String> {
     Ok(interfaces_up_from(&getifaddrs_entries()?))
-}
-
-/// [`interfaces_up`] over a sysfs-style directory: one subdirectory per interface with `operstate` and `flags`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn interfaces_up_in(root: &std::path::Path) -> Result<Vec<String>, String> {
-    let dir =
-        std::fs::read_dir(root).map_err(|e| format!("cannot list network interfaces ({}): {e}", root.display()))?;
-    let mut up: Vec<String> = dir
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let state = std::fs::read_to_string(e.path().join("operstate")).unwrap_or_default();
-            let flags = std::fs::read_to_string(e.path().join("flags")).unwrap_or_default();
-            // IFF_UP is bit 0 of flags; operstate "unknown" is common for virtual links that do carry traffic.
-            let flag_up = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).is_ok_and(|f| f & 1 == 1);
-            (name != "lo" && (state.trim() == "up" || (state.trim() == "unknown" && flag_up))).then_some(name)
-        })
-        .collect();
-    up.sort();
-    Ok(up)
 }
 
 /// The offline rule: refuse while any interface is up, unless `allow_network`; then only warn.
@@ -264,10 +211,11 @@ pub fn read_secret_file(path: &std::path::Path) -> Result<Zeroizing<String>, Str
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::System;
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
     use super::*;
+    use pqkeygen_core::process::MAX_WIPED;
 
     const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
@@ -367,33 +315,22 @@ mod tests {
         assert_eq!(BYTES.replace(([0; 32], 0)).1, 0);
     }
 
-    fn iface(root: &std::path::Path, name: &str, state: &str, flags: &str) {
-        let d = root.join(name);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("operstate"), format!("{state}\n")).unwrap();
-        std::fs::write(d.join("flags"), format!("{flags}\n")).unwrap();
-    }
-
     #[test]
     fn offline_rule() {
-        let root = std::env::temp_dir().join(format!("pqkeygen-net-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        iface(&root, "lo", "unknown", "0x9");
-        iface(&root, "eth0", "down", "0x1002");
-        assert_eq!(interfaces_up_in(&root).unwrap(), Vec::<String>::new());
-        assert!(check_offline(interfaces_up_in(&root), false).is_ok(), "only loopback");
-
-        iface(&root, "wg0", "unknown", "0x91"); // a tunnel: state unknown, IFF_UP set
-        iface(&root, "eth1", "up", "0x1003");
-        assert_eq!(interfaces_up_in(&root).unwrap(), ["eth1", "wg0"]);
-        let refused = check_offline(interfaces_up_in(&root), false).unwrap_err();
+        let (up, running, lo) = (libc::IFF_UP as u32, libc::IFF_RUNNING as u32, libc::IFF_LOOPBACK as u32);
+        let entry = |name: &str, flags: u32| IfAddr { name: name.into(), flags, ip: None };
+        let mut list = vec![entry("lo", up | running | lo), entry("eth0", 0), entry("eth2", up)];
+        assert!(check_offline(interfaces_up_linux(&list), false).is_ok(), "down, and up without a cable");
+        list.extend([entry("wg0", up | running), entry("eth1", up | running), entry("eth1", up | running)]);
+        let refused = check_offline(interfaces_up_linux(&list), false).unwrap_err();
         assert!(refused.contains("eth1, wg0") && refused.contains("--allow-network"), "{refused}");
-        assert!(check_offline(interfaces_up_in(&root), true).is_ok(), "the override only warns");
-
-        let missing = root.join("nope");
-        assert!(check_offline(interfaces_up_in(&missing), false).is_err(), "unreadable sysfs fails closed");
-        assert!(check_offline(interfaces_up_in(&missing), true).is_ok());
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(check_offline(interfaces_up_linux(&list), true).is_ok(), "the override only warns");
+        assert!(check_offline(interfaces_up_linux(&[]), false).is_err(), "an empty list is no proof");
+        assert!(check_offline(interfaces_up_linux(&[]), true).is_ok());
+        // Loopback of a new namespace is down, and it is there.
+        assert_eq!(interfaces_up_linux(&[entry("lo", lo)]).unwrap(), Vec::<String>::new());
+        #[cfg(target_os = "linux")]
+        interfaces_up().unwrap();
     }
 
     fn entry(name: &str, flags: libc::c_int, ip: Option<&str>) -> IfAddr {

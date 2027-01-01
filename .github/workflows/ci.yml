@@ -84,6 +84,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # Some tests run pqkeygen in a user namespace, which Ubuntu 24.04 restricts.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ci/test.sh "$PART"
         env:
           PART: ${{ matrix.part }}
@@ -117,6 +119,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # Some tests run pqkeygen in a user namespace, which Ubuntu 24.04 restricts.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ci/test.sh "$PART"
         env:
           PART: ${{ matrix.part }}

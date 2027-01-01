@@ -1,0 +1,1434 @@
+pqkeygen-tee: every screen, 80 x 25
+Status: for Ethereum devnets and testnets, not for mainnet.
+
+O = online computer, S = offline station. A line of = with a number starts a
+screen. Every screen fits in 24 rows. The answer has the last row.
+The O screens are what pqkeygen-tee shows. A test compares them.
+Every time for a run is calculated from the 13 minutes that one key took on a
+real machine.
+
+==== O1  start ================================================================
+==== pqkeygen-tee ==== start
+
+Makes post-quantum validator keys on a rented machine at Google.
+For devnets and testnets, not for mainnet. Your mnemonic stays on your station.
+
+  OK   Google         you@example.org, project my-validators
+  OK   PUBLIC stick   SANDISK, 57 GB free, 2.0 GB needed
+  OK   this computer  210 GB free, 2.0 GB needed
+  OK   validators     150, hoodi, from validators.json. About 34 hours
+
+Have these ready:
+
+  the offline station of release 0.1.0-alpha.7
+  an empty stick for the KEYSTORE stick. The station erases it
+  paper, and two new passwords of 12 characters or more
+
+First this computer sends the program for the machine to your project, 41 MB.
+
+The machine costs money while it runs, also while it waits for you. You have 6
+hours to go to the station and come back. The machine deletes itself after 3
+days at the latest.
+
+[Enter] start the machine   [p] another project   [q] quit:
+==== O1b  start, without a list of validators =================================
+==== pqkeygen-tee ==== start
+
+Makes post-quantum validator keys on a rented machine at Google.
+For devnets and testnets, not for mainnet. Your mnemonic stays on your station.
+
+  OK   Google         you@example.org, project my-validators
+  OK   PUBLIC stick   SANDISK, 57 GB free, 13 MB needed for each key
+  OK   this computer  210 GB free, 13 MB needed for each key
+  --   validators     no validators.json on the stick. Put it on now, or type
+                      the numbers at the station
+
+Have these ready:
+
+  the offline station of release 0.1.0-alpha.7
+  an empty stick for the KEYSTORE stick. The station erases it
+  paper, and two new passwords of 12 characters or more
+
+First this computer sends the program for the machine to your project, 41 MB.
+
+The machine costs money while it runs, also while it waits for you. You have 6
+hours to go to the station and come back. The machine deletes itself after 3
+days at the latest.
+
+[Enter] start the machine   [p] another project   [q] quit:
+==== O1c  start, a new machine for the same keys ==============================
+==== pqkeygen-tee ==== start
+
+Makes post-quantum validator keys on a rented machine at Google.
+For devnets and testnets, not for mainnet. Your mnemonic stays on your station.
+
+  OK   Google         you@example.org, project my-validators
+  OK   PUBLIC stick   SANDISK, 57 GB free, 2.0 GB needed
+  OK   this computer  210 GB free, 2.0 GB needed
+  OK   validators     150, hoodi, from validators.json. About 34 hours
+
+Have these ready:
+
+  the offline station of release 0.1.0-alpha.7
+  the KEYSTORE stick of this run, and both passwords
+
+First this computer sends the program for the machine to your project, 41 MB.
+
+The machine costs money while it runs, also while it waits for you. You have 6
+hours to go to the station and come back. The machine deletes itself after 3
+days at the latest.
+
+[Enter] start the machine   [p] another project   [q] quit:
+==== O1d  start, the stick is missing =========================================
+==== pqkeygen-tee ==== start
+
+Makes post-quantum validator keys on a rented machine at Google.
+For devnets and testnets, not for mainnet. Your mnemonic stays on your station.
+
+  OK   Google         you@example.org, project my-validators
+  NO   PUBLIC stick   Put it in
+  OK   this computer  210 GB free, 13 MB needed for each key
+
+Have these ready:
+
+  the offline station of release 0.1.0-alpha.7
+  an empty stick for the KEYSTORE stick. The station erases it
+  paper, and two new passwords of 12 characters or more
+
+First this computer sends the program for the machine to your project, 41 MB.
+
+The machine costs money while it runs, also while it waits for you. You have 6
+hours to go to the station and come back. The machine deletes itself after 3
+days at the latest.
+
+[Enter] look again   [p] another project   [q] quit:
+==== O1f  start in WSL, the stick is not mounted ==============================
+==== pqkeygen-tee ==== start
+
+Makes post-quantum validator keys on a rented machine at Google.
+For devnets and testnets, not for mainnet. Your mnemonic stays on your station.
+
+  OK   Google         you@example.org, project my-validators
+  NO   PUBLIC stick   Windows has it as E:. Type this in a second WSL window:
+                      sudo mkdir -p /mnt/e; sudo mount -t drvfs E: /mnt/e
+  OK   this computer  210 GB free, 13 MB needed for each key
+
+Have these ready:
+
+  the offline station of release 0.1.0-alpha.7
+  an empty stick for the KEYSTORE stick. The station erases it
+  paper, and two new passwords of 12 characters or more
+
+First this computer sends the program for the machine to your project, 41 MB.
+
+The machine costs money while it runs, also while it waits for you. You have 6
+hours to go to the station and come back. The machine deletes itself after 3
+days at the latest.
+
+[Enter] look again   [p] another project   [q] quit:
+==== O4d  go to the station, in WSL ===========================================
+==== pqkeygen-tee ==== go to the station
+
+THE MACHINE RUNS AND COSTS MONEY WHILE IT WAITS.
+Be back here before 20:14 today, in 5 hours and 40 minutes.
+
+The ticket for machine 7F3A-21C4 is on the PUBLIC stick.
+
+  1  Take to your offline station: the PUBLIC stick and the KEYSTORE stick of
+     this run. You need both passwords.
+  2  Start the station. Pick 9 in the menu. Insert the PUBLIC stick.
+  3  Come back. Put the PUBLIC stick in here. The KEYSTORE stick stays there.
+
+This stick has no secrets for the machine yet. Lock them at the station first.
+
+You can close this window and the computer.
+
+To take it out: sudo umount /mnt/e, then right-click E: in Windows, Eject.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O6e  finished, in WSL ====================================================
+==== pqkeygen-tee ==== finished
+
+All 150 keys are on the PUBLIC stick. The machine and its storage are deleted.
+You can go to the station today or on another day.
+
+  1  Take the PUBLIC stick and the KEYSTORE stick to your offline station.
+  2  Pick 9 in the menu. You need both passwords.
+  3  The station checks the keys. Then register them there.
+
+A copy of the keys is in this folder (2.0 GB):
+
+  /home/you/pqkeygen-tee/7F3A-21C4
+
+Keep it until the station says that all keys are finished. Then delete it.
+
+To take it out: sudo umount /mnt/e, then right-click E: in Windows, Eject.
+
+[Enter] close   [n] start a new machine:
+==== O1e  start, two sticks ===================================================
+==== pqkeygen-tee ==== start
+
+Makes post-quantum validator keys on a rented machine at Google.
+For devnets and testnets, not for mainnet. Your mnemonic stays on your station.
+
+  OK   Google         you@example.org, project my-validators
+  NO   PUBLIC stick   Several sticks are in
+  OK   this computer  210 GB free, 13 MB needed for each key
+
+Have these ready:
+
+  the offline station of release 0.1.0-alpha.7
+  an empty stick for the KEYSTORE stick. The station erases it
+  paper, and two new passwords of 12 characters or more
+
+First this computer sends the program for the machine to your project, 41 MB.
+
+The machine costs money while it runs, also while it waits for you. You have 6
+hours to go to the station and come back. The machine deletes itself after 3
+days at the latest.
+
+Which is the PUBLIC stick?  [1] SANDISK  [2] BACKUP   [q] quit:
+==== O2  waiting for a machine ================================================
+==== pqkeygen-tee ==== waiting for a machine
+
+Google has no free machine right now. You are in the queue.
+
+Waiting          00:41:07
+
+The machine can start at any time, also at night. From then on it costs money.
+You have 6 hours to go to the station and come back. After that the machine
+switches itself off.
+
+Keep the computer on and this window open. The computer beeps when the machine
+starts. Without this window your place in the queue ends within 2 hours.
+
+/  asking every 30 seconds
+[c] close the window   [d] leave the queue:
+==== O3  the machine starts ===================================================
+==== pqkeygen-tee ==== starting
+
+  OK   network, account and storage in europe-west4
+  OK   machine in europe-west4-c
+  ..   the machine proves what it is
+
+/  working
+[c] close the window   [d] delete the machine:
+==== O3a  the image goes to the registry ======================================
+==== pqkeygen-tee ==== starting
+
+  OK   image of the program, from the release
+  OK   network, account and storage in europe-west4
+  ..   image to your registry: 43% of 41 MB, about 1 minute left
+
+/  working
+[c] close the window   [d] stop and delete all:
+==== O3b  the ticket is ready, the stick is out ===============================
+==== pqkeygen-tee ==== put the PUBLIC stick in
+
+THE MACHINE RUNS AND COSTS MONEY. You have until 20:14 today to go to the
+station and come back.
+
+Put the PUBLIC stick in. The ticket for the station goes on it.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O4  go to the station ====================================================
+==== pqkeygen-tee ==== go to the station
+
+THE MACHINE RUNS AND COSTS MONEY WHILE IT WAITS.
+Be back here before 20:14 today, in 5 hours and 40 minutes.
+
+The ticket for machine 7F3A-21C4 is on the PUBLIC stick.
+
+  1  Take to your offline station: the PUBLIC stick, the empty KEYSTORE stick,
+     paper, and your mnemonic if you use your own.
+  2  Start the station. Pick 9 in the menu. Insert the PUBLIC stick.
+  3  Come back. Put the PUBLIC stick in here. The KEYSTORE stick stays there.
+
+You can close this window and the computer.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O4b  go to the station, a new machine for the same keys ==================
+==== pqkeygen-tee ==== go to the station
+
+THE MACHINE RUNS AND COSTS MONEY WHILE IT WAITS.
+Be back here before 20:14 today, in 5 hours and 40 minutes.
+
+The ticket for machine 7F3A-21C4 is on the PUBLIC stick.
+
+  1  Take to your offline station: the PUBLIC stick and the KEYSTORE stick of
+     this run. You need both passwords.
+  2  Start the station. Pick 9 in the menu. Insert the PUBLIC stick.
+  3  Come back. Put the PUBLIC stick in here. The KEYSTORE stick stays there.
+
+You can close this window and the computer.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O4c  the stick is in, without secrets ====================================
+==== pqkeygen-tee ==== go to the station
+
+THE MACHINE RUNS AND COSTS MONEY WHILE IT WAITS.
+Be back here before 20:14 today, in 5 hours and 40 minutes.
+
+The ticket for machine 7F3A-21C4 is on the PUBLIC stick.
+
+  1  Take to your offline station: the PUBLIC stick, the empty KEYSTORE stick,
+     paper, and your mnemonic if you use your own.
+  2  Start the station. Pick 9 in the menu. Insert the PUBLIC stick.
+  3  Come back. Put the PUBLIC stick in here. The KEYSTORE stick stays there.
+
+This stick has no secrets for the machine yet. Lock them at the station first.
+
+You can close this window and the computer.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O5  building, just after the secrets arrived =============================
+==== pqkeygen-tee ==== building
+
+The machine has your secrets. You can take the PUBLIC stick out or leave it in.
+
+All keys   [--------------------------]   0%   key 1 of 150
+This key   [--------------------------]   0%
+
+Elapsed    00:00:20          Left  about 32 hours, until 22:51 tomorrow
+Saved      0 keys on this computer, 0 on the PUBLIC stick
+
+You can close this window and the computer.
+
+/  working
+[c] close the window   [d] delete the machine:
+==== O5b  building ============================================================
+==== pqkeygen-tee ==== building
+
+All keys   [#######-------------------]  27%   key 41 of 150
+This key   [################----------]  61%
+
+Elapsed    09:04:10          Left  about 24 hours, until 14:16 tomorrow
+Saved      40 keys on this computer, 40 on the PUBLIC stick
+
+You can close this window and the computer.
+
+/  working
+[c] close the window   [d] delete the machine:
+==== O5c  building, the stick is full =========================================
+==== pqkeygen-tee ==== building
+
+All keys   [#######-------------------]  27%   key 41 of 150
+This key   [################----------]  61%
+
+Elapsed    09:04:10          Left  about 24 hours, until 14:16 tomorrow
+Saved      40 keys on this computer, 30 on the PUBLIC stick
+
+The PUBLIC stick is full. Change it when all keys are finished.
+
+You can close this window and the computer.
+
+/  working
+[c] close the window   [d] delete the machine:
+==== O6  finished =============================================================
+==== pqkeygen-tee ==== finished
+
+All 150 keys are on the PUBLIC stick. The machine and its storage are deleted.
+You can go to the station today or on another day.
+
+  1  Take the PUBLIC stick and the KEYSTORE stick to your offline station.
+  2  Pick 9 in the menu. You need both passwords.
+  3  The station checks the keys. Then register them there.
+
+A copy of the keys is in this folder (2.0 GB):
+
+  /home/you/pqkeygen-tee/7F3A-21C4
+
+Keep it until the station says that all keys are finished. Then delete it.
+
+[Enter] close   [n] start a new machine:
+==== O6b  the tool is started again ===========================================
+==== pqkeygen-tee ==== finished
+
+All 150 keys were copied to the PUBLIC stick.
+The machine and its storage are deleted.
+
+If the station found damaged keys, put the PUBLIC stick in.
+
+[Enter] close   [n] start a new machine:
+==== O6c  the same, with damaged keys =========================================
+==== pqkeygen-tee ==== finished
+
+All 150 keys were copied to the PUBLIC stick.
+The machine and its storage are deleted.
+
+These damaged keys are on the PUBLIC stick again: index
+
+  64, 90
+
+Take both sticks to the station. Pick 9 in the menu.
+
+[Enter] close   [n] start a new machine:
+==== O6d  the same, with another stick ========================================
+==== pqkeygen-tee ==== finished
+
+All 150 keys were copied to the PUBLIC stick.
+The machine and its storage are deleted.
+
+This is another stick. Press s to copy the keys to it if the first PUBLIC stick
+is lost. Do not do it if the station has ended the run.
+
+[s] copy the keys   [Enter] close   [n] start a new machine:
+==== O7  finished, but the stick is out =======================================
+==== pqkeygen-tee ==== put the PUBLIC stick in
+
+All 150 keys are on this computer. The machine and its storage are deleted.
+
+Put the PUBLIC stick in. The keys need 2.0 GB.
+
+/  waiting for the PUBLIC stick
+[c] close the window:
+==== O7b  copying to the stick ================================================
+==== pqkeygen-tee ==== put the PUBLIC stick in
+
+All 150 keys are on this computer. The machine and its storage are deleted.
+
+Copied to the PUBLIC stick: 12 of 150. Leave it in.
+
+/  copying
+[c] close the window:
+==== O8  delete the machine ===================================================
+==== pqkeygen-tee ==== delete the machine
+
+To close only the window, press c.
+
+If you delete the machine now, 110 of your 150 keys are not made.
+The 40 finished keys stay on this computer.
+
+Type STOP to delete it.
+
+STOP, [c] close the window, or [Enter] go back:
+==== O8b  delete the machine before it has the secrets ========================
+==== pqkeygen-tee ==== delete the machine
+
+To close only the window, press c.
+
+If you delete the machine now, no key is made.
+
+Type STOP to delete it.
+
+STOP, [c] close the window, or [Enter] go back:
+==== O9  deleting =============================================================
+==== pqkeygen-tee ==== deleting
+
+  OK   machine deleted
+  OK   disk deleted
+  ..   storage
+
+/  working
+==== O10  a deletion is not confirmed =========================================
+==== pqkeygen-tee ==== not deleted yet
+
+THE MACHINE CAN STILL RUN AND COST MONEY.
+Google has not confirmed that these are deleted:
+
+  NO   machine
+       (gcloud.compute.instances.delete) Internal error
+
+If this stays, delete pqkeygen-tee-0123456789 yourself on this page:
+
+  https://console.cloud.google.com/compute/instances?project=my-validators
+
+/  trying again every 30 seconds
+[c] close the window:
+==== O10a  the last keys cannot be saved ======================================
+==== pqkeygen-tee ==== not deleted yet
+
+The machine is deleted. Not everything else is.
+Google has not confirmed that these are deleted:
+
+  NO   storage
+       This computer cannot store a key. No space left on device
+
+The finished keys are not all saved on this computer yet.
+DO NOT DELETE THE STORAGE. It has keys that are only there.
+
+/  trying again every 30 seconds
+[c] close the window:
+==== O11  sign in again =======================================================
+==== pqkeygen-tee ==== sign in
+
+Google wants you to sign in again. Type this in another window:
+
+  gcloud auth login
+
+/  trying again every 30 seconds
+[c] close the window   [d] delete the machine:
+==== O11b  the same, in WSL ===================================================
+==== pqkeygen-tee ==== sign in
+
+Google wants you to sign in again. Type this in another window:
+
+  gcloud auth login --no-launch-browser
+
+Open its link in your browser in Windows. Copy the code back to WSL.
+
+/  trying again every 30 seconds
+[c] close the window   [d] delete the machine:
+==== O12  a step failed =======================================================
+==== pqkeygen-tee ==== something is wrong
+
+A step failed:
+
+  (gcloud.iam) Permission 'iam.serviceAccounts.create' denied
+
+/  trying again every 30 seconds
+[c] close the window   [d] stop and delete all:
+==== O13  a machine of another run ============================================
+==== pqkeygen-tee ==== start
+
+pqkeygen-tee has another machine in this project. It costs money while it runs:
+
+  pqkeygen-tee-9876543210 in us-central1-a
+
+This computer did not start it. If nobody needs it, delete it on this page:
+
+  https://console.cloud.google.com/compute/instances?project=my-validators
+
+[Enter] go on   [q] quit:
+==== O14  the stick has keys of the last run ==================================
+==== pqkeygen-tee ==== start
+
+The PUBLIC stick has 150 keys of your last run.
+The station has not finished them.
+
+To finish them, pick 9 at the station.
+
+Start a new machine for them if the station says that they are damaged, or if
+the KEYSTORE stick is lost.
+
+[m] new machine for these keys   [o] make other keys   [q] quit:
+==== O20  gcloud is missing ===================================================
+==== pqkeygen-tee ==== start
+
+  NO   gcloud         not installed
+
+Nothing was started.
+
+gcloud is Google's command line tool. Install it from this page:
+
+  https://cloud.google.com/sdk/docs/install
+
+[Enter] look again   [q] quit:
+==== O20b  the same, in WSL ===================================================
+==== pqkeygen-tee ==== start
+
+  NO   gcloud         the one of Windows. WSL needs its own
+
+Nothing was started.
+
+gcloud is Google's command line tool. Install it from this page:
+
+  https://cloud.google.com/sdk/docs/install
+
+Take the steps for Linux, and type them in WSL. Do not install it in Windows.
+
+[Enter] look again   [q] quit:
+==== O21  not signed in =======================================================
+==== pqkeygen-tee ==== start
+
+  OK   gcloud         installed
+  NO   sign-in        not signed in
+
+Nothing was started.
+
+Type this in another window. Then press [Enter] here:
+
+  gcloud auth login
+
+[Enter] look again   [q] quit:
+==== O21b  no project =========================================================
+==== pqkeygen-tee ==== start
+
+  OK   gcloud         installed
+  OK   sign-in        you@example.org
+  NO   project        you have none
+
+Nothing was started.
+
+Make a project on this page. Then press [Enter]:
+
+  https://console.cloud.google.com/projectcreate
+
+[Enter] look again   [q] quit:
+==== O21c  which project ======================================================
+==== pqkeygen-tee ==== start
+
+Which Google project shall pay for the machine?
+
+   1  my-validators
+   2  my-website
+
+Number of the project ([q] quit):
+==== O22  no quota ============================================================
+==== pqkeygen-tee ==== start
+
+  OK   gcloud         installed
+  OK   sign-in        you@example.org
+  OK   project        my-validators
+  OK   billing        on
+  OK   services       on
+  NO   quota          Google does not let this project rent the machine yet
+
+Nothing was started.
+
+Ask Google for quota. It is free:
+  1  Open this page:
+     https://console.cloud.google.com/iam-admin/quotas?project=my-validators
+  2  Select the checkbox of each quota in this list:
+       GPUs (all regions)
+       Preemptible NVIDIA H100 GPUs, region europe-west4
+  3  Click Edit. Type 1 as the new value. Click Submit request.
+Google answers by e-mail. It can take days.
+
+[Enter] look again   [q] quit:
+==== O22b  services are off ===================================================
+==== pqkeygen-tee ==== start
+
+  OK   gcloud         installed
+  OK   sign-in        you@example.org
+  OK   project        my-validators
+  OK   billing        on
+  NO   services       2 are off
+
+Nothing was started.
+
+pqkeygen-tee needs these Google services in your project:
+
+  confidentialcomputing.googleapis.com
+  iam.googleapis.com
+
+They stay on after the run.
+
+[Enter] switch them on   [p] another project   [q] quit:
+==== O23  no billing ==========================================================
+==== pqkeygen-tee ==== start
+
+  OK   gcloud         installed
+  OK   sign-in        you@example.org
+  OK   project        my-validators
+  NO   billing        no billing account
+
+Nothing was started.
+
+Add a billing account on this page:
+  https://console.cloud.google.com/billing/linkedaccount?project=my-validators
+
+[Enter] look again   [q] quit:
+==== O24  the machine is not genuine ==========================================
+==== pqkeygen-tee ==== STOPPED
+
+The machine started, but its proof is not right:
+
+  Its graphics driver, 580.95.05, is too old.
+
+The machine and its storage are deleted. It got none of your secrets.
+
+Try again on another day. Report this text.
+
+[Enter] start a new machine   [q] quit:
+==== O24b  Google did not start the machine ===================================
+==== pqkeygen-tee ==== no machine
+
+Google did not start the machine:
+
+  The requested image is not available.
+
+Everything that was made for it is deleted.
+
+[Enter] start a new machine   [q] quit:
+==== O24d  the image is not the one of this release ===========================
+==== pqkeygen-tee ==== no machine
+
+The image from the release is not the one that this program knows. Get
+pqkeygen-tee from the release again. If this stays, report it.
+
+No machine was started. Everything that was made for it is deleted.
+
+[Enter] start a new machine   [q] quit:
+==== O24e  no quota after all =================================================
+==== pqkeygen-tee ==== no quota
+
+Google does not start the machine. Your project has no quota for it:
+
+  Quota 'PREEMPTIBLE_NVIDIA_H100_GPUS' exceeded. Limit: 0.0 in region
+  europe-west4.
+
+No machine runs. Everything that was made for it is deleted.
+
+Ask Google for quota. It is free:
+  1  Open this page:
+     https://console.cloud.google.com/iam-admin/quotas?project=my-validators
+  2  Select the checkbox of each quota in this list:
+       GPUs (all regions)
+       Preemptible NVIDIA H100 GPUs, region europe-west4
+  3  Click Edit. Type 1 as the new value. Click Submit request.
+Google answers by e-mail. It can take days.
+
+[Enter] start again   [q] quit:
+==== O24c  the clock is wrong =================================================
+==== pqkeygen-tee ==== wrong clock
+
+The clock of this computer is wrong. Set it.
+
+The machine says   2026-12-29 14:34
+This computer says 2026-12-26 14:34
+
+/  looking again every 30 seconds
+[c] close the window   [d] delete the machine:
+==== O25  not back in time ====================================================
+==== pqkeygen-tee ==== the machine is gone
+
+The machine waited 6 hours for your secrets and switched itself off. It is
+deleted. No key was made.
+
+If you HAVE been at the station, keep the KEYSTORE stick and the paper. Next
+time take BOTH sticks. You need both passwords.
+
+Start a new machine when you have time for the station in the next hours.
+
+[Enter] start a new machine   [q] quit:
+==== O26  the stick is for another machine ====================================
+==== pqkeygen-tee ==== wrong stick
+
+The secrets on this stick are locked for another machine.
+Machine B0E2-9D11 cannot open them. It runs and costs money while it waits.
+
+If you have another PUBLIC stick from today, put that one in.
+
+If not, go to the station with this stick and the KEYSTORE stick. The new
+ticket is on this stick now.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O26b  the KEYSTORE stick is in ===========================================
+==== pqkeygen-tee ==== wrong stick
+
+This is the KEYSTORE stick. Take it out. Use it at the station only.
+If this computer asks to format or initialize it, say no.
+
+Then put the PUBLIC stick in.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O27  the machine stopped while it built ==================================
+==== pqkeygen-tee ==== a new machine is needed
+
+The machine stopped. It did not say why. Google can have taken it back.
+The machine and its storage are deleted.
+40 of 150 keys are finished. They are on the PUBLIC stick.
+
+To make the other 110 you need a new machine and one more visit to the
+station, with both sticks and both passwords.
+
+Start when you have time for the station in the next hours. Keep the KEYSTORE
+stick and the PUBLIC stick until then.
+
+[Enter] start a new machine   [q] quit:
+==== O27b  a key failed =======================================================
+==== pqkeygen-tee ==== a new machine is needed
+
+The machine stopped. It could not make the key with index 40, in two tries.
+The machine and its storage are deleted.
+40 of 150 keys are finished. Put the PUBLIC stick in. They go on it.
+
+To make the other 110 you need a new machine and one more visit to the
+station, with both sticks and both passwords.
+
+Start when you have time for the station in the next hours. Keep the KEYSTORE
+stick and the PUBLIC stick until then.
+
+[Enter] start a new machine   [q] quit:
+==== O27c  the operator deleted the machine ===================================
+==== pqkeygen-tee ==== the machine is deleted
+
+The machine and its storage are deleted.
+40 of 150 keys are finished. They are on the PUBLIC stick.
+
+To make the other 110 you need a new machine and one more visit to the
+station, with both sticks and both passwords.
+
+Start when you have time for the station in the next hours. Keep the KEYSTORE
+stick and the PUBLIC stick until then.
+
+[Enter] start a new machine   [q] quit:
+==== O27d  the same, before the first key =====================================
+==== pqkeygen-tee ==== the machine is deleted
+
+The machine and its storage are deleted. No key was made.
+
+[Enter] start a new machine   [q] quit:
+==== O27e  the operator left the queue ========================================
+==== pqkeygen-tee ==== the queue
+
+You left the queue. No machine was started.
+
+[Enter] start a new machine   [q] quit:
+==== O27f  the queue ended while the window was closed ========================
+==== pqkeygen-tee ==== the queue
+
+Your place in the queue ended. No machine was started.
+
+[Enter] start a new machine   [q] quit:
+==== O30  a wrong key =========================================================
+==== pqkeygen-tee ==== this run has ended
+
+The key with index 40 is wrong. THE OTHER KEYS OF THIS RUN CAN BE WRONG TOO.
+Do not register or import any of them.
+
+The machine and its storage are deleted.
+
+  1  Put the PUBLIC stick in. It gets a note about this. Then take both sticks
+     to the station
+     and pick 9. The station ends the run. If it asks, type END.
+  2  For a new run take other sticks, or format both first. You can use the
+     same mnemonic.
+
+[Enter] start a new machine   [q] quit:
+==== O30b  the same, and the stick has the note ===============================
+==== pqkeygen-tee ==== this run has ended
+
+The key with index 40 is wrong. THE OTHER KEYS OF THIS RUN CAN BE WRONG TOO.
+Do not register or import any of them.
+
+The machine and its storage are deleted.
+
+  1  The PUBLIC stick has a note about this. Take both sticks to the station
+     and pick 9. The station ends the run. If it asks, type END.
+  2  For a new run take other sticks, or format both first. You can use the
+     same mnemonic.
+
+[Enter] start a new machine   [q] quit:
+==== O30c  the stick has a note of the station ================================
+==== pqkeygen-tee ==== go to the station
+
+THE MACHINE RUNS AND COSTS MONEY WHILE IT WAITS.
+Be back here before 20:14 today, in 5 hours and 40 minutes.
+
+The ticket for machine 7F3A-21C4 is on the PUBLIC stick.
+
+  1  Take to your offline station: the PUBLIC stick and the KEYSTORE stick of
+     this run. You need both passwords.
+  2  Start the station. Pick 9 in the menu. Insert the PUBLIC stick.
+  3  Come back. Put the PUBLIC stick in here. The KEYSTORE stick stays there.
+
+The PUBLIC stick has a note that a key of this run is wrong. This computer
+knows of no wrong key. Only the station can check the note. If it has ended
+the run, press d.
+
+You can close this window and the computer.
+
+/  waiting for the PUBLIC stick
+[c] close the window   [d] delete the machine:
+==== O30d  the same, after the machine was deleted ============================
+==== pqkeygen-tee ==== finished
+
+All 150 keys were copied to the PUBLIC stick.
+The machine and its storage are deleted.
+
+If the station found damaged keys, put the PUBLIC stick in.
+
+The PUBLIC stick has a note that a key of this run is wrong. This computer
+knows of no wrong key. Only the station can check the note. If it has ended
+the run, start a new one with other sticks.
+
+[Enter] close   [n] start a new machine:
+==== O28  no connection =======================================================
+==== pqkeygen-tee ==== no connection
+
+No connection to Google since 14:02.
+
+All keys   [#######-------------------]  27%   key 41 of 150
+This key   [################----------]  61%
+
+Elapsed    09:04:10          Left  about 24 hours, until 14:16 tomorrow
+
+/  trying again every 30 seconds
+[c] close the window   [d] delete the machine:
+==== O29  the stick is full ===================================================
+==== pqkeygen-tee ==== put the PUBLIC stick in
+
+All 150 keys are on this computer. The machine and its storage are deleted.
+
+The stick SANDISK has 940 MB free. The keys need 2.0 GB.
+
+Delete something on it, or put in a larger stick. Do not delete the folder
+pqkeygen-tee. Do not format the stick.
+
+/  looking again when it changes
+[c] close the window:
+==== S1  the menu =============================================================
+==== pqkeygen offline keygen station ==== menu
+
+1 to 8 as today
+
+9  keys from a rented machine (pqkeygen-tee): start or finish
+p  power off
+
+Choice:
+
+Entry 9 is hidden until release.json names a machine image.
+==== S2  the PUBLIC stick, only if it is not in ===============================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+Insert the PUBLIC stick, the one from your online computer.
+
+Waiting for the PUBLIC stick   [m] menu:
+==== S2a  the KEYSTORE stick is in, the PUBLIC stick is not ===================
+This is the KEYSTORE stick. Leave it in. Insert the PUBLIC stick too.
+==== S3  the machine is genuine, and the keys =================================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+THIS MACHINE IS GENUINE. It can make your keys. It never gets your mnemonic.
+
+Machine          7F3A-21C4. It costs money while it runs
+Time left        about 5 hours to be back at your online computer
+
+Your keys, from validators.json on the PUBLIC stick:
+
+Network          hoodi (chain id 560048)
+Validators       150 (index 0-149)
+List code        3c24 cbe5 75bc 94fe. Compare it with that of validators-file
+Building time    about 34 hours
+
+You need now: an empty KEYSTORE stick, two new passwords, and paper.
+
+[n] new mnemonic   [x] my mnemonic   [e] change keys   [d] details   [m] menu:
+==== S4  details ==============================================================
+==== pqkeygen offline keygen station ==== what the machine proved
+
+  OK   Google vouches for it. The station checked the signature
+  OK   it runs the program of this release, and nobody can log in
+  OK   its memory is locked, also for Google's staff (Intel TDX)
+  OK   its graphics card is locked (confidential mode)
+  OK   only this machine can open what the station gives it
+  OK   the ticket is not older than 24 hours
+
+Machine       7F3A-21C4, in us-central1-a
+Project       my-validators
+Ticket made   2026-12-29 14:14 UTC
+Program       5d1f 0c9a 77e2 41b8 9a30 c6f4 0b1d 8e55
+              e2a7 9c03 64bf 1d28 7730 a9ce 52f6 13b0
+System        Confidential Space 260300
+Card          GCP_NVIDIA_H100, driver 595.58.03, firmware 96.00.DB.00.02
+
+What this does not show: that Intel, NVIDIA and Google made no mistake, and that
+nobody opened the machine in the data centre.
+
+[Enter] back:
+==== S5  the keys, without a file on the stick ================================
+S3 has this line in the place of the keys, and no [e]:
+
+  The PUBLIC stick has no validators.json. The station asks for the numbers.
+
+After n, or after x and S5a, the questions of S6. Then:
+
+==== pqkeygen offline keygen station ==== the keys
+
+Network          hoodi (chain id 560048)
+Validators       150 (index 0-149)
+Building time    about 34 hours
+
+[Enter] go on   [e] change it   [m] menu:
+
+Too many keys, here or on S3:
+
+  301 keys are too many for one machine. It works for 3 days at most.
+  Take 300 keys or fewer.
+==== S5a  after x, as today ===================================================
+Has this mnemonic made post-quantum keys before? [y/n]   [m] menu:
+==== S5b  after x, if the PUBLIC stick has other files =========================
+==== pqkeygen offline keygen station ==== files on the PUBLIC stick
+
+NOT READ     export.json: it is not complete JSON
+
+The export of a signer lists leaves that a key has used. The station does not
+know the leaves in a file that it cannot read. Copy such a file again.
+
+Go on without these files? [y/n]   [m] menu:
+
+If the station can read all files, they are only named:
+
+Used leaves  export.json (EIP-8559)
+Not used     letter.doc
+
+[Enter] go on   [m] menu:
+==== S6  the numbers, also after [e] ==========================================
+==== pqkeygen offline keygen station ==== the keys
+
+Network: 1 hoodi, 2 sepolia
+For another network, put its network.json on the PUBLIC stick and start again.
+Network [1] ([m] menu):
+First validator index [0] ([m] menu):
+Number of validators [1] ([m] menu):
+
+An own mnemonic has no [0]: the index has to be typed. [e] also asks for the
+passes, 2 to 5, and the key height, 16 to 32. A height below 32 makes trial keys,
+for development networks only. The list of the keys then has the row
+
+Keys             TRIAL KEYS of height 20, for development networks, 2 passes
+==== S7  the passwords, the mnemonic and the KEYSTORE stick ===================
+As today: the keystore password, twice. The new mnemonic, shown word by word and
+typed back, or your own, typed. Then:
+
+==== pqkeygen offline keygen station ==== KEYSTORE stick
+
+Insert the empty KEYSTORE stick. Leave the PUBLIC stick in.
+The station erases the KEYSTORE stick and locks it with a password.
+
+Waiting for the KEYSTORE stick   [Enter] it is in   [m] menu:
+
+ALL DATA ON sdb (58.0 GiB, SanDisk Ultra) WILL BE ERASED.
+Type ERASE to go on ([m] menu):
+
+Then the USB stick password, twice, as today. [Enter] shows the list of disks,
+for a stick that was in before.
+==== S8  locked and on the stick ==============================================
+==== pqkeygen offline keygen station ==== go to your online computer
+
+The secrets of 150 keys are on the PUBLIC stick, locked for this machine.
+
+You have about 5 hours. The machine costs money while it waits.
+
+  1  Take out both sticks.
+  2  Write down both passwords. Keep them apart from the sticks.
+     Nobody can open the keys without them.
+  3  Keep the KEYSTORE stick and the paper here. NEVER put the KEYSTORE
+     stick in the online computer. It may offer to erase the stick.
+  4  Put the PUBLIC stick in the online computer. Type pqkeygen-tee if it
+     is not open. Wait until it says "building".
+
+[Enter] power off   [m] menu:
+
+Without a list of validators, if the network has a contract:
+
+  5  Put validators.json on the PUBLIC stick before you come back.
+     You need it to register the keys.
+==== S8a  9 again before the machine has made a key ===========================
+==== pqkeygen offline keygen station ==== go to your online computer
+
+The secrets of 150 keys are on the PUBLIC stick, locked for machine 7F3A-21C4.
+The PUBLIC stick has no finished key yet.
+
+  1  Put the PUBLIC stick in the online computer.
+  2  Type pqkeygen-tee if it is not open. Wait until it says "finished".
+  3  Come back with both sticks.
+
+[Enter] power off   [m] menu:
+==== S9  finish ===============================================================
+==== pqkeygen offline keygen station ==== finish the keys
+
+The PUBLIC stick has 150 of 150 keys.
+
+Insert the KEYSTORE stick of this run. Leave the PUBLIC stick in.
+
+Waiting for the KEYSTORE stick   [l] I lost that stick   [m] menu:
+
+As soon as it is in:
+
+The PUBLIC stick has 150 of 150 keys.
+
+The KEYSTORE stick is in. Leave both sticks in.
+
+This keyboard has the US English layout: y, z and signs can be on other keys.
+Look at Caps Lock too.
+USB stick password ([m] menu):
+Keystore password of this run ([m] menu):
+==== S10  finishing ===========================================================
+==== pqkeygen offline keygen station ==== finishing
+
+Checks every key and writes the key files.
+
+All keys   [###########---------------]  43%   key 65 of 150
+Elapsed    0:21:30           Left  about 29 minutes
+Last key   index 63   OK   finished less than a minute ago
+
+After a power cut, pick 9 again.
+
+/  working
+==== S11  done ================================================================
+The screen "done" of a normal run. With more than 8 keys it shows 7 of them and
+"and 143 more, in station-summary.txt on the PUBLIC stick". Then:
+
+Make the backup after the registration. Registering uses a leaf of each key.
+[Enter] register these keys now   [b] make a backup   [e] eject the sticks:
+
+For a mnemonic that the station made there is no question about signers. If the
+network has no contract:
+
+Your network has no registration contract yet.
+When it has one, pick 6 in the menu.
+[b] make a backup   [Enter] eject the sticks:
+
+Without a list of validators:
+
+To register, put validators.json on the PUBLIC stick. Then pick 6 in the menu.
+==== S20  the machine is not genuine: another program =========================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+DO NOT USE THIS MACHINE. It got nothing from you.
+
+  NO   it does not run the program of this station's release, 0.1.0
+
+The machine still runs and costs money. Do this now:
+
+  1  Go back to your online computer and type pqkeygen-tee.
+  2  Press d, then type STOP. That deletes the machine.
+  3  Type pqkeygen-tee --version. It must say 0.1.0.
+     If it does not, get the same release for both and start again.
+  4  If both are 0.1.0, do not try again.
+     Report the screen behind [d].
+
+[d] details   [m] menu:
+
+[d] shows the version of the station and both sha256.
+==== S21  the other reasons ===================================================
+  NO   Google did not sign this ticket. It is damaged or forged
+  NO   the ticket is not for pqkeygen-tee
+  NO   the key in the ticket is not the key of this machine
+  NO   somebody can log in to this machine
+  NO   it does not run the locked system of Google
+  NO   somebody changed how the program starts
+  NO   its memory is not locked (Intel TDX is missing)
+  NO   its Intel TDX is not up to date. Google says: OutOfDate
+  NO   its graphics card is not locked (confidential mode is OFF)
+  NO   its graphics card is in the mode for developers. That mode has no lock
+  NO   its graphics driver 580.95.05 is too old. It has known holes
+  NO   its graphics card has firmware with known holes, 96.00.CF.00.01
+  NO   it says something about its graphics card that this station does not know
+
+Step 3 is then, without a step 4:
+
+  3  Do not try again today. Report the screen behind [d].
+==== S22  the ticket is older than a day ======================================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+The ticket is too old, or the clock of this computer is wrong.
+
+The ticket is from   2026-12-26 14:14 UTC
+This computer says   2026-12-29 14:49 UTC
+
+A ticket is good for 24 hours.
+
+If the clock is right, take the PUBLIC stick back to your online computer.
+Start a new machine there.
+
+[Enter] power off   [c] the clock is wrong   [m] menu:
+
+After c:
+
+Type the date and time in UTC, like 2026-12-29 14:49.
+Date and time in UTC ([m] menu):
+==== S22a  the machine has stopped waiting ====================================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+THIS TICKET IS TOO OLD. The machine has probably switched itself off.
+
+The machine waited until  2026-12-29 20:14 UTC
+This computer says        2026-12-29 21:14 UTC
+
+Do not make a mnemonic now.
+
+  1  Take the PUBLIC stick back to your online computer.
+  2  Type pqkeygen-tee there and start a new machine.
+  3  Come back with the new ticket.
+
+[Enter] power off   [g] it still waits   [c] the clock is wrong   [m] menu:
+==== S23  another stick =======================================================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+This stick has nothing from pqkeygen-tee. Take it out.
+Insert the PUBLIC stick, the one that was in your online computer.
+Do not start another machine.
+
+Waiting for the PUBLIC stick   [m] menu:
+
+With the folder pqkeygen-tee, but without a ticket in it:
+
+The PUBLIC stick has no ticket.
+
+  1  Take the PUBLIC stick back to your online computer.
+  2  Type pqkeygen-tee there and start a machine.
+  3  Come back with the ticket.
+
+[Enter] look again   [m] menu:
+==== S24  some keys are damaged or missing, and there is no new machine =======
+==== pqkeygen offline keygen station ==== some keys are missing
+
+148 of 150 keys are finished and good.
+2 keys are damaged on the PUBLIC stick: index 64, 90.
+The station did not use them.
+
+  1  Leave the KEYSTORE stick here. Put the PUBLIC stick in the online
+     computer.
+  2  Type pqkeygen-tee. It copies the damaged files again.
+  3  Come back with the PUBLIC stick and pick 9.
+
+If the same keys are damaged again, start a new machine for them with
+pqkeygen-tee.
+Do not delete anything.
+
+[Enter] power off   [f] end the run with 148 keys   [m] menu:
+
+If no key is damaged, step 2 is:
+
+  2  Type pqkeygen-tee. Wait until it says "finished", or start a new machine
+     there.
+
+After f:
+
+Not made: 2 keys. The station deletes their secrets.
+Type n if pqkeygen-tee says that a key of this run is wrong.
+End the run? [y/n]   [m] menu:
+==== S25  some keys are missing, with the ticket of a new machine =============
+==== pqkeygen offline keygen station ==== finish the keys
+
+The PUBLIC stick has a run that is not finished:
+
+  hoodi, index 0-149, from 2026-12-29 14:49 UTC. 40 of 150 are made.
+
+It also has the ticket of a new machine. Do not make a new mnemonic.
+The secrets are on your KEYSTORE stick. The station
+
+  -  checks and finishes the 40 keys, in about 13 minutes
+  -  locks the secrets of the other 110 keys for the new machine
+
+Insert the KEYSTORE stick of that run. The station does not erase it.
+
+Waiting for the KEYSTORE stick   [l] I lost that stick   [m] menu:
+
+Then the two passwords, S10, and:
+
+==== pqkeygen offline keygen station ==== go to your online computer
+
+40 of 150 keys are finished and good.
+The secrets of 110 keys are on the PUBLIC stick, locked for this machine.
+
+You have about 5 hours. The machine costs money while it waits.
+
+  1  Take out both sticks.
+  2  Write down both passwords. Keep them apart from the sticks.
+     Nobody can open the keys without them.
+  3  Keep the KEYSTORE stick and the paper here. NEVER put the KEYSTORE
+     stick in the online computer. It may offer to erase the stick.
+  4  Put the PUBLIC stick in the online computer. Type pqkeygen-tee if it
+     is not open. Wait until it says "building".
+
+[Enter] power off   [m] menu:
+==== S25a  after l ============================================================
+==== pqkeygen offline keygen station ==== the KEYSTORE stick is lost
+
+The list of the leaves that the keys have used is lost with the stick.
+
+Did you register keys of this run, or give them to a signer? [y/n]   [m] menu:
+
+After y:
+
+Do not make these keys again. The new ones would not know the used leaves. Then
+others can forge signatures.
+
+  With a backup stick, pick 8 in the menu.
+  Without one, pick 3 (recover). Give it every PUBLIC stick and the export of
+  every signer that had the keys.
+
+[Enter] menu:
+
+After n:
+
+Start again with the same mnemonic and an empty stick. The machine makes all
+keys of the run again.
+
+If you find the old KEYSTORE stick later, destroy it. Two sticks with the same
+keys can use one leaf twice. Then others can forge signatures.
+
+[Enter] go on   [m] menu:
+
+Then S3 with the same keys and without [n]. If [e] gives them another height:
+
+  The run with the lost stick has keys of height 32 for index 0-149.
+  One index must not have keys of two heights. Take height 32, or other indices.
+
+Without a new ticket:
+
+  1  Take the PUBLIC stick to your online computer.
+  2  Type pqkeygen-tee there and start a new machine.
+  3  Come back with the PUBLIC stick, an empty KEYSTORE stick and your mnemonic.
+
+[Enter] power off   [m] menu:
+==== S26  another KEYSTORE stick, before any password =========================
+==== pqkeygen offline keygen station ==== finish the keys
+
+This is not the KEYSTORE stick of this run. Nothing was changed on it.
+Take it out.
+Insert the one that you made here on 2026-12-29 14:49 UTC.
+
+Waiting   [u] use this stick   [l] I lost the right stick   [m] menu:
+
+For a backup stick:
+
+This is a backup stick. Take it out.
+
+After the USB stick password, if the files on the PUBLIC stick name another run:
+
+WARNING: the two sticks do not name the same run.
+
+PUBLIC stick     a run from 2026-12-28 10:02 UTC
+KEYSTORE stick   a run from 2026-12-29 14:49 UTC, index 0-149
+
+Go on only with the KEYSTORE stick that you made last. The station deletes keys
+on the PUBLIC stick that do not fit it.
+
+Type yes to go on, or [Enter] for another stick ([m] menu):
+
+If the KEYSTORE stick is older than the run on the PUBLIC stick:
+
+This KEYSTORE stick is older than the run on the PUBLIC stick.
+
+PUBLIC stick     a run from 2026-12-29 14:49 UTC
+KEYSTORE stick   a run from 2026-12-28 10:02 UTC
+
+Nothing was changed on it. Take it out.
+
+[Enter] another stick   [m] menu:
+==== S27  this station has no program to compare with =========================
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+This station cannot check a rented machine. No machine image is published.
+
+[Enter] menu:
+==== S28  the power went before the PUBLIC stick had the secrets ==============
+==== pqkeygen offline keygen station ==== keys from a rented machine
+
+A KEYSTORE stick is in.
+
+Does it have a run of a rented machine that is not finished? [y/n]   [m] menu:
+
+After y, S9 and the two passwords.
+==== S29  a finished key is in another run on the PUBLIC stick too ============
+==== pqkeygen offline keygen station ==== a key that was made twice
+
+This mnemonic has made a key twice. Only the first copy may sign.
+
+Index 0, on this KEYSTORE stick: 2026-12-29 14:49 UTC
+  in pqkeygen-hoodi-1798192920: 2026-12-25 10:02 UTC
+
+A date is wrong if the clock of the computer was wrong.
+
+If this KEYSTORE stick has the second copy, type COPY. It then never signs with
+that key. If it has the first one, or you do not know, type n.
+
+COPY or n ([m] menu):
+
+After COPY:
+
+Noted on the KEYSTORE stick. Its PUBLIC stick gets the note when 9 has finished.
+
+STOPPED: this mnemonic has already made the keys with index 0 (folder
+pqkeygen-hoodi-1798192920)
+
+This run does not make or use the keys that the other run has.
+
+  For the rest    Leave both sticks in and pick 9 again.
+  For those keys  Use the KEYSTORE stick that had them first. If it is lost, or
+                  if this copy has registered or signed, pick 3 (recover).
+
+For recover, bring every PUBLIC stick and the export of every signer that had
+the keys. After it, take each other KEYSTORE stick. First check that it has no
+other keys. Then destroy it.
+
+A copy with a registration has the end ", has a registration". These copies and
+the oldest one come first. After 7 copies there is a row like
+
+  and 5 more, 2 with a registration
+
+After n:
+
+STOPPED: it is not known which copy of index 0 is the first
+
+Find out which KEYSTORE stick had the key first. Only that one may sign.
+
+  This one    Only if the other copy never registered or signed: take the
+              other KEYSTORE stick. First check that it has no other keys.
+              Then destroy it. On another computer, move the folder of each
+              other run from the PUBLIC stick to another stick. Then pick 9
+              again. If the copy did, or you do not know, pick 3 (recover).
+  The other   Pick 9 again and type COPY. If 9 does not ask for that, do not
+              sign with this stick and do not import it. If this copy has
+              registered or signed, pick 3 (recover).
+  Not known   Pick 3 (recover).
+
+For recover, bring every PUBLIC stick and the export of every signer that had
+the key. After it, take each other KEYSTORE stick. First check that it has no
+other keys. Then destroy it.
+
+A copy of another height has a second row:
+
+  with height 20 in place of 32: one index must not have keys of two heights
+
+If the other date is not earlier, or the height is another one, there is no
+question about COPY, but:
+
+The dates do not show that the other one is older.
+
+[Enter] go on   [m] menu:
+
+Then the same text as after n.
+==== S30  a key is wrong ======================================================
+==== pqkeygen offline keygen station ==== stopped
+
+STOPPED: a node of index 64 is wrong.
+THE KEYS OF THIS RUN CAN BE WRONG. Do not register or import any of them.
+Finished keys: index 0-149
+The station refuses this run from now on.
+
+Start a new run with another KEYSTORE stick and another PUBLIC stick, or format
+both on another computer first. The mnemonic is still good.
+Detail: index 64: VERIFICATION FAILED: leanXMSS level-13 node 51966 is not the one that the seed gives
+The USB disks are closed.
+[Enter] back to the menu:
+
+Without the line "Detail" if the machine found it.
+==== S31  a note of pqkeygen-tee that a key is wrong ==========================
+==== pqkeygen offline keygen station ==== is a key wrong?
+
+pqkeygen-tee wrote a note on the PUBLIC stick: the machine found a wrong key.
+Then every key of this run can be wrong.
+
+Type END. The station ends the run, and nobody can use its keys after that. Then
+start a new run with other sticks. You can use the same mnemonic.
+
+If you press [Enter], nothing changes.
+
+END or [Enter]   [m] menu:
+==== S32  any other note that the station cannot check ========================
+==== pqkeygen offline keygen station ==== is a key wrong?
+
+The PUBLIC stick has a note that a key of this run is wrong. The station cannot
+check who wrote it. The note alone is no reason for END.
+
+Put the PUBLIC stick in your online computer and type pqkeygen-tee. Read the
+first line of its screen.
+
+  END    if it ends with "this run has ended". The station ends the run, and
+         nobody can use its keys after that.
+  GOOD   only if the screen says that the keys of this run are finished, or that
+         the machine still builds them. The station deletes the note and goes
+         on.
+
+If you see something else, or do not know, press [Enter]. Nothing changes.
+
+END, GOOD or [Enter]   [m] menu:
+
+After END comes S30. After Enter:
+
+STOPPED: it is not clear whether a key of this run is wrong. Nothing was
+changed. Do not register or import any key of this run until you know.

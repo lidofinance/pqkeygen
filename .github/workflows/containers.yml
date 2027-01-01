@@ -1,5 +1,5 @@
-# Builds the five container variants with their third-party notices. Runs on
-# main, by hand, and on pull requests that touch what goes into a build.
+# Builds the five container variants with their third-party notices, the image
+# of the rented machine, and pqkeygen-tee. Runs on main, by hand, and on pull requests that touch what goes into a build.
 name: containers
 
 on:
@@ -46,3 +46,26 @@ jobs:
       - run: release/package.sh binary "$VARIANT" "out/$VARIANT" out/dist
       - if: always()
         run: df -h /
+
+  # The image of the rented machine (docs/tee-protocol.md). Nothing is pushed.
+  tee-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: container/build.sh --notices tee
+      # No comparison with release.json: most changes of the programs give another image. release.yml compares.
+      - run: cat out/tee/build-info.json && ls -l out/tee && test -s out/tee/THIRD-PARTY-NOTICES.txt && test -s out/tee/sources.txt
+
+  # The tool for the online computer and its installer.
+  tee-online:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: container/build.sh tee-online
+      - run: release/package.sh tee-online all out/tee-online out/dist

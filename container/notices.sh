@@ -5,6 +5,9 @@
 # and cargo.
 #
 # usage: notices.sh GPU VULKAN VENDOR LICENSES OUT
+# Environment: PROGRAMS: the crates of this repo that the file contains (default: pqkeygen). GPU and VULKAN are for pqkeygen.
+#   TITLE: what the file is, if it is not pqkeygen alone.
+#   MUSL=1: the program is static and contains musl.
 #   VENDOR    the crates (cargo vendor --versioned-dirs), the files the binary is built from
 #   LICENSES  the texts of the parts that are not crates, and rust-<version>/COPYRIGHT-library.html
 #
@@ -43,6 +46,11 @@ vulkan) features=vulkan vulkan=0 ;;
 *) echo "notices: GPU=$gpu: cpu, cuda, rocm, sycl or vulkan" >&2; exit 2 ;;
 esac
 if [ "$vulkan" = 1 ]; then features=$features,vulkan; fi
+# The C library that Rust links into a static program. Its text is in this repo.
+if [ "${MUSL:-0}" = 1 ]; then
+    parts+=("musl|1.2.5|MIT|https://musl.libc.org/|musl-1.2.5.txt")
+    licenses_musl=$fallback
+fi
 
 mkdir -p "$out"
 txt=$out/THIRD-PARTY-NOTICES.txt tsv=$out/packages.tsv
@@ -53,7 +61,7 @@ heading() { printf '\n%s\n%s\n\n' "$(printf '=%.0s' {1..100})" "$1"; }
 text() { printf -- '--- %s\n\n' "$1"; sed 's/\r$//' "$2"; echo; }
 
 {
-    echo "Third-party notices for pqkeygen ($gpu${features:+, features $features})"
+    echo "Third-party notices for ${TITLE:-pqkeygen ($gpu${features:+, features $features})}"
     echo
     echo "pqkeygen is under the Apache License 2.0 (LICENSE). This binary also contains the parts below, under their own"
     echo "licences."
@@ -66,8 +74,12 @@ text() { printf -- '--- %s\n\n' "$1"; sed 's/\r$//' "$2"; echo; }
 } >"$txt"
 
 # The crates that cargo links for this variant, without build and test dependencies.
-tree=$(cargo tree --frozen -p pqkeygen ${features:+--features "$features"} -e normal --prefix none \
-    --target x86_64-unknown-linux-gnu -f '{p}|{l}' | sed 's/ (\*)$//; s/ (proc-macro)//' | sort -u)
+tree=$(for p in ${PROGRAMS:-pqkeygen}; do
+    f=$features
+    [ "$p" = pqkeygen ] || f=
+    cargo tree --frozen -p "$p" ${f:+--features "$f"} -e normal --prefix none --target x86_64-unknown-linux-gnu -f '{p}|{l}' ||
+        echo "cannot list the crates of $p"
+done | sed 's/ (\*)$//; s/ (proc-macro)//' | sort -u)
 [ -n "$tree" ] || { echo "notices: cargo tree lists nothing" >&2; exit 1; }
 
 shopt -s nullglob nocaseglob
@@ -110,7 +122,9 @@ for p in "${parts[@]}"; do
     heading "$name $version ($licence)" >>"$txt"
     echo "$source" >>"$txt"
     for f in $files; do
-        if [ -s "$licenses/$f" ]; then text "$f" "$licenses/$f" >>"$txt"; else missing "$name $version: no licence text ($f)"; fi
+        from=$licenses
+        [ "$name" != musl ] || from=$licenses_musl
+        if [ -s "$from/$f" ]; then text "$f" "$from/$f" >>"$txt"; else missing "$name $version: no licence text ($f)"; fi
     done
     printf '%s\t%s\t%s\t%s\t-\n' "$name" "$version" "$licence" "$source" >>"$tsv"
 done
