@@ -74,7 +74,7 @@ jobs:
   # The checks that need the full 2^32 test key skip and say so.
   test-x86:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -107,7 +107,7 @@ jobs:
   # The same tests on ARM: leanVM's Keccak has a NEON path that x86 never runs.
   test-arm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

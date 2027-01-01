@@ -152,7 +152,7 @@ changed too.
   it,
 - the caches with their size and SHA-256,
 - leanVM describe and commit,
-- backend, `vrf_choice` (`--vrf` as given) and `vrf_backend` (where the VRF ran),
+- backend (with ` + ` between them if a run that was cut went on with another one), `vrf_choice` (`--vrf` as given) and `vrf_backend` (where the VRF ran),
 - `mnemonic_language`: the BIP-39 word list, or `none` for `build-test-seed`. [Mnemonic](usage.md#mnemonic) says what it
   is for a mnemonic valid in several lists,
 - the checks done and the timings,

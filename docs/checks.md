@@ -125,8 +125,16 @@ Before folding, the tool reads every unit and checks its HMAC again. It folds no
 of every unit in the finished caches must be the one it had when its builds agreed. A memory fault in between, or a
 second process that writes the same checkpoints, cannot put another node into the key.
 
-When a check fails (`VERIFICATION FAILED`), the tool removes the checkpoints of that key. The next run builds all of it
-again. A check shows that one node is wrong, but not which others are.
+When a check fails (`VERIFICATION FAILED`), the tool writes the file `failed` beside the units at once. No build uses
+these units again. The next run renames their folder in one step, deletes it and builds the key from the start. A check
+shows that one node is wrong, but not which others are.
+
+Finished keys can have wrong nodes too, which their samples missed. `generate` names those in the output folder that a
+GPU built, or a part of them. The station ends such a run ([station.md](station.md#resume)). The file `builders` beside
+the units names every backend that built some of them, and the manifest takes them over.
+
+A rise of EDAC's uncorrected errors, or a unit that changed after its check, is a memory fault of the computer. The
+message says so.
 
 ### The checkpoint key
 

@@ -521,7 +521,7 @@ impl<'a, const L: usize> Tree<'a, L> {
             .store
             .load(j0, n as u32)
             .ok_or_else(|| Error::Invalid(format!("unit {j0} vanished")))?
-            .map_err(|why| Error::Invalid(format!("unit changed after it was checked: {why}")))?;
+            .map_err(|why| Error::Memory(format!("unit changed after it was checked: {why}")))?;
         let nodes = body.as_chunks::<L>().0.to_vec();
         self.units[u as usize].stored = Some(nodes.clone());
         Ok(nodes)
@@ -703,7 +703,7 @@ impl<'a, const L: usize> Tree<'a, L> {
                     .store
                     .load(job.first + j, n as u32)
                     .ok_or_else(|| Error::Invalid(format!("unit {} vanished", job.first + j)))?
-                    .map_err(|why| Error::Invalid(format!("unit changed after it was checked: {why}")))?;
+                    .map_err(|why| Error::Memory(format!("unit changed after it was checked: {why}")))?;
                 values.extend_from_slice(body.as_chunks::<L>().0);
                 j += n;
             }

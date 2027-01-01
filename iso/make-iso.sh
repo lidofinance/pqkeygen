@@ -12,7 +12,9 @@ upper=${variant^^}
 
 # virtio_net and xen-netfront are built into Ubuntu's kernel (every other NIC driver is a module, and the image
 # leaves those out); initcall_blacklist keeps the two from registering.
-cmdline="console=ttyS0,115200 console=tty0 loglevel=4 nohibernate init_on_free=1 lockdown=confidentiality module.sig_enforce=1 systemd.swap=0 systemd.gpt_auto=0 zswap.enabled=0 initcall_blacklist=virtio_net_driver_init,netif_init"
+# initramfs_options: the kernel limits the root file system to half of the memory that it has set up by then, which is
+# only a part of the memory below 4 GiB. That can be less than the 600 to 850 MB of the GPU variants.
+cmdline="console=ttyS0,115200 console=tty0 loglevel=4 nohibernate init_on_free=1 lockdown=confidentiality module.sig_enforce=1 systemd.swap=0 systemd.gpt_auto=0 zswap.enabled=0 initramfs_options=size=3g initcall_blacklist=virtio_net_driver_init,netif_init"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

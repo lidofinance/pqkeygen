@@ -44,6 +44,8 @@ Secrets are never flags. Give them as files:
 `/dev/fd/N` works for each of them. Without `--mnemonic-file`, the tool runs only if stdin is a terminal.
 
 A key that fails a check ends the run with `VERIFICATION FAILED` and exit code 3. Other errors give exit code 1.
+If a node was wrong, the message also names the finished keys in the output folder that a GPU built. Do not register or
+import them. Build them again with another backend in a new folder.
 
 ### Offline by default
 

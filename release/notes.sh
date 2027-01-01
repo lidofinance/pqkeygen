@@ -35,6 +35,20 @@ The \`vulkan\` ISO is for AMD and Intel GPUs, also those inside a processor. It 
 the licences in \`.iso.notices.txt\`.
 NOTES
 fi
+if [ -n "$(find "$dist" -name '*rocm.iso')" ]; then
+    cat <<NOTES
+
+The \`rocm\` ISO is for AMD GPUs. It is the \`vulkan\` ISO with Ubuntu's ROCm runtime. It measures ROCm and Vulkan on your
+card and builds on the faster one.
+NOTES
+fi
+if [ -n "$(find "$dist" -name '*sycl.iso')" ]; then
+    cat <<NOTES
+
+The \`sycl\` ISO is for Intel Arc cards. It is the \`vulkan\` ISO with the SYCL runtime and Ubuntu's Level Zero driver for
+Intel GPUs. It measures SYCL and Vulkan on your card and builds on the faster one.
+NOTES
+fi
 if [ -n "$(find "$dist" -name '*.iso')" ]; then
     cat <<NOTES
 

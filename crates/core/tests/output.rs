@@ -234,7 +234,9 @@ fn files_manifest_and_modes() {
     assert_eq!((m.keystore, m.time), (Some(n.keystore()), 1_798_300_000));
     assert_eq!(m.signing_protection, None, "no genesis validators root, no file");
     assert_eq!(m.mnemonic_language, "japanese");
-    assert_eq!(m.backend, "cpu: 8 threads [xmss+vrf]");
+    // The number of threads is this computer's.
+    assert_eq!(m.backend, key.report.builders.join(" + "));
+    assert!(m.backend.starts_with("cpu: ") && m.backend.ends_with(" threads [xmss+vrf]"), "{}", m.backend);
     assert_eq!((m.vrf_choice.as_str(), m.vrf_backend.as_str()), ("auto", "cpu"));
     assert!(m.leanvm_commit.len() == 40 || m.leanvm_commit == "unknown");
     assert!(m.verification.cache_loaded && m.verification.independent_root);

@@ -51,9 +51,11 @@ if [ "$gpu" = sycl ]; then
     so=(target/release/build/pqkeygen-backend/*/out/libpqkeygen_sycl.so target/release/build/pqkeygen-backend-*/out/libpqkeygen_sycl.so)
     [ ${#so[@]} -eq 1 ] || { echo "expected one libpqkeygen_sycl.so, found: ${so[*]}" >&2; exit 1; }
     cp "${so[0]}" "$out/lib/"
-    for l in libsycl.so.9 libumf.so.1 libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
-        cp -L "$DPCPP_HOME/lib/$l" "$out/lib/$l"
-    done
+    # Other projects are built into the runtime's libraries, and DPC++'s release does not say which. notices.sh names
+    # them for the libraries with these hashes. Others fail here until someone has looked into them.
+    libs=$PWD/container/licenses/dpcpp-7.2.1/libs.sha256
+    while read -r _ l; do cp -L "$DPCPP_HOME/lib/$l" "$out/lib/$l"; done <"$libs"
+    (cd "$out/lib" && sha256sum --quiet --strict -c "$libs")
 fi
 
 if [ "$tests" = 1 ]; then

@@ -32,7 +32,13 @@ sycl)
     features=sycl
     parts=("libsycl|7.2.1|Apache-2.0 WITH LLVM-exception|https://github.com/intel/llvm|libsycl-LICENSE.TXT"
            "unified-runtime|7.2.1|Apache-2.0 WITH LLVM-exception|https://github.com/intel/llvm|unified-runtime-LICENSE.TXT"
-           "unified-memory-framework|1.2.0|Apache-2.0 WITH LLVM-exception|https://github.com/oneapi-src/unified-memory-framework|umf-LICENSE.TXT umf-third-party-programs.txt") ;;
+           "unified-memory-framework|1.2.0|Apache-2.0 WITH LLVM-exception|https://github.com/oneapi-src/unified-memory-framework|umf-LICENSE.TXT umf-third-party-programs.txt"
+           # Built into those libraries: zstd and emhash into libsycl, the Level Zero loader into the two adapters,
+           # hwloc into libumf.
+           "zstd|1.5.7|BSD-3-Clause AND BSD-2-Clause|https://github.com/facebook/zstd|zstd-LICENSE.txt zstd-legacy-notices.txt"
+           "emhash|5e131ba0|MIT|https://github.com/ktprime/emhash|emhash-LICENSE.txt emhash-hash_table8-notice.txt"
+           "level-zero|1.32.0|MIT|https://github.com/oneapi-src/level-zero|level-zero-LICENSE.txt"
+           "hwloc|2.13.0|BSD-3-Clause AND ISC|https://github.com/open-mpi/hwloc|hwloc-COPYING.txt hwloc-base64-notice.txt") ;;
 vulkan) features=vulkan vulkan=0 ;;
 *) echo "notices: GPU=$gpu: cpu, cuda, rocm, sycl or vulkan" >&2; exit 2 ;;
 esac

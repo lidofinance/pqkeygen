@@ -9,6 +9,7 @@ use super::host::{Checks, Disk, Host};
 use super::registration::NOT_COPIED;
 use super::term::Script;
 use super::*;
+use pqkeygen_backend::cpu::Cpu;
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const PW: &str = "correct horse battery";
@@ -108,7 +109,7 @@ impl Host for Fake {
             secure_boot: Some(true),
             lockdown: "confidentiality".into(),
             sig_enforce: true,
-            ram_bytes: 8 << 30,
+            ram_bytes: if self.root.join("small-ram").exists() { 2 << 30 } else { 8 << 30 },
             ecc: ecc::read_in(std::path::Path::new("/nonexistent")),
             commit: "test".into(),
         }
@@ -235,6 +236,15 @@ fn station<'a>(term: &'a Script, host: &'a Fake) -> Station<'a> {
         lock: None,
         checks: None,
         speed: None,
+        rival: || None,
+        try_backend: |_| unreachable!(),
+        trials: vec![],
+        found: Spec { kind: Kind::Cpu, device: None },
+        other: None,
+        left_out: vec![],
+        wrong: false,
+        settled: vec![],
+        open: |spec| pqkeygen_backend::open(spec, 0).map_err(|e| e.to_string()),
         export_room: std::cell::Cell::new(stick::MAX_EXPORTS),
         note: Default::default(),
         on_stop: Default::default(),
@@ -595,14 +605,18 @@ fn grep(dir: &std::path::Path, needle: &[u8]) -> bool {
 fn a_real_gpu_comes_first() {
     let d = |kind: &str| format!("Some GPU | driver | {kind} | shaderInt64 true | max storage buffer 4095 MiB");
     let devs = [d("CPU"), d("INTEGRATED_GPU"), d("DISCRETE_GPU")];
-    assert_eq!(best_device(&devs), Some(2));
-    assert_eq!(best_device(&devs[..2]), Some(1));
-    assert_eq!(best_device(&devs[..1]), None, "Mesa's CPU driver is no GPU");
+    assert_eq!(best_device(Kind::Vulkan, &devs), Some(2));
+    assert_eq!(best_device(Kind::Vulkan, &devs[..2]), Some(1));
+    assert_eq!(best_device(Kind::Vulkan, &devs[..1]), None, "Mesa's CPU driver is no GPU");
     let old = d("DISCRETE_GPU").replace("shaderInt64 true", "shaderInt64 false");
-    assert_eq!(best_device(&[old.clone(), devs[1].clone()]), Some(1), "without 64-bit integers it cannot build");
-    assert_eq!(best_device(&[old]), None);
+    assert_eq!(
+        best_device(Kind::Vulkan, &[old.clone(), devs[1].clone()]),
+        Some(1),
+        "without 64-bit integers it cannot build"
+    );
+    assert_eq!(best_device(Kind::Vulkan, &[old]), None);
     // The other backends list only GPUs, in words of their own.
-    assert_eq!(best_device(&["NVIDIA GeForce RTX 5060 Ti sm_120".into()]), Some(0));
+    assert_eq!(best_device(Kind::Cuda, &["NVIDIA GeForce RTX 5060 Ti sm_120".into()]), Some(0));
 }
 
 /// While words are typed or compared, a screen has one of them.
@@ -769,6 +783,15 @@ fn blocks_with_a_network_interface() {
         lock: None,
         checks: None,
         speed: None,
+        rival: || None,
+        try_backend: |_| unreachable!(),
+        trials: vec![],
+        found: Spec { kind: Kind::Cpu, device: None },
+        other: None,
+        left_out: vec![],
+        wrong: false,
+        settled: vec![],
+        open: |spec| pqkeygen_backend::open(spec, 0).map_err(|e| e.to_string()),
         export_room: std::cell::Cell::new(stick::MAX_EXPORTS),
         note: Default::default(),
         on_stop: Default::default(),
@@ -3045,6 +3068,697 @@ fn check_again_looks_for_gpus_again_and_a_bad_gpu_leaves_the_cpu() {
     assert_eq!(st.spec_name(), "cpu");
     let note = st.note.take();
     assert!(note.contains("metal:1 cannot build keys: ") && note.contains("The CPU builds them."), "{note}");
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+const VULKAN: Spec = Spec { kind: Kind::Vulkan, device: Some(1) };
+
+fn trial(line: &str) -> Result<Trial, String> {
+    Ok(Trial::parse(line).unwrap())
+}
+
+fn hip_wins(s: Spec) -> Result<Trial, String> {
+    trial(if s.kind == Kind::Hip {
+        "speed hip:0 1e-4 1e-9 false Card H"
+    } else {
+        "speed vulkan:1 2e-4 1e-9 false Card V"
+    })
+}
+
+/// A station with an AMD GPU, where HIP is the faster one.
+fn amd_station<'a>(term: &'a Script, host: &'a Fake) -> Station<'a> {
+    let mut st = station(term, host);
+    st.find_gpus = || (VULKAN, vec!["vulkan:1 a GPU | driver | DISCRETE_GPU".into()]);
+    st.rival = || Some(Spec { kind: Kind::Hip, device: None });
+    st.try_backend = hip_wins;
+    st.open = |_| Ok(Box::new(Cpu::new(0)));
+    st
+}
+
+/// With HIP and Vulkan the faster one builds, and the screen shows both. One that does not run is named, and the other
+/// one builds. If neither runs, the CPU does.
+#[test]
+fn the_faster_backend_builds() {
+    fn vulkan_wins(s: Spec) -> Result<Trial, String> {
+        if s.kind == Kind::Hip { trial("speed hip:0 3e-4 1e-9 false Card H") } else { hip_wins(s) }
+    }
+    fn no_hip(s: Spec) -> Result<Trial, String> {
+        if s.kind == Kind::Hip { Err("no GPU found".into()) } else { hip_wins(s) }
+    }
+    fn none(_: Spec) -> Result<Trial, String> {
+        Err("no answer in 120 s".into())
+    }
+    const OFF: &str = "does not run on this GPU: ";
+    type Case = (fn(Spec) -> Result<Trial, String>, &'static str, String);
+    let hip =
+        |time: &str| format!("ROCm (hip:0)       {time} for one pass of a full key\n                   on Card H");
+    let vulkan = "Vulkan (vulkan:1)  0:15:27 for one pass of a full key\n                   on Card V";
+    let gap = "\n                 ";
+    let cases: [Case; 4] = [
+        (hip_wins, "ROCm (hip:0)", format!("{}{gap}{vulkan}", hip("0:07:46"))),
+        (vulkan_wins, "Vulkan (vulkan:1)", format!("{}{gap}{vulkan}", hip("0:23:08"))),
+        (no_hip, "Vulkan (vulkan:1)", format!("ROCm (hip)         {OFF}no GPU found{gap}{vulkan}")),
+        (
+            none,
+            "cpu",
+            format!("ROCm (hip)         {OFF}no answer in 120 s{gap}Vulkan (vulkan:1)  {OFF}no answer in 120 s"),
+        ),
+    ];
+    let host = Fake::new("rivals");
+    for (try_backend, want, lines) in cases {
+        let term = Script::new(&[""]);
+        let mut st = amd_station(&term, &host);
+        st.try_backend = try_backend;
+        st.self_check().unwrap();
+        let text = term.text();
+        assert!(text.contains("GPU            vulkan:1 a GPU\n"), "{text}");
+        assert!(text.contains("The speed test picks ROCm (hip) or Vulkan (vulkan:1)."), "{text}");
+        st.speed().unwrap();
+        st.say_backend();
+        let text = term.text();
+        assert!(text.contains(&format!("Backend          {want}\nSpeed test       {lines}\n")), "{text}");
+        // As after a build in which every backend failed.
+        st.try_backend = |_| panic!("measured once");
+        st.speed().unwrap();
+    }
+    let term = Script::new(&[""]);
+    let mut st = amd_station(&term, &host);
+    st.find_gpus = || (CPU, vec![]);
+    st.self_check().unwrap();
+    let text = term.text();
+    assert!(text.contains("The speed test tries ROCm (hip). If it fails, the CPU builds the keys."), "{text}");
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+/// The CPU's work under the name of another backend, with a fault.
+struct Faulty {
+    cpu: Cpu,
+    kind: Kind,
+    fault: Bad,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bad {
+    No,
+    /// An error after some calls.
+    Error(usize),
+    /// Every call has a wrong node.
+    Nodes,
+    /// The first key of the process has one wrong node, number 700, which the sample can miss. The others have number 5
+    /// wrong, which it cannot miss. An error after some calls.
+    Rare(usize),
+    /// leanVRF is wrong, and by then nobody can delete the leanXMSS checkpoints in [`LOCKED`].
+    Vrf,
+}
+
+static FIRST: Mutex<Option<[u8; 20]>> = Mutex::new(None);
+static LOCKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn mode(dir: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+impl SubtreeBackend for Faulty {
+    fn info(&self) -> pqkeygen_backend::BackendInfo {
+        let vrf = self.fault == Bad::Vrf;
+        let device_kind = pqkeygen_backend::DeviceKind::DiscreteGpu;
+        pqkeygen_backend::BackendInfo {
+            kind: self.kind.name(),
+            device_kind,
+            vrf_auto_on_device: vrf,
+            ..self.cpu.info()
+        }
+    }
+    fn xmss_subtree_roots(
+        &mut self,
+        job: &pqkeygen_backend::XmssJob,
+        js: std::ops::Range<u32>,
+        out: &mut [[u8; 20]],
+    ) -> pqkeygen_backend::Result<()> {
+        if let Bad::Error(left) | Bad::Rare(left) = &mut self.fault {
+            if *left == 0 {
+                return Err(pqkeygen_backend::Error::Device("the card is gone".into()));
+            }
+            *left -= 1;
+        }
+        self.cpu.xmss_subtree_roots(job, js.clone(), out)?;
+        match self.fault {
+            Bad::Rare(_) => {
+                let first = *FIRST.lock().unwrap().get_or_insert(*job.public_param()) == *job.public_param();
+                let bad = if first { 700 } else { 5 };
+                if js.contains(&bad) {
+                    out[(bad - js.start) as usize][5] ^= 1;
+                }
+            }
+            Bad::Nodes => out[0][0] ^= 1,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn vrf_subtree_roots(
+        &mut self,
+        job: &VrfJob,
+        js: std::ops::Range<u64>,
+        out: &mut [[u8; 40]],
+    ) -> pqkeygen_backend::Result<()> {
+        self.cpu.vrf_subtree_roots(job, js, out)?;
+        if self.fault == Bad::Vrf {
+            out[0][0] ^= 1;
+            let root = LOCKED.lock().unwrap().clone().unwrap();
+            for key in std::fs::read_dir(&root).unwrap().flatten() {
+                for d in std::fs::read_dir(key.path()).unwrap().flatten() {
+                    if d.file_name().to_string_lossy().starts_with("xmss") {
+                        mode(&d.path(), 0o500);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn wipe(&mut self) -> pqkeygen_backend::Result<()> {
+        Ok(())
+    }
+}
+
+type OpenResult = Result<Box<dyn SubtreeBackend>, String>;
+
+fn faulty(kind: Kind, fault: Bad) -> OpenResult {
+    Ok(Box::new(Faulty { cpu: Cpu::new(0), kind, fault }))
+}
+
+/// HIP with this fault, and every other backend without one.
+macro_rules! hip_is {
+    ($fault:expr) => {
+        |s: Spec| faulty(s.kind, if s.kind == Kind::Hip { $fault } else { Bad::No })
+    };
+}
+
+fn pubkeys(host: &Fake) -> Vec<String> {
+    read_manifest(&host.ks()).unwrap().keys.iter().map(|k| k.pubkey.clone()).collect()
+}
+
+/// Up to the start of the build.
+fn two_keys_input(b: &'static str) -> Vec<&'static str> {
+    let mut input = details_input();
+    input[8] = b;
+    input.extend([PW, PW, "12", MNEMONIC, "", ""]);
+    input.extend(usb_input());
+    input
+}
+
+/// 5 in the menu, up to the start of the build. With `keys`, a finished key checks the password.
+fn resume_input(keys: bool) -> Vec<&'static str> {
+    let mut input = vec!["5", "", "1", LUKS, "12", MNEMONIC, "", PW];
+    if !keys {
+        input.push(PW);
+    }
+    input.extend(["", "", "", ""]);
+    input
+}
+
+/// Runs an AMD station, and returns its text.
+fn amd_run(host: &Fake, open: fn(Spec) -> OpenResult, input: &[&str]) -> String {
+    let term = Script::new(input);
+    let mut st = amd_station(&term, host);
+    st.open = open;
+    if let Err(e) = st.main() {
+        panic!("{e}\n{}", term.text());
+    }
+    term.text()
+}
+
+/// The screen with the last STOPPED. It fits on 25 rows of 80 columns.
+fn stopped(text: &str) -> &str {
+    let at = text.rfind("STOPPED: ").unwrap_or_else(|| panic!("{text}"));
+    let start = text[..at].rfind("[clear]").unwrap();
+    let end = text[at..].find("back to the menu: ").unwrap() + at;
+    let screen = &text[start + 7..end];
+    let rows: usize = screen.lines().map(|l| l.chars().count().div_ceil(80).max(1)).sum();
+    assert!(rows <= 25, "{rows} rows: {screen}");
+    screen
+}
+
+fn record_version(host: &Fake) -> serde_json::Value {
+    let text = std::fs::read(host.ks().join(state::RUN_RECORD)).unwrap();
+    serde_json::from_slice::<serde_json::Value>(&text).unwrap()["version"].clone()
+}
+
+/// The run of `host` has ended for good: it is refused in a new session too, and nothing signs with its keys.
+fn refused(host: &Fake) {
+    assert_eq!(record_version(host), "failed");
+    assert!(crate::register::may_sign(&host.ks()).unwrap_err().contains("this run had a wrong node"));
+    for choice in ["5", "4"] {
+        let input = ["", choice, "", "1", LUKS, "", "p"];
+        let text = amd_run(&Fake::at(host.root.clone()), |_| panic!("no build"), &input);
+        assert!(stopped(&text).contains("this run had a wrong node"), "{text}");
+    }
+}
+
+fn right_keys(b: &'static str) -> Vec<String> {
+    let host = Fake::new(&format!("right-{b}-{:?}", std::thread::current().id()));
+    let mut input = two_keys_input(b);
+    input.extend(["", ""]);
+    run(&Script::new(&input), &host).unwrap();
+    let keys = pubkeys(&host);
+    std::fs::remove_dir_all(&host.root).unwrap();
+    assert_eq!(keys.len(), 2);
+    keys
+}
+
+/// A backend that does not open, or gives an error in a build: the run stops. Resume goes on with the other one from the
+/// same checkpoints, and the manifest names both.
+#[test]
+fn after_a_backend_error_resume_uses_the_other_one() {
+    let want = right_keys("16");
+    let closed: fn(Spec) -> OpenResult =
+        |s| if s.kind == Kind::Hip { Err("it does not open".into()) } else { faulty(s.kind, Bad::No) };
+    for (open, why, both) in [(closed, "it does not open", false), (hip_is!(Bad::Error(1)), "the card is gone", true)] {
+        let host = Fake::new("backend-error");
+        let mut input = two_keys_input("16");
+        input.push("");
+        input.extend(resume_input(false));
+        input.extend(["", ""]);
+        let text = amd_run(&host, open, &input);
+        let screen = stopped(&text);
+        assert!(screen.contains("ROCm (hip:0) failed while it built ") && screen.contains(why), "{screen}");
+        assert!(screen.contains("Resume goes on with Vulkan (vulkan:1) and keeps what is built."), "{screen}");
+        assert!(text.contains("DONE: 2 validator keys"), "{text}");
+        assert_eq!(pubkeys(&host), want);
+        let keys = read_manifest(&host.ks()).unwrap().keys;
+        assert_eq!(keys.iter().map(|k| k.backend.contains("hip: ")).collect::<Vec<_>>(), [both, false]);
+        assert!(keys.iter().all(|k| k.backend.contains("vulkan: ") && !k.cpu_only()));
+        let _ = std::fs::remove_dir_all(&host.root);
+    }
+}
+
+/// A run of two keys of height 20 on [`Bad::Rare`] HIP, until the sample of the first key misses its wrong node. The HIP
+/// of the test holds [`FIRST`], so only one test at a time can do this.
+fn rare_run(open: fn(Spec) -> OpenResult) -> (Fake, String) {
+    static ONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..40 {
+        *FIRST.lock().unwrap() = None;
+        let n = ONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let host = Fake::new(&format!("rare-{n}"));
+        let mut input = two_keys_input("20");
+        input.extend(["", "p"]);
+        let text = amd_run(&host, open, &input);
+        assert!(!text.contains("DONE:"), "{text}");
+        if pubkeys(&host).len() == 1 {
+            return (host, text);
+        }
+        // The sample had it. Nothing else is from HIP.
+        assert!(stopped(&text).contains("a node of index 0 is wrong") && record_version(&host) == 3, "{text}");
+        std::fs::remove_dir_all(&host.root).unwrap();
+    }
+    panic!("the sample always had node 700");
+}
+
+/// A new session on `host` that resumes the run. `keys`: it has a finished key.
+fn resume_again(host: &Fake, keys: bool, open: fn(Spec) -> OpenResult, end: &[&'static str]) -> String {
+    let mut input = vec![""];
+    input.extend(resume_input(keys));
+    input.extend(end);
+    amd_run(&Fake::at(host.root.clone()), open, &input)
+}
+
+/// As [`resume_again`], for a run that is refused before the last question.
+fn resume_refused(host: &Fake) {
+    let mut input = vec![""];
+    let r = resume_input(true);
+    input.extend(&r[..r.len() - 1]);
+    input.extend(["", "p"]);
+    let text = amd_run(&Fake::at(host.root.clone()), |_| panic!("no build"), &input);
+    assert!(!text.contains("DONE:"), "{text}");
+    let screen = stopped(&text);
+    assert!(screen.contains("THE KEYS OF THIS RUN CAN BE WRONG") && screen.contains("index 0\n"), "{screen}");
+    refused(host);
+}
+
+fn set_version(host: &Fake, version: serde_json::Value) {
+    let file = host.ks().join(state::RUN_RECORD);
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["version"] = version;
+    std::fs::write(file, v.to_string()).unwrap();
+}
+
+/// HIP gives a wrong node that the sample of the first key misses. The second key fails its check: the run ends for good,
+/// and the first key is named. It holds after a restart, also if the power went before the mark was written.
+///
+/// Then the same with an error of HIP near the end of the second key, which Vulkan finishes: a good backend finds the
+/// wrong node of the bad one.
+#[test]
+fn a_wrong_node_ends_a_run_with_finished_gpu_keys() {
+    let want = right_keys("20");
+    let (host, text) = rare_run(hip_is!(Bad::Rare(9999)));
+    assert_ne!(pubkeys(&host)[0], want[0], "the key is wrong, and only the check of the other one says so");
+    let screen = stopped(&text);
+    assert!(screen.contains("a node of index 1 is wrong.") && screen.contains("Finished keys: index 0\n"), "{screen}");
+    assert!(screen.contains("Keys that this GPU built in other runs can be wrong too."), "{screen}");
+    refused(&host);
+    set_version(&host, 3.into());
+    resume_refused(&host);
+    std::fs::remove_dir_all(&host.root).unwrap();
+
+    // 4 calls in pass 1 and 5 in pass 2 for each key: all but the last call of key 1.
+    let (host, text) = rare_run(hip_is!(Bad::Rare(17)));
+    assert!(stopped(&text).contains("ROCm (hip:0) failed") && record_version(&host) == 3, "{text}");
+    let text = resume_again(&host, true, |s| faulty(s.kind, Bad::No), &["", "p"]);
+    assert!(!text.contains("DONE:"), "{text}");
+    assert!(stopped(&text).contains("THE KEYS OF THIS RUN CAN BE WRONG"), "{text}");
+    refused(&host);
+    std::fs::remove_dir_all(&host.root).unwrap();
+}
+
+/// A wrong node in the first key: no finished key is in doubt. Resume builds the key again from zero, without the backends
+/// that had a part in it. The power can go at any step before that.
+#[test]
+fn the_units_of_a_failed_key_are_never_used() {
+    let want = right_keys("16");
+    for step in ["none", "before the rename", "after the rename", "half deleted", "units deleted"] {
+        let host = Fake::new("cut-steps");
+        let mut input = two_keys_input("16");
+        input.push("");
+        if step == "none" {
+            input.extend(resume_input(false));
+            input.extend(["", ""]);
+            let text = amd_run(&host, hip_is!(Bad::Nodes), &input);
+            let screen = stopped(&text);
+            assert!(screen.contains("a node of index 0 is wrong. What was built of this key is deleted."), "{screen}");
+            assert!(screen.contains("Resume builds it again with Vulkan (vulkan:1)."), "{screen}");
+            assert_eq!(pubkeys(&host), want);
+            assert!(!read_manifest(&host.ks()).unwrap().keys.iter().any(|k| k.backend.contains("hip")));
+            std::fs::remove_dir_all(&host.root).unwrap();
+            continue;
+        }
+        // The core stops with its note beside the units, and the station does nothing.
+        input.push("p");
+        let text = amd_run(&host, hip_is!(Bad::Error(1)), &input);
+        assert!(stopped(&text).contains("failed while it built"), "{text}");
+        let root = host.ks().join(CKPT_DIR);
+        let path = Path::validator(560048, 0).unwrap();
+        let dir = root.join("560048-0-0");
+        std::fs::write(dir.join("failed"), "wrong node\n").unwrap();
+        assert!(keygen::had_wrong_node(&root, &path).unwrap());
+        if step != "before the rename" {
+            keygen::set_aside(&root, &path).unwrap();
+            assert!(!dir.exists());
+        }
+        let aside = root.join("560048-0-0.failed-0");
+        if step.ends_with("deleted") {
+            for d in std::fs::read_dir(&aside).unwrap().flatten().filter(|d| d.path().is_dir()) {
+                std::fs::remove_dir_all(d.path()).unwrap();
+                if step == "half deleted" {
+                    break;
+                }
+            }
+        }
+        // Vulkan is the one to build. HIP may not open: it had a part in the key.
+        let open: fn(Spec) -> OpenResult =
+            |s| if s.kind == Kind::Hip { panic!("HIP is out") } else { faulty(s.kind, Bad::No) };
+        let text = resume_again(&host, false, open, &["", ""]);
+        assert!(text.contains("DONE: 2 validator keys"), "{step}: {text}");
+        assert_eq!(pubkeys(&host), want, "{step}");
+        assert!(!read_manifest(&host.ks()).unwrap().keys.iter().any(|k| k.backend.contains("hip")), "{step}");
+        assert!(!aside.exists(), "{step}");
+        std::fs::remove_dir_all(&host.root).unwrap();
+    }
+}
+
+/// Checkpoints that cannot be deleted end the run: nothing is certain then.
+#[test]
+fn a_failed_key_that_cannot_be_deleted_ends_the_run() {
+    let host = Fake::new("no-delete");
+    *LOCKED.lock().unwrap() = Some(host.ks().join(CKPT_DIR));
+    let mut input = two_keys_input("16");
+    input.extend(["", "p"]);
+    let text = amd_run(&host, hip_is!(Bad::Vrf), &input);
+    let screen = stopped(&text);
+    assert!(
+        screen.contains("its checkpoints could not be deleted") && screen.contains("Finished keys: none"),
+        "{screen}"
+    );
+    refused(&host);
+    std::process::Command::new("chmod").args(["-R", "u+rwX"]).arg(&host.root).status().unwrap();
+    std::fs::remove_dir_all(&host.root).unwrap();
+}
+
+/// Finished keys that the CPU alone built are not in doubt. A key that a GPU can have had a part in is.
+#[test]
+fn keys_of_the_cpu_alone_do_not_end_a_run() {
+    let want = right_keys("16");
+    for certain in [true, false] {
+        let host = Fake::new("cpu-keys");
+        let mut input = two_keys_input("16");
+        input.extend(["", "p"]);
+        // A machine without a GPU. Each key takes two calls.
+        let term = Script::new(&input);
+        let mut st = station(&term, &host);
+        st.open = |_| faulty(Kind::Cpu, Bad::Error(3));
+        st.main().unwrap();
+        drop(st);
+        assert_eq!(pubkeys(&host), want[..1]);
+        if !certain {
+            let file = host.ks().join(MANIFEST);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let m = text.replacen("\"backend\": \"cpu: ", "\"backend\": \"unknown + cpu: ", 1);
+            assert_ne!(m, text);
+            std::fs::write(&file, m).unwrap();
+        }
+        let mut input = vec![""];
+        input.extend(resume_input(true));
+        input.push("");
+        if certain {
+            input.extend(resume_input(true));
+            input.extend(["", ""]);
+        } else {
+            input.push("p");
+        }
+        let text = amd_run(&Fake::at(host.root.clone()), hip_is!(Bad::Nodes), &input);
+        let screen = stopped(&text);
+        if certain {
+            assert!(screen.contains("a node of index 1 is wrong. What was built of this key is deleted."), "{screen}");
+            assert!(text.contains("DONE: 2 validator keys"), "{text}");
+            assert_eq!(pubkeys(&host), want);
+        } else {
+            assert!(screen.contains("THE KEYS OF THIS RUN CAN BE WRONG"), "{screen}");
+            refused(&host);
+        }
+        std::fs::remove_dir_all(&host.root).unwrap();
+    }
+}
+
+/// The speed test before a resume finds a wrong node. A run with a finished GPU key ends. One without goes on, and stays
+/// good for the rest of the session. A glitch of the CPU in the speed test ends nothing.
+#[test]
+fn a_wrong_node_in_the_speed_test_counts_for_earlier_sessions() {
+    fn bad_hip(s: Spec) -> Result<Trial, String> {
+        if s.kind == Kind::Hip { Err(format!("{WRONG_NODES}, leanXMSS node 0")) } else { hip_wins(s) }
+    }
+    fn glitch(s: Spec) -> Result<Trial, String> {
+        let why = "the CPU of this computer gives different values for one node, leanVRF";
+        if s.kind == Kind::Hip { Err(why.into()) } else { hip_wins(s) }
+    }
+    // Two passes of one call each make a key. (calls of HIP, the speed test, whether the run goes on)
+    type Case = (fn(Spec) -> OpenResult, fn(Spec) -> Result<Trial, String>, bool);
+    let cases: [Case; 3] = [
+        (hip_is!(Bad::Error(3)), bad_hip, false),
+        (hip_is!(Bad::Error(1)), bad_hip, true),
+        (hip_is!(Bad::Error(3)), glitch, true),
+    ];
+    for (n, (open, speed_test, goes_on)) in cases.into_iter().enumerate() {
+        let host = Fake::new("speed-test");
+        let mut input = two_keys_input("16");
+        input.extend(["", "p"]);
+        stopped(&amd_run(&host, open, &input));
+        let finished = pubkeys(&host).len();
+        assert_eq!(finished, usize::from(n != 1));
+
+        let mut input = vec![""];
+        input.extend(resume_input(finished > 0));
+        if goes_on {
+            // Case 1 stops once more with a finished key of Vulkan, and the same session goes on after that.
+            if n == 1 {
+                input.push("");
+                input.extend(resume_input(true));
+            }
+            input.extend(["", ""]);
+        } else {
+            input.pop();
+            input.extend(["", "p"]);
+        }
+        let again = Fake::at(host.root.clone());
+        let term = Script::new(&input);
+        let mut st = amd_station(&term, &again);
+        st.try_backend = speed_test;
+        static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        OPENED.store(if n == 1 { 0 } else { 1 }, std::sync::atomic::Ordering::SeqCst);
+        st.open = |s| {
+            let first = OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            faulty(s.kind, if first { Bad::Error(3) } else { Bad::No })
+        };
+        if let Err(e) = st.main() {
+            panic!("case {n}: {e}\n{}", term.text());
+        }
+        drop(st);
+        let text = term.text();
+        assert_eq!(text.contains("DONE: 2 validator keys"), goes_on, "case {n}: {text}");
+        if !goes_on {
+            assert!(stopped(&text).contains("the speed test found a wrong node."), "{text}");
+            refused(&host);
+        }
+        std::fs::remove_dir_all(&host.root).unwrap();
+    }
+}
+
+/// SYCL and Vulkan on an Intel card, as HIP and Vulkan on an AMD card: both times on the screen, the faster one builds,
+/// the other one takes over after an error, and a wrong node leaves SYCL out.
+#[test]
+fn sycl_has_the_same_rules_as_hip() {
+    fn sycl_wins(s: Spec) -> Result<Trial, String> {
+        trial(if s.kind == Kind::Sycl {
+            "speed sycl:0 1e-4 1e-9 false Card S"
+        } else {
+            "speed vulkan:1 2e-4 1e-9 false Card V"
+        })
+    }
+    fn bad_sycl(s: Spec) -> Result<Trial, String> {
+        if s.kind == Kind::Sycl { Err(format!("{WRONG_NODES}, leanVRF")) } else { sycl_wins(s) }
+    }
+    fn intel_station<'a>(term: &'a Script, host: &'a Fake) -> Station<'a> {
+        let mut st = amd_station(term, host);
+        st.rival = || Some(Spec { kind: Kind::Sycl, device: None });
+        st.try_backend = sycl_wins;
+        st
+    }
+    let host = Fake::new("sycl");
+    let term = Script::new(&[""]);
+    let mut st = intel_station(&term, &host);
+    st.self_check().unwrap();
+    assert!(term.text().contains("The speed test picks SYCL (sycl) or Vulkan (vulkan:1)."), "{}", term.text());
+    st.speed().unwrap();
+    st.say_backend();
+    let lines = "Backend          SYCL (sycl:0)\nSpeed test       SYCL (sycl:0)      0:07:46 for one pass of a full key\n                   \
+                 on Card S\n                 Vulkan (vulkan:1)  0:15:27 for one pass of a full key\n";
+    assert!(term.text().contains(lines), "{}", term.text());
+    st.swap_backend();
+    assert_eq!(st.spec, VULKAN);
+    st.swap_backend();
+    assert_eq!(st.spec, Spec { kind: Kind::Sycl, device: Some(0) });
+    drop(st);
+
+    let term = Script::new(&[]);
+    let mut st = intel_station(&term, &host);
+    (st.found, st.spec) = (VULKAN, VULKAN);
+    st.try_backend = bad_sycl;
+    st.speed().unwrap();
+    assert!(st.wrong && st.spec == VULKAN && st.left_out == [Kind::Sycl]);
+    drop(st);
+
+    let mut input = two_keys_input("16");
+    input.push("");
+    input.extend(resume_input(false));
+    input.extend(["", ""]);
+    let term = Script::new(&input);
+    let mut st = intel_station(&term, &host);
+    st.open = |s| faulty(s.kind, if s.kind == Kind::Sycl { Bad::Error(0) } else { Bad::No });
+    if let Err(e) = st.main() {
+        panic!("{e}\n{}", term.text());
+    }
+    drop(st);
+    let text = term.text();
+    let screen = stopped(&text);
+    assert!(screen.contains("SYCL (sycl:0) failed") && screen.contains("goes on with Vulkan (vulkan:1)"), "{screen}");
+    assert_eq!(pubkeys(&host).len(), 2);
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+/// If both fail, resume goes on with the CPU. After a new start the station tries them again, and the operator can take the
+/// slower one.
+#[test]
+fn both_backends_fail_and_the_operator_picks_one() {
+    let host = Fake::new("both-fail");
+    let mut input = two_keys_input("16");
+    input.push("");
+    input.extend(resume_input(false));
+    input.extend(["", "p"]);
+    let term = Script::new(&input);
+    let mut st = amd_station(&term, &host);
+    st.open = |s| faulty(s.kind, if s.kind == Kind::Cpu { Bad::No } else { Bad::Error(0) });
+    st.main().unwrap();
+    let text = term.text();
+    assert!(
+        stopped(&text).contains("Vulkan (vulkan:1) failed") && text.contains("Resume goes on with the CPU"),
+        "{text}"
+    );
+    assert_eq!(st.left_out, [Kind::Hip, Kind::Vulkan]);
+    st.try_backend = |_| panic!("both are out");
+    st.speed().unwrap();
+    assert_eq!(st.spec, CPU);
+    st.say_backend();
+    assert!(term.text().contains("ROCm               left out until the computer starts again"), "{}", term.text());
+    drop(st);
+
+    let mut input = vec![""];
+    input.extend(resume_input(false));
+    let start = input.pop().unwrap();
+    input.extend(["o", start, "", ""]);
+    let open: fn(Spec) -> OpenResult =
+        |s| if s.kind == Kind::Vulkan { faulty(s.kind, Bad::No) } else { panic!("the operator picked Vulkan") };
+    let text = amd_run(&host, open, &input);
+    assert!(text.contains("[Enter] start   [o] use Vulkan (vulkan:1)   [m] menu"), "{text}");
+    assert!(text.contains("[Enter] start   [o] use ROCm (hip:0)   [m] menu"), "{text}");
+    assert_eq!(pubkeys(&host).len(), 2);
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+/// Without a second GPU backend the CPU goes on after resume. A memory fault leaves no backend out.
+#[test]
+fn a_failed_gpu_stays_out_but_not_for_a_memory_fault() {
+    let host = Fake::new("stays-out");
+    create_from_mnemonic(&host);
+    let state = State::load(&host.ks()).unwrap().unwrap();
+    let term = Script::new(&[]);
+    let mut st = station(&term, &host);
+    st.spec = VULKAN;
+    st.open = |s| faulty(s.kind, Bad::No);
+    let error = |fault| BuildError { why: "x".repeat(900), fault };
+    let e = st.build_failed(&state, &host.ks(), Some(1), &error(Fault::Memory));
+    assert!(e.contains("a memory fault of this computer, or a bad KEYSTORE stick, while it built index 1."), "{e}");
+    assert!(e.contains("or a bad KEYSTORE stick") && !e.contains("GPU stays"), "{e}");
+    assert!(st.left_out.is_empty() && !st.wrong && record_version(&host) == 3);
+    let e = st.build_failed(&state, &host.ks(), Some(1), &error(Fault::Backend));
+    assert!(e.contains("Resume goes on with the CPU"), "{e}");
+    st.speed().unwrap();
+    assert_eq!(st.spec, CPU);
+    let note = st.note.take();
+    assert!(note.contains("vulkan:1 failed in a build. The CPU builds the keys."), "{note}");
+    // The command line names the finished keys that a GPU can have built.
+    assert_eq!(crate::also_suspect(&host.ks()), "");
+    let mut k = read_manifest(&host.ks()).unwrap().keys.remove(0);
+    k.tool_version = "0.1.0-alpha.6".into();
+    assert!(k.cpu_only());
+    k.report.xmss_units_reused = 1;
+    assert!(!k.cpu_only(), "an older version did not name every backend");
+    let file = host.ks().join(MANIFEST);
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("\"backend\": \"cpu: ", "\"backend\": \"cuda: a card + cpu: ", 1)).unwrap();
+    let e = crate::also_suspect(&host.ks());
+    assert!(e.contains("Do not register or import them") && e.matches("m/5326/3600/560048/0/").count() == 1, "{e}");
+    let _ = std::fs::remove_dir_all(&host.root);
+}
+
+#[test]
+fn a_pc_with_little_memory_gets_a_warning() {
+    let host = Fake::new("little");
+    for (small, want) in [(false, "RAM            8.0 GiB\n"), (true, "TOO LITTLE: the station needs 4 GB\n")] {
+        if small {
+            std::fs::write(host.root.join("small-ram"), "").unwrap();
+        }
+        let term = Script::new(&[""]);
+        station(&term, &host).self_check().unwrap();
+        assert!(term.text().contains(want), "{}", term.text());
+    }
     let _ = std::fs::remove_dir_all(&host.root);
 }
 

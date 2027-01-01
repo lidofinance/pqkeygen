@@ -48,10 +48,10 @@ Each variant lands in `out/<variant>/`:
 All variants need glibc 2.34 or newer. Also:
 
 - cuda: the NVIDIA driver, new enough for CUDA 13.2. `nvidia-smi` shows the CUDA version that it supports.
-- rocm: ROCm 7.x with `libamdhip64.so.7` in `/opt/rocm/lib` (the binary's rpath) or on `LD_LIBRARY_PATH`. The binary
-  does not start without it.
-- sycl: the Level Zero loader (`libze_loader.so.1`) and Intel's GPU compute runtime on the library path. Keep `lib/`
-  next to `bin/`.
+- rocm: ROCm 7.x with `libamdhip64.so.7` in `/opt/rocm/lib` (the binary's rpath) or on `LD_LIBRARY_PATH`. Ubuntu
+  26.04's own package `libamdhip64-7` works too. The binary does not start without it.
+- sycl: the Level Zero loader (`libze_loader.so.1`) and Intel's GPU compute runtime on the library path. On Ubuntu 26.04
+  these are the packages `libze1`, `libze-intel-gpu1` and `libigc2`. Keep `lib/` next to `bin/`.
 - vulkan: a Vulkan loader (`libvulkan.so.1`) and driver.
 
 ### What a variant downloads

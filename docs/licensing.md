@@ -35,7 +35,7 @@ glibc and libgcc are linked dynamically and are not part of the build.
 | vulkan | SPIR-V compiled from this repo's shader; the `ash` crate | MIT or Apache-2.0 (`ash`) | the Vulkan loader and driver, glslang |
 | cuda | the static CUDA runtime, `libcudart_static.a`, linked into `pqkeygen`; GPU code compiled by nvcc | NVIDIA CUDA Toolkit EULA | the NVIDIA driver, nvcc |
 | rocm | GPU code compiled from this repo's kernel with the HIP headers and the ROCm device libraries | MIT (HIP), NCSA (device libraries) | `libamdhip64.so` and the rest of ROCm, which the user installs |
-| sycl | `lib/`: `libsycl`, the two Level Zero adapters of Unified Runtime, `libumf` | Apache-2.0 with LLVM exceptions; `libumf` also contains hwloc (BSD-3-Clause) and names more parts in its `third-party-programs.txt` | the Level Zero loader (MIT) and Intel's GPU driver |
+| sycl | `lib/`: `libsycl`, the two Level Zero adapters of Unified Runtime, `libumf` | Apache-2.0 with LLVM exceptions, and the licences of [the parts inside](#sycl) | the Level Zero loader (MIT) and Intel's GPU driver |
 | rocm-bench | an image with ROCm's HIP and HSA runtimes, comgr and rocminfo, Debian packages and the Debian base | MIT and NCSA (ROCm); each Debian package's own | the amdgpu kernel driver |
 
 ### CUDA
@@ -52,9 +52,25 @@ Attachment A of the [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/archive/13.
 
 ### SYCL
 
-The `sycl_linux.tar.gz` release of intel/llvm has no licence files in it. Take them from the source at the same tag
-(`v7.2.1`: `sycl/LICENSE.TXT`, `unified-runtime/LICENSE.TXT`). Take UMF's `LICENSE.TXT` and
-`licensing/third-party-programs.txt` from the UMF version that this tag pins.
+The `sycl_linux.tar.gz` release of intel/llvm has no licence files in it, and does not say that its libraries contain
+other projects:
+
+| Library | Contains | Licence |
+|---|---|---|
+| `libsycl` | zstd 1.5.7 with xxHash (only the decoder) | BSD-3-Clause; its code for old formats also BSD-2-Clause |
+| `libsycl` | emhash, the header `hash_table8.hpp` | MIT |
+| the two Level Zero adapters | the static part of the Level Zero loader 1.32.0 | MIT |
+| `libumf` | hwloc 2.13.0 | BSD-3-Clause; its `base64.c` ISC, with a second notice of IBM |
+| `libumf` | uthash 2.3.0 | BSD-1-Clause, in UMF's `third-party-programs.txt` |
+
+All of these licences allow binary copies that come with the texts. zstd is under the BSD licence or the GPLv2, and we
+take the BSD licence. The libraries also contain small parts of GCC's `libstdc++` and of glibc. Their licences have an
+exception for that and ask for no notice.
+
+The texts are in `container/licenses/dpcpp-7.2.1/`, and `ORIGIN.txt` there names the source of each. `libs.sha256` has the
+hashes of the libraries that this table is about. The build fails with others. For a new DPC++ version, look for the
+parts again in the CMake files of `sycl/` and `unified-runtime/` and in the symbols of the libraries (`readelf -sW`), and
+make a new directory.
 
 ## ISO
 
@@ -88,3 +104,20 @@ for data centers.
 
 This variant adds Mesa's Vulkan drivers, which are open source, and the firmware of AMD and Intel GPUs. The firmware is
 proprietary. It may be passed on unmodified with its licence.
+
+### The `rocm` ISO
+
+This variant has everything of the `vulkan` ISO, and Ubuntu's packages of the ROCm runtime: `libamdhip64-7`,
+`libhsa-runtime64-1`, `libhsakmt1`, `libamd-comgr3` and the LLVM library they need. They are open source, under the MIT
+licence (`libamdhip64-7`, `libhsakmt1`) and the NCSA licence (`libhsa-runtime64-1`, `libamd-comgr3`). LLVM is under
+Apache-2.0 with LLVM exceptions.
+
+### The `sycl` ISO
+
+This variant has everything of the `vulkan` ISO, and two more parts:
+
+- Ubuntu's packages of Intel's compute runtime: `libze1` (the Level Zero loader), `libze-intel-gpu1` (the driver),
+  `libigdgmm12` and `libigc2` (the compiler for the kernels). They are open source, under the MIT licence. `libigc2`
+  contains LLVM, which is under Apache-2.0 with LLVM exceptions.
+- The DPC++ runtime of the `sycl` binary ([SYCL](#sycl)), in `/usr/local/lib`. Its licences are in the notices of the
+  binary.

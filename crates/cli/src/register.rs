@@ -804,8 +804,18 @@ pub fn carry_out(
     Ok(Done { file, signed, sha256: output::sha256_hex(&bytes) })
 }
 
+/// The version in the run record of a run with a wrong node, whose finished keys can be wrong too. It is not a number, so
+/// every version of pqkeygen refuses the run.
+pub const FAILED_RUN: &str = "failed";
+
 /// Why a run record of another version is not read.
-pub fn other_record(version: &str) -> String {
+pub fn other_record(version: &serde_json::Value) -> String {
+    if version == FAILED_RUN {
+        return "this run had a wrong node, so its keys can be wrong. Do not use any key of this KEYSTORE stick or of the \
+                run's folder on the PUBLIC stick. Start a new run with other sticks, or format these two on another \
+                computer first"
+            .into();
+    }
     format!(
         "{RUN_RECORD} has version {version}, and this pqkeygen reads only {RUN_RECORD_VERSION}. Another version of \
          pqkeygen made this stick. Use that version for it. Nothing was changed"
@@ -821,7 +831,7 @@ pub fn may_sign(out: &FsPath) -> Result<(), String> {
     };
     let v: serde_json::Value = serde_json::from_slice(&record).map_err(|e| format!("{RUN_RECORD}: {e}"))?;
     if v["version"] != RUN_RECORD_VERSION {
-        return Err(other_record(&v["version"].to_string()));
+        return Err(other_record(&v["version"]));
     }
     if !v["backup"].is_null() {
         return Err("this is a backup. It never signs: it may not know every leaf that the keys have used. Restore \

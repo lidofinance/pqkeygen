@@ -45,7 +45,8 @@ use zeroize::Zeroizing;
 
 use crate::MAINNET_WARNING;
 use crate::progress::{self, View, hms};
-use crate::speed::Speed;
+use crate::speed::{Speed, Trial, WRONG_NODES, best_device, card_name, kind_label, label, software, spec_name};
+use crate::{BuildError, Fault};
 use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use registration::{
     Brought, IN_SIGNER, Public, check_exports, check_older, forget_waiting, is_public, leaves_first, made_in,
@@ -71,6 +72,15 @@ pub fn run(args: crate::Args) -> Result<(), String> {
         lock: None,
         checks: None,
         speed: None,
+        rival: vendor_rival,
+        try_backend: Trial::run,
+        trials: Vec::new(),
+        found: CPU,
+        other: None,
+        left_out: Vec::new(),
+        wrong: false,
+        settled: Vec::new(),
+        open: |spec| pqkeygen_backend::open(spec, 0).map_err(|e| e.to_string()),
         export_room: Cell::new(stick::MAX_EXPORTS),
         note: Cell::default(),
         on_stop: Cell::default(),
@@ -84,14 +94,16 @@ fn random_entropy() -> Result<[u8; 32], String> {
     Ok(e)
 }
 
+const MIN_RAM: u64 = 3500 << 20;
+
 const CPU: Spec = Spec { kind: Kind::Cpu, device: None };
 
 /// [`pick_backend`], again for some seconds while the kernel's drivers get ready: the station can start before them.
 fn wait_for_gpus() -> (Spec, Vec<String>) {
     // The PCI vendors of the GPUs that this image has drivers for.
-    let vendors: &[&str] = match pqkeygen_backend::list().iter().any(|l| l.kind == Kind::Cuda && l.kind.built()) {
+    let vendors: &[&str] = match Kind::Cuda.built() {
         true => &["10de:"],
-        false if pqkeygen_backend::list().iter().any(|l| l.kind != Kind::Cpu && l.kind.built()) => &["1002:", "8086:"],
+        false if Kind::ALL.iter().any(|k| *k != Kind::Cpu && k.built()) => &["1002:", "8086:"],
         false => &[],
     };
     let adapters = || {
@@ -122,36 +134,33 @@ fn settled(
     find()
 }
 
-/// The first GPU backend this binary has and that sees a GPU, else the CPU. Also every GPU found.
+/// The first GPU backend this binary has and that sees a GPU, else the CPU. Also every GPU found. HIP and SYCL are left to
+/// [`Station::fastest`]: their runtimes look for cards only once in a process, and they can crash.
 fn pick_backend() -> (Spec, Vec<String>) {
     let mut gpus = Vec::new();
     let mut spec = None;
-    for l in pqkeygen_backend::list() {
-        if l.kind == Kind::Cpu || !l.kind.built() {
+    for kind in Kind::ALL {
+        if matches!(kind, Kind::Cpu | Kind::Hip | Kind::Sycl) || !kind.built() {
             continue;
         }
-        let Ok(devs) = &l.devices else { continue };
+        let Ok(devs) = pqkeygen_backend::devices(kind) else { continue };
         for (i, d) in devs.iter().enumerate().filter(|(_, d)| !software(d)) {
-            gpus.push(format!("{}:{i} {d}", l.kind.name()));
+            gpus.push(format!("{}:{i} {d}", kind.name()));
         }
         if spec.is_none() {
-            spec = best_device(devs).map(|i| Spec { kind: l.kind, device: Some(i) });
+            spec = best_device(kind, &devs).map(|i| Spec { kind, device: Some(i) });
         }
     }
     (spec.unwrap_or(CPU), gpus)
 }
 
-/// Mesa's Vulkan drivers have one that computes on the CPU, slower than the cpu backend.
-fn software(device: &str) -> bool {
-    device.contains(" | CPU | ")
-}
-
-/// The first card, else the first graphics chip inside a processor. The kernels need 64-bit integers.
-fn best_device(devs: &[String]) -> Option<usize> {
-    let usable = |d: &String| !software(d) && !d.contains("shaderInt64 false");
-    let gpu =
-        |integrated: bool| devs.iter().position(|d| usable(d) && d.contains(" | INTEGRATED_GPU | ") == integrated);
-    gpu(false).or_else(|| gpu(true))
+/// The backend that a GPU maker has besides Vulkan, if this binary has it and there is a GPU of that maker: HIP for AMD,
+/// SYCL for Intel.
+fn vendor_rival() -> Option<Spec> {
+    let there = |vendor: &str| display_adapters().iter().any(|a| a.starts_with(vendor));
+    let (kind, _) =
+        [(Kind::Hip, "1002:"), (Kind::Sycl, "8086:")].into_iter().find(|(k, vendor)| k.built() && there(vendor))?;
+    Some(Spec { kind, device: None })
 }
 
 /// The display adapters on the PCI bus with their kernel drivers, for a machine whose GPU no backend finds.
@@ -243,6 +252,22 @@ pub struct Station<'a> {
     lock: Option<ConsoleLock>,
     checks: Option<Checks>,
     speed: Option<Speed>,
+    /// The backend to compare with `spec` in the speed test.
+    rival: fn() -> Option<Spec>,
+    try_backend: fn(Spec) -> Result<Trial, String>,
+    /// The lines of that comparison.
+    trials: Vec<String>,
+    /// The backend that the search found. `spec` can be the rival.
+    found: Spec,
+    /// The slower one of the two. It takes over if the other one fails.
+    other: Option<Trial>,
+    /// Backends that failed in a build. They stay out until the station starts again.
+    left_out: Vec<Kind>,
+    /// This computer gave a wrong node since the station started, in the speed test or in a build.
+    wrong: bool,
+    /// The folders of the runs that [`Station::settle`] let go on after that.
+    settled: Vec<String>,
+    open: fn(Spec) -> Result<Box<dyn SubtreeBackend>, String>,
     /// How many bytes of exports the task can still read, from all sticks together.
     export_room: Cell<u64>,
     /// Text for the top of the next screen: what the operator has to read although the screen is cleared.
@@ -251,6 +276,7 @@ pub struct Station<'a> {
     on_stop: Cell<Option<&'static str>>,
 }
 
+const OTHER_RUNS: &str = "Keys that this GPU built in other runs can be wrong too.";
 /// The run record is written and the run is not finished.
 const RESUME: &str = "\
 The run is on the KEYSTORE stick, with every key that is finished.
@@ -548,9 +574,11 @@ impl<'a> Station<'a> {
             let mut c = self.host.checks();
             let before = self.spec_name();
             (self.spec, self.gpus) = (self.find_gpus)();
+            self.found = self.spec;
             if self.spec_name() != before {
                 self.speed = None;
             }
+            let rival = (self.rival)();
             self.screen("self-check");
             let mut blocked = Vec::new();
             self.say(&format!(
@@ -610,14 +638,26 @@ impl<'a> Station<'a> {
                 c.lockdown,
                 if c.sig_enforce { "enforced" } else { "NOT enforced" }
             ));
-            if self.gpus.is_empty() {
-                self.say(match pqkeygen_backend::list().iter().any(|l| l.kind != Kind::Cpu && l.kind.built()) {
+            if self.gpus.is_empty() && rival.is_none() {
+                self.say(match Kind::ALL.iter().any(|k| *k != Kind::Cpu && k.built()) {
                     true => "GPU            none found. The CPU builds the keys: many hours for a full key.",
-                    false => "GPU            not used by the cpu ISO. For a GPU, start the nvidia or vulkan ISO.",
+                    false => "GPU            not used by this ISO. ISOs for GPUs: nvidia, rocm, sycl, vulkan.",
                 });
                 for a in display_adapters() {
                     self.say(&format!("               display adapter {a}"));
                 }
+            } else if let Some(r) = rival {
+                // Only the names: with the line below, the whole text would not fit on 25 rows.
+                let names = self.gpus.iter().map(|g| card_name(g).to_string());
+                let there = if self.gpus.is_empty() { display_adapters() } else { names.collect() };
+                self.say(&format!("GPU            {}", there.join("; ")));
+                let (r, found) = (label(r), label(self.spec));
+                self.say(&match self.spec.kind {
+                    Kind::Cpu => {
+                        format!("               The speed test tries {r}. If it fails, the CPU builds the keys.")
+                    }
+                    _ => format!("               The speed test picks {r} or {found}."),
+                });
             } else {
                 self.say(&format!("GPU            {} (keys are built on {})", self.gpus.join("; "), self.spec_name()));
             }
@@ -637,7 +677,9 @@ impl<'a> Station<'a> {
                     ecc::Status::Unknown => "not shown (EDAC). Take 3 passes for important keys".into(),
                 }
             ));
-            self.say(&format!("RAM            {}", human_bytes(c.ram_bytes)));
+            // A PC with 4 GB shows a little less.
+            let little = if c.ram_bytes < MIN_RAM { ". TOO LITTLE: the station needs 4 GB" } else { "" };
+            self.say(&format!("RAM            {}{little}", human_bytes(c.ram_bytes)));
             self.say("");
             self.checks = Some(c);
             if !blocked.is_empty() {
@@ -682,10 +724,7 @@ impl<'a> Station<'a> {
     }
 
     fn spec_name(&self) -> String {
-        match self.spec.device {
-            Some(d) => format!("{}:{d}", self.spec.kind.name()),
-            None => self.spec.kind.name().into(),
-        }
+        spec_name(self.spec)
     }
 
     fn menu(&mut self) -> Result<Next, String> {
@@ -750,8 +789,23 @@ impl<'a> Station<'a> {
             return Ok(s);
         }
         self.say("Estimating the build speed of this machine...");
+        if let Some(rival) = (self.rival)() {
+            if let Some(s) = self.fastest(rival) {
+                self.speed = Some(s);
+                return Ok(s);
+            }
+        } else if self.left_out.contains(&self.spec.kind) {
+            self.note.set(format!(
+                "{} failed in a build. The CPU builds the keys. To try the GPU again, start the\ncomputer again.",
+                self.spec_name()
+            ));
+            self.spec = CPU;
+        }
         let s = match self.measure() {
             Err(e) if self.spec.kind != Kind::Cpu => {
+                if e.contains(WRONG_NODES) {
+                    self.wrong = true;
+                }
                 let e = pqkeygen_core::json::printable(&e, 300);
                 self.note.set(format!("{} cannot build keys: {e}\nThe CPU builds them.", self.spec_name()));
                 self.spec = CPU;
@@ -763,8 +817,217 @@ impl<'a> Station<'a> {
         Ok(s)
     }
 
+    /// Measures `rival` and the backend that the search found, and takes the faster one for a full key. `None`: no GPU
+    /// can build keys, and the CPU does.
+    fn fastest(&mut self, rival: Spec) -> Option<Speed> {
+        self.trials.clear();
+        let mut ran = Vec::new();
+        for spec in [rival, self.found].into_iter().filter(|s| s.kind != Kind::Cpu) {
+            if self.left_out.contains(&spec.kind) {
+                self.trials.push(format!("{:<18} left out until the computer starts again", label(spec)));
+                continue;
+            }
+            match (self.try_backend)(spec) {
+                Ok(t) => {
+                    let secs = hms(t.speed.key_secs(32, 1));
+                    self.trials.push(format!("{:<18} {secs} for one pass of a full key", label(t.spec)));
+                    if !t.name.is_empty() {
+                        self.trials.push(format!("  on {}", t.name));
+                    }
+                    ran.push(t);
+                }
+                Err(e) if e.contains(WRONG_NODES) => {
+                    self.wrong = true;
+                    self.left_out.push(spec.kind);
+                    self.trials.push(format!("{:<18} left out: {e}", label(spec)));
+                }
+                Err(e) => self.trials.push(format!("{:<18} does not run on this GPU: {e}", label(spec))),
+            }
+        }
+        ran.sort_by(|a, b| a.speed.key_secs(32, 1).total_cmp(&b.speed.key_secs(32, 1)));
+        let mut ran = ran.into_iter();
+        let best = ran.next();
+        self.other = ran.next();
+        self.spec = best.as_ref().map_or(CPU, |t| t.spec);
+        best.map(|t| t.speed)
+    }
+
+    /// Leaves backends out for this session. If the one in use is among them, the other one of the speed test takes its
+    /// place, or [`Station::speed`] looks for the next one.
+    fn drop_backends(&mut self, kinds: &[Kind]) {
+        for &k in kinds.iter().filter(|k| **k != Kind::Cpu) {
+            if !self.left_out.contains(&k) {
+                self.left_out.push(k);
+                if !self.trials.is_empty() {
+                    self.trials.push(format!("{:<18} left out until the computer starts again", kind_label(k)));
+                }
+            }
+        }
+        self.other.take_if(|t| self.left_out.contains(&t.spec.kind));
+        if self.left_out.contains(&self.spec.kind) {
+            self.speed = None;
+            if let Some(t) = self.other.take() {
+                (self.spec, self.speed) = (t.spec, Some(t.speed));
+            }
+        }
+    }
+
+    /// What builds after [`Station::drop_backends`], for a text.
+    fn next_backend(&self) -> String {
+        if self.left_out.contains(&self.spec.kind) { "the CPU".into() } else { label(self.spec) }
+    }
+
+    /// Why the build stopped, for the operator. A backend that failed stays out for this session.
+    fn build_failed(&mut self, state: &State, ks_root: &FsPath, index: Option<u32>, e: &BuildError) -> String {
+        self.screen("stopped");
+        let name = label(self.spec);
+        let key = index.map_or("this run".to_string(), |i| format!("index {i}"));
+        let detail = format!("\nDetail: {}", pqkeygen_core::json::printable(&e.why, 300));
+        match e.fault {
+            Fault::WrongNode => {
+                self.wrong = true;
+                let what = format!("a node of {key} is wrong");
+                match self.settle(state, ks_root, index, &what, &detail) {
+                    Err(end) => end,
+                    Ok(()) => format!(
+                        "{what}. What was built of this key is deleted.\n\
+                         Resume builds it again with {}.\n\
+                         {OTHER_RUNS}{detail}",
+                        self.next_backend()
+                    ),
+                }
+            }
+            Fault::Memory => format!(
+                "a memory fault of this computer, or a bad KEYSTORE stick, while it built {key}.\n\
+                 It is not the GPU. Test the memory. If it is good, start a new run with another\n\
+                 KEYSTORE stick.{detail}"
+            ),
+            Fault::Backend | Fault::Other => {
+                self.drop_backends(&[self.spec.kind]);
+                format!(
+                    "{name} failed while it built {key}.\n\
+                     Resume goes on with {} and keeps what is built.\n\
+                     {name} stays out until the computer starts again.{detail}",
+                    self.next_backend()
+                )
+            }
+        }
+    }
+
+    /// After a wrong node, in the key `index`, in one that an earlier session left behind, or in the speed test. Nobody can
+    /// tell for sure which backend gave it, and a check samples the nodes of a key. So a finished key of the run that a GPU
+    /// built, or can have, ends the run for good. `Err` is the text for that. Without such a key the run can go on, and
+    /// what is built of the other keys is deleted.
+    fn settle(
+        &mut self,
+        state: &State,
+        ks_root: &FsPath,
+        index: Option<u32>,
+        what: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let keys = read_manifest(ks_root).map(|m| m.keys);
+        let mine = |k: &KeyEntry| k.chain_id == state.chain_id && state.accounts.contains(&k.account);
+        // The mark comes first. The checkpoints stay: nothing goes on with this run.
+        if !keys.is_ok_and(|keys| keys.iter().filter(|k| mine(k)).all(KeyEntry::cpu_only)) {
+            return Err(self.fail_run(state, ks_root, what, detail));
+        }
+        let mut out = Vec::new();
+        let mut delete = || -> Result<(), String> {
+            let root = ks_root.join(CKPT_DIR);
+            for &a in &state.accounts {
+                let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
+                let builders = keygen::builders(&root, &path).map_err(|e| e.to_string())?;
+                let bad = index == Some(a) || keygen::had_wrong_node(&root, &path).map_err(|e| e.to_string())?;
+                if bad {
+                    let unknown = builders.iter().any(|b| b == keygen::UNKNOWN_BUILDER);
+                    let has = |k: &Kind| unknown || builders.iter().any(|b| b.split(':').next() == Some(k.name()));
+                    out.extend(Kind::ALL.into_iter().filter(has));
+                }
+                if bad || builders.iter().any(|b| !b.starts_with("cpu:")) {
+                    keygen::set_aside(&root, &path).map_err(|e| e.to_string())?;
+                }
+                keygen::clear_failed(&root, &path).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        if let Err(e) = delete() {
+            let what = format!("{what}, and its checkpoints could not be deleted");
+            return Err(self.fail_run(state, ks_root, &what, &format!("\nDetail: {e}{detail}")));
+        }
+        self.drop_backends(&out);
+        self.settled.push(state.folder());
+        Ok(())
+    }
+
+    /// The speed for the build of a run. First it settles a wrong node that an earlier session or the speed test found.
+    fn speed_for(&mut self, state: &State, ks_root: &FsPath) -> Result<Speed, String> {
+        let root = ks_root.join(CKPT_DIR);
+        let mut found = false;
+        for &a in &state.accounts {
+            let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
+            found |= keygen::had_wrong_node(&root, &path).map_err(|e| e.to_string())?;
+        }
+        loop {
+            if found || self.wrong && !self.settled.contains(&state.folder()) {
+                let what =
+                    if found { "an earlier session found a wrong node" } else { "the speed test found a wrong node" };
+                if let Err(end) = self.settle(state, ks_root, None, what, "") {
+                    self.screen("stopped");
+                    return Err(end);
+                }
+                found = false;
+            }
+            let speed = self.speed()?;
+            if !self.wrong || self.settled.contains(&state.folder()) {
+                return Ok(speed);
+            }
+        }
+    }
+
+    /// Ends the run for good: resume, registration and backup refuse it from now on, on every computer.
+    fn fail_run(&self, state: &State, ks_root: &FsPath, what: &str, detail: &str) -> String {
+        self.on_stop.set(None);
+        let marked = match state.fail(ks_root) {
+            Ok(()) => "The station refuses this run from now on.".to_string(),
+            Err(e) => format!(
+                "The station could NOT write this on the KEYSTORE stick: {}.\n\
+                 Never resume this run. Format the stick on another computer.",
+                pqkeygen_core::json::printable(&e, 100)
+            ),
+        };
+        let keys = read_manifest(ks_root).map(|m| m.keys).unwrap_or_default();
+        let done: Vec<u32> = state.accounts.iter().copied().filter(|a| keys.iter().any(|k| k.account == *a)).collect();
+        let done = if done.is_empty() { "none".into() } else { format!("index {}", output::ranges(&done)) };
+        format!(
+            "{what}.\n\
+             THE KEYS OF THIS RUN CAN BE WRONG. Do not register or import any of them.\n\
+             Finished keys: {}\n\
+             {marked}\n\
+             {OTHER_RUNS}\n\n\
+             Start a new run with another KEYSTORE stick and another PUBLIC stick, or format\n\
+             both on another computer first. The mnemonic is still good.{detail}",
+            pqkeygen_core::json::printable(&done, 200)
+        )
+    }
+
+    /// Changes to the other backend of the speed test, and back.
+    fn swap_backend(&mut self) {
+        if let (Some(t), Some(speed)) = (self.other.take(), self.speed) {
+            self.other = Some(Trial { spec: self.spec, speed, name: String::new() });
+            (self.spec, self.speed) = (t.spec, Some(t.speed));
+        }
+    }
+
+    fn say_backend(&self) {
+        self.say(&format!("Backend          {}", label(self.spec)));
+        for (i, t) in self.trials.iter().enumerate() {
+            self.say(&format!("{:<17}{t}", if i == 0 { "Speed test" } else { "" }));
+        }
+    }
+
     fn measure(&self) -> Result<Speed, String> {
-        let mut backend = pqkeygen_backend::open(self.spec, 0).map_err(|e| e.to_string())?;
+        let mut backend = (self.open)(self.spec)?;
         Speed::measure(backend.as_mut(), VrfChoice::Auto, 0)
     }
 
@@ -893,7 +1156,7 @@ impl<'a> Station<'a> {
                 if p.b < 32 { " (TRIAL KEY, for development networks only)" } else { " (full key)" }
             ));
             self.say(&format!("Passes           {}", p.passes));
-            self.say(&format!("Backend          {}", self.spec_name()));
+            self.say_backend();
             self.say(&format!(
                 "Time estimate    {} a key, {} in all (rough)",
                 hms(secs),
@@ -1842,7 +2105,8 @@ impl<'a> Station<'a> {
     }
 
     /// The last screen before the build: time, room on the sticks, and what the operator should have by now.
-    fn ready(&self, state: &State, ks_root: &FsPath, public: Option<&Public>, secs: f64) -> Result<(), String> {
+    /// `true`: the operator wants the other backend.
+    fn ready(&self, state: &State, ks_root: &FsPath, public: Option<&Public>, secs: f64) -> Result<bool, String> {
         let manifest = read_manifest(ks_root)?;
         let done = |&&a: &&u32| manifest.keys.iter().any(|k| k.chain_id == state.chain_id && k.account == a);
         let left = state.accounts.len() - state.accounts.iter().filter(done).count();
@@ -1851,6 +2115,9 @@ impl<'a> Station<'a> {
         let used = if state.passphrase { "yes, it is part of the keys" } else { "no" };
         self.say(&format!("Passphrase       {used} (the mnemonic passphrase, BIP-39)"));
         self.say(&format!("Time             about {} in all (rough)", hms(secs * left as f64)));
+        if !self.trials.is_empty() {
+            self.say_backend();
+        }
         let (free, need) = (self.host.free_bytes(ks_root)?, if left == 0 { 0 } else { keystore_need(state.b, left) });
         self.say(&format!("KEYSTORE stick   {} free, {} needed", human_bytes(free), human_bytes(need)));
         if free < need {
@@ -1864,7 +2131,8 @@ impl<'a> Station<'a> {
         }
         self.say("\nStore the keystore password and the USB stick password now, apart from the sticks.");
         self.say("Nobody can open the keys without them.");
-        not_menu(self.choose("[Enter] start   [m] menu (5 goes on later)")?).map(|_| ())
+        let other = self.other.as_ref().map_or(String::new(), |t| format!("   [o] use {}", label(t.spec)));
+        Ok(not_menu(self.choose(&format!("[Enter] start{other}   [m] menu (5 goes on later)"))?)? == "o")
     }
 
     /// Screen 7: every key of the run, then the summary.
@@ -1878,8 +2146,11 @@ impl<'a> Station<'a> {
     ) -> Result<Next, String> {
         let ks_root = ks.root.as_path();
         let pub_root = public.map(|p| p.dir.as_path());
-        let speed = self.speed()?;
-        self.ready(&state, ks_root, public, speed.key_secs(state.b, state.passes))?;
+        let mut speed = self.speed_for(&state, ks_root)?;
+        while self.ready(&state, ks_root, public, speed.key_secs(state.b, state.passes))? {
+            self.swap_backend();
+            speed = self.speed()?;
+        }
         let mounted = |host: &dyn Host| -> Result<(), String> {
             for (dir, name) in
                 std::iter::once((ks_root, "KEYSTORE")).chain(public.map(|p| (p.root.as_path(), "PUBLIC")))
@@ -1897,7 +2168,12 @@ impl<'a> Station<'a> {
         let key_file = ks_root.join(CKPT_KEY);
         let ckpt_key = if key_file.exists() { CkptKey::from_file(&key_file) } else { CkptKey::create_file(&key_file) }
             .map_err(|e| e.to_string())?;
-        let backend: Box<dyn SubtreeBackend> = pqkeygen_backend::open(self.spec, 0).map_err(|e| e.to_string())?;
+        let backend = match (self.open)(self.spec) {
+            Ok(b) => b,
+            Err(why) => {
+                return Err(self.build_failed(&state, ks_root, None, &BuildError { why, fault: Fault::Backend }));
+            }
+        };
         let ecc_now = ecc::read();
         let mut c = crate::Common {
             backend,
@@ -1939,10 +2215,12 @@ impl<'a> Station<'a> {
         let mut copied = Manifest::default();
         // Each key's empty EIP-8559 file goes next to its keystore.
         let gvr = state.net()?.genesis_validators_root;
-        view.watch(|| -> Result<(), String> {
+        let mut index = None;
+        let r = view.watch(|| -> Result<(), BuildError> {
             for (i, &a) in state.accounts.iter().enumerate() {
                 let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
                 mounted(host)?;
+                index = Some(a);
                 let done = output::before_build(&out, &path, false, Some(&gvr), None).map_err(|e| e.to_string())?;
                 if done.is_some() {
                     view.key_skipped(i);
@@ -1976,7 +2254,8 @@ impl<'a> Station<'a> {
                             "{path}: the rebuilt public key {} differs from the earlier one, {want}. Check the mnemonic \
                              and passphrase; the earlier keys do not come from them",
                             m.pubkey
-                        ));
+                        )
+                        .into());
                     }
                     result = "OK, same as before";
                 }
@@ -1989,8 +2268,17 @@ impl<'a> Station<'a> {
                 }
                 pubkeys.push((path, m.pubkey));
             }
-            c.backend.wipe().map_err(|e| e.to_string())
-        })?;
+            index = None;
+            c.backend.wipe().map_err(|e| BuildError { why: e.to_string(), fault: Fault::Backend })
+        });
+        match r {
+            Ok(()) => {}
+            Err(BuildError { why, fault: Fault::Other }) => return Err(why),
+            Err(e) => {
+                drop(c);
+                return Err(self.build_failed(&state, ks_root, index, &e));
+            }
+        }
         let bundle = match pub_root {
             Some(pr) => {
                 let summary = self.summary_text(&state, &pubkeys, &copied);
@@ -2128,7 +2416,7 @@ impl<'a> Station<'a> {
         }
         if warnings.0 > 0 {
             self.say(&format!("\nWARNINGS during this run: {}. The last ones:", warnings.0));
-            warnings.1.iter().for_each(|w| self.say(&format!("  {}", pqkeygen_core::json::printable(w, 600))));
+            warnings.1.iter().for_each(|w| self.say(&format!("  {}", pqkeygen_core::json::printable(w, 140))));
         }
         // Keys that were pressed during the build must not answer this question.
         self.term.pause(std::time::Duration::ZERO);
@@ -2172,7 +2460,8 @@ impl<'a> Station<'a> {
         let Opened { disk: ks_disk, root, .. } = self.open_luks(Want::Either, true, None)?;
         let is_backup = ks_disk.luks.as_deref() == Some(BACKUP_LABEL);
         let out = if is_backup { backup::folder(&root)? } else { root };
-        if State::load(&out).is_ok_and(|s| s.is_some_and(|s| s.restoring)) {
+        let state = State::load(&out)?;
+        if state.as_ref().is_some_and(|s| s.restoring) {
             return Err("the restore of this stick was cut. Use 8 to do it again".into());
         }
         let manifest = read_manifest(&out)?;
@@ -2180,7 +2469,7 @@ impl<'a> Station<'a> {
             return Err("no keys on this stick".into());
         }
         let mut unfinished = false;
-        if let Ok(Some(s)) = State::load(&out) {
+        if let Some(s) = &state {
             unfinished = !s.finished;
             self.say(&format!(
                 "Run record: {} validators on {}, {}.",
@@ -2193,7 +2482,6 @@ impl<'a> Station<'a> {
             }
         }
         copies_text(&manifest).iter().for_each(|t| self.say(t));
-        let state = State::load(&out)?;
         let with_keystore = manifest.keys.iter().any(|m| m.keystore.is_some());
         let password = if with_keystore { self.password_to_check(&out, &manifest)? } else { None };
         let gvr = state.as_ref().and_then(|s| s.net().ok()).map(|n| n.genesis_validators_root);

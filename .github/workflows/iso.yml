@@ -1,4 +1,4 @@
-# Builds the offline ISOs, cpu, nvidia and vulkan, and boots each one headless
+# Builds the offline ISOs, cpu, nvidia, vulkan, rocm and sycl, and boots each one headless
 # in QEMU: the self-check screen, then two trial keys. The runner has no GPU,
 # so all of them use the CPU there. Runs on main, by hand, and on
 # pull requests that touch the ISO or the station. A run on main or by hand
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [cpu, nvidia, vulkan]
+        variant: [cpu, nvidia, vulkan, rocm, sycl]
     env:
       VARIANT: ${{ matrix.variant }}
       BINARY: ${{ matrix.variant == 'nvidia' && 'cuda' || matrix.variant }}
@@ -43,8 +43,9 @@ jobs:
       - run: docker buildx rm pqkeygen
       - run: iso/build.sh -v "$VARIANT"
       - run: iso/test.sh "out/iso/pqkeygen-$VARIANT.iso" out/iso-test
-      # The kernel's AMD and Intel drivers load, although there is no such GPU.
-      - if: matrix.variant == 'vulkan'
+      # The kernel's AMD and Intel drivers load and the HIP or SYCL runtime starts,
+      # although there is no such GPU.
+      - if: contains(fromJSON('["vulkan", "rocm", "sycl"]'), matrix.variant)
         run: iso/test.sh "out/iso/pqkeygen-$VARIANT.iso" out/iso-test gpudrivers
       - if: always()
         run: df -h /
