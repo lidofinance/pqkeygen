@@ -100,6 +100,35 @@ impl XmssRef {
         })
     }
 
+    /// The authentication path of leaf `e` for an `upper` over any level, and the node of its row above the leaf, computed
+    /// from the leaves. The row must not be above level `b`: the levels up to it have no surrogate then.
+    pub fn path_from_leaves(&self, e: u32, upper: &Upper) -> ([Digest; HEIGHT], Digest) {
+        let top = upper.first;
+        let at = |level: usize| (u64::from(e) >> level) as u32;
+        // The first node of `level` below the row's node above the leaf.
+        let start = |level: usize| at(top) << (top - level);
+        let subs: Vec<Subtree> =
+            (0..1 << (top - CACHED_LEVEL)).map(|k| self.subtree(start(CACHED_LEVEL) + k)).collect();
+        let mut rows = vec![subs.iter().map(Subtree::root).collect::<Vec<_>>()];
+        for level in CACHED_LEVEL + 1..=top {
+            let below = rows.last().expect("one");
+            let pairs = below.as_chunks::<2>().0.iter().zip(start(level)..);
+            rows.push(pairs.map(|(pair, j)| node(&self.pp, level, j, pair)).collect());
+        }
+        let sub = &subs[(at(CACHED_LEVEL) - start(CACHED_LEVEL)) as usize];
+        let path = core::array::from_fn(|level| {
+            let sibling = at(level) ^ 1;
+            if level < CACHED_LEVEL {
+                sub.levels[level][(sibling - (sub.j << (CACHED_LEVEL - level))) as usize]
+            } else if level < top {
+                rows[level - CACHED_LEVEL][(sibling - start(level)) as usize]
+            } else {
+                upper.node(level, sibling)
+            }
+        });
+        (path, rows[top - CACHED_LEVEL][0])
+    }
+
     /// The root that `leaf`, at index `e`, and `path` reach.
     pub fn fold(&self, e: u32, leaf: Digest, path: &[Digest; HEIGHT]) -> Digest {
         let (mut value, mut j) = (leaf, u64::from(e));
@@ -112,9 +141,11 @@ impl XmssRef {
     }
 }
 
-/// Levels 10 to 32 of a key over its level-10 row, surrogates filled in from the seed.
+/// The levels of a key from its cached row up to the root, surrogates filled in from the seed.
 pub struct Upper {
-    /// `levels[k]` is level `10 + k`, its real nodes only (those with a leaf below `2^b`).
+    /// The level of the cached row: 10, or 13 for the row of an ERC-8519 cache.
+    first: usize,
+    /// `levels[k]` is level `first + k`, its real nodes only (those with a leaf below `2^b`).
     levels: Vec<Vec<Digest>>,
     /// Surrogates, by level, of node 1 on each level from `b` to 31 (the only ones a fold or path touches).
     surrogates: Vec<(usize, Digest)>,
@@ -123,10 +154,15 @@ pub struct Upper {
 impl Upper {
     /// `row` must hold `2^(b - 10)` nodes.
     pub fn new(r: &XmssRef, row: Vec<Digest>) -> Self {
-        assert_eq!(row.len(), 1 << (r.b as usize - CACHED_LEVEL), "row length");
+        Self::over(r, CACHED_LEVEL, row)
+    }
+
+    /// The same over the row of level `first`, not above `b`: `2^(b - first)` nodes.
+    pub fn over(r: &XmssRef, first: usize, row: Vec<Digest>) -> Self {
+        assert_eq!(row.len(), 1 << (r.b as usize - first), "row length");
         let surrogates: Vec<(usize, Digest)> = (r.b as usize..HEIGHT).map(|l| (l, r.surrogate(l, 1))).collect();
         let mut levels = vec![row];
-        for level in CACHED_LEVEL + 1..=HEIGHT {
+        for level in first + 1..=HEIGHT {
             let below = levels.last().unwrap();
             let up = if below.len() >= 2 {
                 (0..below.len() / 2).map(|k| node(&r.pp, level, k as u32, &[below[2 * k], below[2 * k + 1]])).collect()
@@ -137,12 +173,12 @@ impl Upper {
             };
             levels.push(up);
         }
-        Self { levels, surrogates }
+        Self { first, levels, surrogates }
     }
 
-    /// Node `j` of `level` (10 to 32): real, or the surrogate.
+    /// Node `j` of `level` (that of the row to 32): real, or the surrogate.
     pub fn node(&self, level: usize, j: u32) -> Digest {
-        let nodes = &self.levels[level - CACHED_LEVEL];
+        let nodes = &self.levels[level - self.first];
         match nodes.get(j as usize) {
             Some(d) => *d,
             None => {
@@ -153,6 +189,6 @@ impl Upper {
     }
 
     pub fn root(&self) -> Digest {
-        self.levels[HEIGHT - CACHED_LEVEL][0]
+        self.levels[HEIGHT - self.first][0]
     }
 }

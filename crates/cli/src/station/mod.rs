@@ -3,7 +3,7 @@
 //!
 //! 1. Self-check: ISO hash, offline, no swap, Secure Boot, lockdown, GPU, ECC, RAM.
 //! 2. Menu: new keys (new mnemonic), keys from my mnemonic, recover, check a key USB, resume a cut run, register keys,
-//!    make or update a backup stick, restore one (backup.rs).
+//!    make or update a backup stick, restore one (backup.rs), keys from a rented machine (tee.rs).
 //! 3. The stick from the online computer, read-only: the validators and a network (stick.rs).
 //! 4. Details: network, first validator index, count, passes, keystore password; a time estimate.
 //! 5. Mnemonic: typed word by word. A new one is shown and retyped in full; an existing one is in any BIP-39 list.
@@ -21,6 +21,7 @@ mod host;
 mod registration;
 mod state;
 mod stick;
+mod tee;
 mod term;
 pub(crate) mod words;
 
@@ -41,6 +42,7 @@ use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, KEYS_DIR, KeyEntry, MANIFEST, Manifest, OlderKey};
 use pqkeygen_core::validators::List;
 use pqkeygen_core::{ecc, protection};
+use pqkeygen_tee::attest::{Attestation, ConfidentialSpace, Release};
 use zeroize::Zeroizing;
 
 use crate::MAINNET_WARNING;
@@ -49,7 +51,7 @@ use crate::speed::{Speed, Trial, WRONG_NODES, best_device, card_name, kind_label
 use crate::{BuildError, Fault};
 use host::{BACKUP_LABEL, Checks, Disk, Host, KEYSTORE_LABEL, PUBLIC_LABEL, human_bytes};
 use registration::{
-    Brought, IN_SIGNER, Public, check_exports, check_older, forget_waiting, is_public, leaves_first, made_in,
+    Brought, IN_SIGNER, Public, SeedsOf, check_exports, check_older, forget_waiting, is_public, leaves_first, made_in,
     never_erased, readable, registration_problems, root_problems, used_before,
 };
 use state::{CKPT_DIR, CKPT_KEY, Expected, Mode, NetworkRecord, RUN_RECORD_VERSION, SUMMARY_FILE, SUMS_FILE, State};
@@ -83,6 +85,10 @@ pub fn run(args: crate::Args) -> Result<(), String> {
         open: |spec| pqkeygen_backend::open(spec, 0).map_err(|e| e.to_string()),
         export_room: Cell::new(stick::MAX_EXPORTS),
         note: Cell::default(),
+        has_image: !Release::this().image_digests.is_empty(),
+        attestation: &ConfidentialSpace::new(),
+        rented: Cell::default(),
+        clock_shift: Cell::default(),
         on_stop: Cell::default(),
     };
     st.main()
@@ -272,6 +278,14 @@ pub struct Station<'a> {
     export_room: Cell<u64>,
     /// Text for the top of the next screen: what the operator has to read although the screen is cleared.
     note: Cell<String>,
+    /// release.json names an image for a rented machine. Without one no machine can be genuine, and the menu has no entry 9.
+    has_image: bool,
+    /// Says whether a rented machine is genuine.
+    attestation: &'a dyn Attestation,
+    /// The task is about keys from a rented machine: 9 goes on with it, not 5.
+    rented: Cell<bool>,
+    /// Seconds between the clock of this computer and the time that the operator typed.
+    clock_shift: Cell<i64>,
     /// What the operator has to know if the task stops here, by an error or with `m`.
     on_stop: Cell<Option<&'static str>>,
 }
@@ -300,6 +314,17 @@ This run does not build or use the keys that the other run has.
 For recover, bring every PUBLIC stick and the export of every signer that had
 the keys. After it, take each other KEYSTORE stick. First check that it has no
 other keys. Then destroy it.";
+/// The same for a run of menu 9. Its PUBLIC stick is the one that is in.
+const WITHOUT_USED_9: &str = "\
+This run does not make or use the keys that the other run has.
+
+  For the rest    Leave both sticks in and pick 9 again.
+  For those keys  Use the KEYSTORE stick that had them first. If it is lost, or
+                  if this copy has registered or signed, pick 3 (recover).
+
+For recover, bring every PUBLIC stick and the export of every signer that had
+the keys. After it, take each other KEYSTORE stick. First check that it has no
+other keys. Then destroy it.";
 /// A finished key of this KEYSTORE stick is in the folder of another run too, and it is not noted as the second copy. A leaf
 /// that the other copy used may be known only there, so the first copy may go on without that folder only if there is none.
 const MADE_TWICE: &str = "\
@@ -311,6 +336,23 @@ first. Only that one may sign.
               Then destroy it, and pick 5 again with another PUBLIC stick.
               If the copy did, or you do not know, pick 3 (recover).
   The other   Pick 5 again and type COPY. If 5 does not ask for that, do not
+              sign with this stick and do not import it. If this copy has
+              registered or signed, pick 3 (recover).
+  Not known   Pick 3 (recover).
+
+For recover, bring every PUBLIC stick and the export of every signer that had
+the key. After it, take each other KEYSTORE stick. First check that it has no
+other keys. Then destroy it.";
+/// The same for a run of menu 9.
+const MADE_TWICE_9: &str = "\
+Find out which KEYSTORE stick had the key first. Only that one may sign.
+
+  This one    Only if the other copy never registered or signed: take the
+              other KEYSTORE stick. First check that it has no other keys.
+              Then destroy it. On another computer, move the folder of each
+              other run from the PUBLIC stick to another stick. Then pick 9
+              again. If the copy did, or you do not know, pick 3 (recover).
+  The other   Pick 9 again and type COPY. If 9 does not ask for that, do not
               sign with this stick and do not import it. If this copy has
               registered or signed, pick 3 (recover).
   Not known   Pick 3 (recover).
@@ -336,7 +378,15 @@ You need for the whole run:
   Paper and pen   for a new mnemonic of 24 words, or the paper with yours
 Better: a third stick for a backup.";
 
+/// What comes after a run.
+const NEXT_REGISTER: &str = "Next: register the keys, 6 in the menu. Then import them into your signer.";
+const LATER: &str = "\
+Next: when your network has a registration contract, pick 6 in the menu. After
+that, import the keys into your signer.";
+
 const CANCEL: &str = "cancelled";
+/// The most rows for keys on the last screen of a run.
+const MOST_KEYS: usize = 8;
 
 /// The answer, or a cancel if it is `m`.
 fn not_menu<T: AsRef<str>>(answer: T) -> Result<T, String> {
@@ -555,6 +605,14 @@ impl<'a> Station<'a> {
                         self.say(&format!("\nSTOPPED: {e}"));
                     }
                     if let Some(text) = self.on_stop.take() {
+                        // The older texts name the entries that began a run.
+                        let text = match self.rented.get() {
+                            true => text
+                                .replace("ick 5", "ick 9")
+                                .replace("ick\n5", "ick\n9")
+                                .replace("ick 2 in", "ick 9 in"),
+                            false => text.into(),
+                        };
                         self.say(&format!("\n{text}\n"));
                     }
                     self.say(closed.as_str());
@@ -730,6 +788,7 @@ impl<'a> Station<'a> {
     fn menu(&mut self) -> Result<Next, String> {
         self.note.take();
         self.on_stop.set(None);
+        self.rented.set(false);
         self.export_room.set(stick::MAX_EXPORTS);
         self.screen("menu");
         self.say("1  create new keys (new mnemonic)");
@@ -740,6 +799,9 @@ impl<'a> Station<'a> {
         self.say("6  register keys (EIP-8483)");
         self.say("7  make a backup of a KEYSTORE stick, or update one");
         self.say("8  restore a lost KEYSTORE stick from a backup stick");
+        if self.has_image {
+            self.say("9  keys from a rented machine (pqkeygen-tee): start or finish");
+        }
         self.say("p  power off\n");
         match self.ask("Choice: ")?.to_lowercase().as_str() {
             "1" => self.create(Mode::New),
@@ -750,6 +812,7 @@ impl<'a> Station<'a> {
             "6" => self.register_menu(),
             "7" => self.backup_menu(),
             "8" => self.restore(),
+            "9" if self.has_image => self.tee(),
             "p" => Ok(Next::PowerOff),
             _ => Ok(Next::Menu),
         }
@@ -930,7 +993,7 @@ impl<'a> Station<'a> {
         let mine = |k: &KeyEntry| k.chain_id == state.chain_id && state.accounts.contains(&k.account);
         // The mark comes first. The checkpoints stay: nothing goes on with this run.
         if !keys.is_ok_and(|keys| keys.iter().filter(|k| mine(k)).all(KeyEntry::cpu_only)) {
-            return Err(self.fail_run(state, ks_root, what, detail));
+            return Err(self.fail_run(state, ks_root, what, detail, &[]));
         }
         let mut out = Vec::new();
         let mut delete = || -> Result<(), String> {
@@ -953,7 +1016,7 @@ impl<'a> Station<'a> {
         };
         if let Err(e) = delete() {
             let what = format!("{what}, and its checkpoints could not be deleted");
-            return Err(self.fail_run(state, ks_root, &what, &format!("\nDetail: {e}{detail}")));
+            return Err(self.fail_run(state, ks_root, &what, &format!("\nDetail: {e}{detail}"), &[]));
         }
         self.drop_backends(&out);
         self.settled.push(state.folder());
@@ -985,8 +1048,9 @@ impl<'a> Station<'a> {
         }
     }
 
-    /// Ends the run for good: resume, registration and backup refuse it from now on, on every computer.
-    fn fail_run(&self, state: &State, ks_root: &FsPath, what: &str, detail: &str) -> String {
+    /// Ends the run for good: resume, registration and backup refuse it from now on, on every computer. `made` are keys
+    /// that a rented machine made and that are not on the KEYSTORE stick.
+    fn fail_run(&self, state: &State, ks_root: &FsPath, what: &str, detail: &str, made: &[u32]) -> String {
         self.on_stop.set(None);
         let marked = match state.fail(ks_root) {
             Ok(()) => "The station refuses this run from now on.".to_string(),
@@ -997,14 +1061,16 @@ impl<'a> Station<'a> {
             ),
         };
         let keys = read_manifest(ks_root).map(|m| m.keys).unwrap_or_default();
-        let done: Vec<u32> = state.accounts.iter().copied().filter(|a| keys.iter().any(|k| k.account == *a)).collect();
+        let is_made = |a: &u32| made.contains(a) || keys.iter().any(|k| k.account == *a);
+        let done: Vec<u32> = state.accounts.iter().copied().filter(is_made).collect();
+        // Every run rents a machine of its own.
+        let others = if self.rented.get() { String::new() } else { format!("\n{OTHER_RUNS}") };
         let done = if done.is_empty() { "none".into() } else { format!("index {}", output::ranges(&done)) };
         format!(
             "{what}.\n\
              THE KEYS OF THIS RUN CAN BE WRONG. Do not register or import any of them.\n\
              Finished keys: {}\n\
-             {marked}\n\
-             {OTHER_RUNS}\n\n\
+             {marked}{others}\n\n\
              Start a new run with another KEYSTORE stick and another PUBLIC stick, or format\n\
              both on another computer first. The mnemonic is still good.{detail}",
             pqkeygen_core::json::printable(&done, 200)
@@ -1033,7 +1099,18 @@ impl<'a> Station<'a> {
 
     /// Network, first index and count, with the values of the stick as suggestions. `None`: ask again.
     fn network_and_indices(&self, mode: Mode, brought: &Brought) -> Result<Option<Params>, String> {
-        let mut nets = network::built_in();
+        let other = "For another network, put its network.json on a stick. Then type m and start again.";
+        self.network_of(network::built_in(), other, mode, brought)
+    }
+
+    /// The same for the networks `nets`. `other` says how to get another one.
+    fn network_of(
+        &self,
+        mut nets: Vec<Network>,
+        other: &str,
+        mode: Mode,
+        brought: &Brought,
+    ) -> Result<Option<Params>, String> {
         if let Some(n) = &brought.network
             && !n.is_built_in()
         {
@@ -1043,7 +1120,7 @@ impl<'a> Station<'a> {
         let suggested = brought.network.as_ref().map_or(560048, |n| n.chain_id);
         let default = nets.iter().position(|n| n.chain_id == suggested).expect("in the list") + 1;
         self.say(&format!("Network: {}", names.join(", ")));
-        self.say("For another network, put its network.json on a stick. Then type m and start again.");
+        self.say(other);
         let Some(network) = self.number("Network", default)?.checked_sub(1).and_then(|i| nets.get(i)).cloned() else {
             return Ok(None);
         };
@@ -1120,12 +1197,8 @@ impl<'a> Station<'a> {
                 continue;
             }
             if fixed.is_none() && p.network.chain_id != 1 {
-                self.say("Key height 32 makes a full key. A height from 16 to 31 makes a small trial key for a");
-                self.say("rehearsal. Trial keys are for development networks only, never for mainnet.");
-                p.b = self.number("Key height", 32u32)?;
-                if !(protection::MIN_B..=32).contains(&p.b) {
-                    continue;
-                }
+                let Some(b) = self.key_height()? else { continue };
+                p.b = b;
             }
             if p.network.chain_id == 1 {
                 self.say(&format!("\n{MAINNET_WARNING}"));
@@ -1167,6 +1240,14 @@ impl<'a> Station<'a> {
                 _ => return Ok(p),
             }
         }
+    }
+
+    /// `None`: ask again.
+    fn key_height(&self) -> Result<Option<u32>, String> {
+        self.say("Key height 32 makes a full key. A height from 16 to 31 makes a small trial key for a");
+        self.say("rehearsal. Trial keys are for development networks only, never for mainnet.");
+        let b = self.number("Key height", 32u32)?;
+        Ok(Some(b).filter(|b| (protection::MIN_B..=32).contains(b)))
     }
 
     /// The keystore password, twice; not `luks`, the passphrase of a KEYSTORE USB opened before. With `check`, once,
@@ -1575,8 +1656,18 @@ impl<'a> Station<'a> {
             let public = public.and_then(|p| is_public(d, p, self.host.is_same(p)));
             never_erased(d).or(list).or(public)
         };
+        self.format_new_keystore(keystore_password, need, &mut || self.pick_disk("KEYSTORE", &hide, &before))
+    }
+
+    /// The same for the first disk of `pick` that can be a KEYSTORE USB.
+    fn format_new_keystore(
+        &self,
+        keystore_password: &str,
+        need: u64,
+        pick: &mut dyn FnMut() -> Result<Disk, String>,
+    ) -> Result<Opened, String> {
         let d = loop {
-            let d = self.pick_disk("KEYSTORE", &hide, &before)?;
+            let d = pick()?;
             if let Some(n) = self.in_use(&d) {
                 self.say(&format!("\n{} has {n}: it is a PUBLIC stick or the one with your files.", d.name));
                 self.say("The station does not erase it. Take another stick.");
@@ -1678,6 +1769,11 @@ impl<'a> Station<'a> {
         Err("three wrong passwords".into())
     }
 
+    /// Unix time, from the clock or from what the operator typed.
+    fn now(&self) -> u64 {
+        now().saturating_add_signed(self.clock_shift.get())
+    }
+
     fn iso_hash(&self) -> Option<String> {
         self.checks.as_ref().and_then(|c| c.iso.as_ref().ok()).map(|i| i.0.clone())
     }
@@ -1696,7 +1792,7 @@ impl<'a> Station<'a> {
             languages: secret.languages.iter().map(|l| l.name().to_string()).collect(),
             expected: Vec::new(),
             iso_sha256: self.iso_hash(),
-            started_unix: now(),
+            started_unix: self.now(),
             finished: false,
             network_file: NetworkRecord::of(&p.network),
             registration_contract: None,
@@ -1709,16 +1805,22 @@ impl<'a> Station<'a> {
         }
     }
 
+    /// Whether the operator's mnemonic has made keys before, and what to do then.
+    fn made_before(&self) -> Result<(), String> {
+        self.screen("your mnemonic");
+        if self.yes_or_no("Has this mnemonic made post-quantum keys before?")? {
+            self.say("\nDo not make a key again that you have.");
+            self.say("Type a first index above every index that you have used.");
+            self.say("Use the PUBLIC stick of those runs. The station compares its folders.");
+            self.ask_or_menu("[Enter] go on")?;
+        }
+        Ok(())
+    }
+
     fn create(&mut self, mode: Mode) -> Result<Next, String> {
         let brought = self.bring(NEEDS)?;
         if mode == Mode::Mnemonic {
-            self.screen("your mnemonic");
-            if self.yes_or_no("Has this mnemonic made post-quantum keys before?")? {
-                self.say("\nDo not make a key again that you have.");
-                self.say("Type a first index above every index that you have used.");
-                self.say("Use the PUBLIC stick of those runs. The station compares its folders.");
-                self.ask_or_menu("[Enter] go on")?;
-            }
+            self.made_before()?;
         }
         let p = self.details(None, mode, &brought)?;
         let password = self.keystore_password(None, None)?;
@@ -1730,12 +1832,12 @@ impl<'a> Station<'a> {
             }
         };
         if !secret.made_here {
-            check_older(brought.runs.iter(), p.network.chain_id, &p.accounts, &secret.seed[..])?;
+            check_older(brought.runs.iter(), p.network.chain_id, &p.accounts, &of_seed(&secret.seed[..]))?;
             check_exports(&brought.exports, p.network.chain_id, &p.accounts, p.b, &secret.seed[..])?;
         }
         let public = match secret.made_here {
             true => None,
-            false => Some(self.look_at_public(p.network.chain_id, &p.accounts, &secret.seed[..])?),
+            false => Some(self.look_at_public(p.network.chain_id, &p.accounts, &of_seed(&secret.seed[..]))?),
         };
         let n = p.accounts.len();
         let ks = self.new_keystore_usb(&password, keystore_need(p.b, n), &brought, public.as_ref())?;
@@ -1762,60 +1864,64 @@ impl<'a> Station<'a> {
             if secret.made_here {
                 return Ok(());
             }
-            let runs = stick::read_runs(root).inspect_err(|_| self.on_stop.set(Some(NOT_READABLE)))?;
-            let manifest = read_manifest(&ks.root)?;
-            let here =
-                |a: u32| manifest.keys.iter().find(move |k| (k.chain_id, k.role, k.account) == (state.chain_id, 0, a));
-            // These are no other keys: a copy of this run's folder has the very builds of this KEYSTORE stick, and a key
-            // that is noted as the second copy of the one here says that the one here is the first.
-            let another = |k: &KeyEntry, h: &KeyEntry| {
-                !h.same_build(k) && k.second_copy_of.as_ref().is_none_or(|o| (o.time, &k.pubkey) != (h.time, &h.pubkey))
-            };
-            let other_keys = |keys: Vec<KeyEntry>| {
-                keys.into_iter().filter(|k| here(k.account).is_none_or(|h| another(k, h))).collect()
-            };
-            // A leaf that the used-leaf file here has is no news, as in a copy of this run's folder.
-            let gvr = state.net()?.genesis_validators_root;
-            let known = |r: &stick::Registered, h: &KeyEntry| {
-                let file = ks.root.join(KEYS_DIR).join(h.names().signing_protection());
-                let used = protection::read(&file, &gvr).ok().flatten().map(|i| i.history(&r.pubkey));
-                used.is_some_and(|u| u.iter().any(|l| l.0 <= r.leaf && r.leaf <= l.1))
-            };
-            let other_registered = |v: Vec<stick::Registered>| {
-                v.into_iter().filter(|r| here(r.index).is_none_or(|h| !known(r, h))).collect()
-            };
-            let others: Vec<stick::Run> = runs
-                .into_iter()
-                .filter(|r| r.folder != state.folder())
-                .map(|r| stick::Run {
-                    folder: r.folder,
-                    keys: r.keys.map(other_keys),
-                    older: r.older,
-                    registered: r.registered.map(other_registered),
-                })
-                .collect();
-            // What is known to be a second copy is settled.
-            let mut accounts = state.accounts.clone();
-            accounts.retain(|&a| here(a).is_none_or(|k| k.second_copy_of.is_none()));
-            let used = used_before(others.iter(), state.chain_id, &accounts, &secret.seed[..])?;
-            // First of all, and whatever else is wrong: no way through 5 may build these.
-            let unbuilt: Vec<u32> = used.iter().copied().filter(|&a| here(a).is_none()).collect();
-            if unbuilt.is_empty() || self.leave_out(&ks.root, state, &unbuilt)? {
-                if let Some(r) = others.iter().find(|r| readable(r).is_err()) {
-                    self.on_stop.set(Some(NOT_READABLE));
-                    return readable(r);
-                }
-                let finished: Vec<&KeyEntry> = used.iter().filter_map(|&a| here(a)).collect();
-                self.ask_which_is_first(&ks.root, &finished, &others)?;
-            }
-            // The text behind the error says what to do.
-            for run in &others {
-                made_in(run, state.chain_id, &accounts, &secret.seed[..])?.map_or(Ok(()), Err)?;
-                readable(run)?;
-            }
-            Ok(())
+            self.check_other_runs(&ks.root, state, root, &of_seed(&secret.seed[..]))
         };
         self.public_usb(&ks.disk, state, public_need(state.b, state.accounts.len()), brought, &older)
+    }
+
+    /// Looks in the other runs on the PUBLIC stick at `root` for keys from `seeds` with an index of the run `state`. Those
+    /// that are not built leave the run. For a finished one the operator says which copy is the first.
+    fn check_other_runs(&self, ks_root: &FsPath, state: &State, root: &FsPath, seeds: &SeedsOf) -> Result<(), String> {
+        let runs = stick::read_runs(root).inspect_err(|_| self.on_stop.set(Some(NOT_READABLE)))?;
+        let manifest = read_manifest(ks_root)?;
+        let here =
+            |a: u32| manifest.keys.iter().find(move |k| (k.chain_id, k.role, k.account) == (state.chain_id, 0, a));
+        // These are no other keys: a copy of this run's folder has the very builds of this KEYSTORE stick, and a key
+        // that is noted as the second copy of the one here says that the one here is the first.
+        let another = |k: &KeyEntry, h: &KeyEntry| {
+            !h.same_build(k) && k.second_copy_of.as_ref().is_none_or(|o| (o.time, &k.pubkey) != (h.time, &h.pubkey))
+        };
+        let other_keys =
+            |keys: Vec<KeyEntry>| keys.into_iter().filter(|k| here(k.account).is_none_or(|h| another(k, h))).collect();
+        // A leaf that the used-leaf file here has is no news, as in a copy of this run's folder.
+        let gvr = state.net()?.genesis_validators_root;
+        let known = |r: &stick::Registered, h: &KeyEntry| {
+            let file = ks_root.join(KEYS_DIR).join(h.names().signing_protection());
+            let used = protection::read(&file, &gvr).ok().flatten().map(|i| i.history(&r.pubkey));
+            used.is_some_and(|u| u.iter().any(|l| l.0 <= r.leaf && r.leaf <= l.1))
+        };
+        let other_registered =
+            |v: Vec<stick::Registered>| v.into_iter().filter(|r| here(r.index).is_none_or(|h| !known(r, h))).collect();
+        let others: Vec<stick::Run> = runs
+            .into_iter()
+            .filter(|r| r.folder != state.folder())
+            .map(|r| stick::Run {
+                folder: r.folder,
+                keys: r.keys.map(other_keys),
+                older: r.older,
+                registered: r.registered.map(other_registered),
+            })
+            .collect();
+        // What is known to be a second copy is settled.
+        let mut accounts = state.accounts.clone();
+        accounts.retain(|&a| here(a).is_none_or(|k| k.second_copy_of.is_none()));
+        let used = used_before(others.iter(), state.chain_id, &accounts, seeds)?;
+        // First of all, and whatever else is wrong: no way through 5 may build these.
+        let unbuilt: Vec<u32> = used.iter().copied().filter(|&a| here(a).is_none()).collect();
+        if unbuilt.is_empty() || self.leave_out(ks_root, state, &unbuilt)? {
+            if let Some(r) = others.iter().find(|r| readable(r).is_err()) {
+                self.on_stop.set(Some(NOT_READABLE));
+                return readable(r);
+            }
+            let finished: Vec<&KeyEntry> = used.iter().filter_map(|&a| here(a)).collect();
+            self.ask_which_is_first(ks_root, &finished, &others)?;
+        }
+        // The text behind the error says what to do.
+        for run in &others {
+            made_in(run, state.chain_id, &accounts, seeds)?.map_or(Ok(()), Err)?;
+            readable(run)?;
+        }
+        Ok(())
     }
 
     /// The keys `finished` on the KEYSTORE USB are in `others` too. Notes in the manifest which of them are second copies.
@@ -1828,7 +1934,7 @@ impl<'a> Station<'a> {
         const TITLE: &str = "a key that was made twice";
         /// The most rows about the copies in other runs, so that the question fits below them.
         const MOST: usize = 8;
-        self.on_stop.set(Some(MADE_TWICE));
+        self.on_stop.set(Some(self.of_entry(MADE_TWICE, MADE_TWICE_9)));
         let mut open = Vec::new();
         for h in finished {
             self.screen(TITLE);
@@ -1903,7 +2009,10 @@ impl<'a> Station<'a> {
             if copy {
                 let path = h.key_path().map_err(|e| e.to_string())?;
                 output::note_second_copies(root, &[(path, older)]).map_err(|e| e.to_string())?;
-                self.say("Noted on the KEYSTORE stick. Its PUBLIC stick gets the note when 5 has finished.");
+                let entry = self.of_entry("5", "9");
+                self.say(&format!(
+                    "Noted on the KEYSTORE stick. Its PUBLIC stick gets the note when {entry} has finished."
+                ));
             } else {
                 open.push(h.account);
             }
@@ -1911,7 +2020,7 @@ impl<'a> Station<'a> {
         if !open.is_empty() {
             return Err(format!("it is not known which copy of index {} is the first", output::ranges(&open)));
         }
-        self.on_stop.set(Some(WITHOUT_USED));
+        self.on_stop.set(Some(self.of_entry(WITHOUT_USED, WITHOUT_USED_9)));
         Ok(())
     }
 
@@ -1920,6 +2029,11 @@ impl<'a> Station<'a> {
         if !answer.as_ref().is_err_and(|e| e != CANCEL) {
             self.screen(title);
         }
+    }
+
+    /// What fits the menu entry of this task: `resume` for 5, `rented` for 9.
+    fn of_entry(&self, resume: &'static str, rented: &'static str) -> &'static str {
+        if self.rented.get() { rented } else { resume }
     }
 
     /// Takes the indices `unbuilt` out of the run record. This mnemonic has used them in another run, and 5 would build
@@ -1943,7 +2057,7 @@ impl<'a> Station<'a> {
         }
         state.save(ks_root)?;
         forget_waiting(ks_root, state.chain_id, unbuilt)?;
-        self.on_stop.set(Some(WITHOUT_USED));
+        self.on_stop.set(Some(self.of_entry(WITHOUT_USED, WITHOUT_USED_9)));
         Ok(true)
     }
 
@@ -2053,6 +2167,9 @@ impl<'a> Station<'a> {
                 "all keys of this run are finished. Use 4 to check them, 6 to register them, 7 to make a backup".into(),
             );
         }
+        if tee::kept_job(&ks.root)?.is_some() {
+            return Err("a rented machine makes the keys of this run. Use 9 to go on with it".into());
+        }
         self.on_stop.set(Some(RESUME));
         let entries: Vec<&KeyEntry> = state
             .accounts
@@ -2135,6 +2252,17 @@ impl<'a> Station<'a> {
         Ok(not_menu(self.choose(&format!("[Enter] start{other}   [m] menu (5 goes on later)"))?)? == "o")
     }
 
+    /// The screen for a [`View`] below the lines `head`.
+    fn live(&self, head: Vec<String>) -> progress::Screen<'a> {
+        let (term, host) = (self.term, self.host);
+        progress::Screen {
+            out: Box::new(|s| term.out(s)),
+            size: Box::new(|| term.size()),
+            gpu_temp: Box::new(|| host.gpu_temp()),
+            head,
+        }
+    }
+
     /// Screen 7: every key of the run, then the summary.
     fn build(
         &mut self,
@@ -2151,17 +2279,8 @@ impl<'a> Station<'a> {
             self.swap_backend();
             speed = self.speed()?;
         }
-        let mounted = |host: &dyn Host| -> Result<(), String> {
-            for (dir, name) in
-                std::iter::once((ks_root, "KEYSTORE")).chain(public.map(|p| (p.root.as_path(), "PUBLIC")))
-            {
-                if !host.is_mounted(dir) {
-                    return Err(format!("the {name} stick is gone. Was it pulled out?"));
-                }
-            }
-            Ok(())
-        };
-        mounted(self.host)?;
+        let mounted = || both_mounted(self.host, ks_root, public);
+        mounted()?;
         self.screen("building");
         let out = ks_root.to_path_buf();
         let ckpt_dir = ks_root.join(CKPT_DIR);
@@ -2191,20 +2310,13 @@ impl<'a> Station<'a> {
             warning: None,
         };
         let expected: BTreeMap<u32, Expected> = state.expected.iter().map(|e| (e.account, e.clone())).collect();
-        let (term, host) = (self.term, self.host);
-        let screen = progress::Screen {
-            out: Box::new(|s| term.out(s)),
-            size: Box::new(|| term.size()),
-            gpu_temp: Box::new(|| host.gpu_temp()),
-            head: vec![header("building"), String::new()],
-        };
         let manifest = read_manifest(&out)?;
         let finished = state
             .accounts
             .iter()
             .map(|a| Path::validator(state.chain_id, *a).is_ok_and(|p| manifest.get(&p).is_some()));
         let view = View::new(
-            screen,
+            self.live(vec![header("building"), String::new()]),
             c.opts.progress.clone(),
             state.passes,
             Some(speed.key_secs(state.b, state.passes)),
@@ -2219,7 +2331,7 @@ impl<'a> Station<'a> {
         let r = view.watch(|| -> Result<(), BuildError> {
             for (i, &a) in state.accounts.iter().enumerate() {
                 let path = Path::validator(state.chain_id, a).map_err(|e| e.to_string())?;
-                mounted(host)?;
+                mounted()?;
                 index = Some(a);
                 let done = output::before_build(&out, &path, false, Some(&gvr), None).map_err(|e| e.to_string())?;
                 if done.is_some() {
@@ -2293,16 +2405,22 @@ impl<'a> Station<'a> {
         let (mismatches, warnings) = (view.mismatches(), view.warnings());
         let elapsed = view.elapsed();
         let can_register = public.map(|_| self.can_register(&state));
-        let answer = self.done(
-            &state,
-            &pubkeys,
-            built,
-            mismatches,
-            &warnings,
-            elapsed,
-            bundle.as_deref(),
-            can_register.as_ref(),
-        )?;
+        let result = format!("{built} built in this run, {mismatches} mismatches fixed, {}", hms(elapsed));
+        let (text, question) = match &can_register {
+            Some(Ok(())) => (
+                "\nRegister first, then make the backup. A registration uses a leaf of each key, and\n\
+                 an older backup does not know that leaf."
+                    .into(),
+                "[r] register these keys now   [b] make a backup   [Enter] eject the USB disks",
+            ),
+            Some(Err(why)) => (format!("\nRegistration: {why}."), "\n[b] make a backup   [Enter] eject the USB disks"),
+            None => (String::new(), "\n[b] make a backup   [Enter] eject the USB disks"),
+        };
+        self.done(&state, &pubkeys, &result, &warnings, bundle.as_deref());
+        if !text.is_empty() {
+            self.say(&text);
+        }
+        let answer = self.choose(question)?;
         if answer == "r"
             && let (Some(public), Some(Ok(()))) = (public, &can_register)
         {
@@ -2314,11 +2432,8 @@ impl<'a> Station<'a> {
             return self.register_menu();
         }
         let next = match can_register {
-            Some(Ok(())) => "Next: register the keys, 6 in the menu. Then import them into your signer.",
-            Some(Err(_)) => {
-                "Next: when your network has a registration contract, pick 6 in the menu. After\n\
-                 that, import the keys into your signer."
-            }
+            Some(Ok(())) => NEXT_REGISTER,
+            Some(Err(_)) => LATER,
             None => "Next: see to the signing_protection files, as the warning says, before a key\nsigns.",
         };
         self.end(ks, answer == "b", &state, next)
@@ -2378,30 +2493,24 @@ impl<'a> Station<'a> {
         s
     }
 
-    /// Screen 7, the end. Returns the answer to the last question.
-    #[allow(clippy::too_many_arguments)]
+    /// Screen 7, the end. A question follows.
     fn done(
         &self,
         state: &State,
         pubkeys: &[(Path, String)],
-        built: usize,
-        mismatches: usize,
+        result: &str,
         warnings: &(usize, Vec<String>),
-        elapsed: f64,
         bundle: Option<&str>,
-        can_register: Option<&Result<(), String>>,
-    ) -> Result<&'static str, String> {
+    ) {
         self.screen("done");
-        self.say(&format!(
-            "DONE: {} validator keys on {} ({} built in this run, {} mismatches fixed, {}).",
-            pubkeys.len(),
-            state.network,
-            built,
-            mismatches,
-            hms(elapsed)
-        ));
-        for (p, k) in pubkeys {
+        self.say(&format!("DONE: {} validator keys on {} ({result}).", pubkeys.len(), state.network));
+        // The console cannot scroll back.
+        let shown = if pubkeys.len() > MOST_KEYS { MOST_KEYS - 1 } else { pubkeys.len() };
+        for (p, k) in &pubkeys[..shown] {
             self.say(&format!("  {p}  {}...{}", &k[..16], &k[k.len() - 8..]));
+        }
+        if shown < pubkeys.len() {
+            self.say(&format!("  and {} more, in {SUMMARY_FILE} on the PUBLIC stick", pubkeys.len() - shown));
         }
         match bundle {
             Some(h) => {
@@ -2420,18 +2529,6 @@ impl<'a> Station<'a> {
         }
         // Keys that were pressed during the build must not answer this question.
         self.term.pause(std::time::Duration::ZERO);
-        match can_register {
-            Some(Ok(())) => {
-                self.say("\nRegister first, then make the backup. A registration uses a leaf of each key, and");
-                self.say("an older backup does not know that leaf.");
-                self.choose("[r] register these keys now   [b] make a backup   [Enter] eject the USB disks")
-            }
-            Some(Err(why)) => {
-                self.say(&format!("\nRegistration: {why}."));
-                self.choose("\n[b] make a backup   [Enter] eject the USB disks")
-            }
-            None => self.choose("\n[b] make a backup   [Enter] eject the USB disks"),
-        }
     }
 
     /// The keystore password for menu 4. One that does not open the first keystore is more likely a typing error than a
@@ -2468,14 +2565,17 @@ impl<'a> Station<'a> {
         if manifest.keys.is_empty() {
             return Err("no keys on this stick".into());
         }
-        let mut unfinished = false;
+        let (mut unfinished, mut resume) = (false, "5 to resume");
         if let Some(s) = &state {
             unfinished = !s.finished;
+            if tee::kept_job(&out)?.is_some() {
+                resume = "9 to go on";
+            }
             self.say(&format!(
                 "Run record: {} validators on {}, {}.",
                 s.accounts.len(),
                 s.network,
-                if s.finished { "finished" } else { "NOT finished (use 5 to resume)" }
+                if s.finished { "finished".into() } else { format!("NOT finished (use {resume})") }
             ));
             if let Some(b) = &s.backup {
                 self.say(&format!("This is {}. A backup has no caches.", backup::describe(b)));
@@ -2582,7 +2682,7 @@ impl<'a> Station<'a> {
         let result = match (bad, unfinished) {
             (0, false) => "Check PASSED".to_string(),
             (0, true) => format!(
-                "The {} keys that are there are right, but the run is NOT FINISHED (use 5 to resume)",
+                "The {} keys that are there are right, but the run is NOT FINISHED (use {resume})",
                 manifest.keys.len()
             ),
             _ => "Check FAILED".to_string(),
@@ -2599,6 +2699,21 @@ fn now() -> u64 {
 
 fn read_manifest(root: &FsPath) -> Result<Manifest, String> {
     output::read_manifest(root).map_err(|e| e.to_string())
+}
+
+/// The keys of a BIP-39 seed.
+fn of_seed(seed: &[u8]) -> impl Fn(&Path) -> Result<KeySeeds, String> + '_ {
+    |path| output::key_seeds(seed, path).map_err(|e| e.to_string())
+}
+
+/// Fails if a stick of a run was pulled out.
+fn both_mounted(host: &dyn Host, ks_root: &FsPath, public: Option<&Public>) -> Result<(), String> {
+    for (dir, name) in std::iter::once((ks_root, "KEYSTORE")).chain(public.map(|p| (p.root.as_path(), "PUBLIC"))) {
+        if !host.is_mounted(dir) {
+            return Err(format!("the {name} stick is gone. Was it pulled out?"));
+        }
+    }
+    Ok(())
 }
 
 /// What is wrong with one key of the KEYSTORE USB: its files against the manifest, the keystore under `password` if given,
@@ -2713,6 +2828,11 @@ fn copy_public(out: &FsPath, pub_root: &FsPath, m: &KeyEntry, manifest: &Manifes
         write_synced(&dst.join(&f.file), &bytes).map_err(public_failed)?;
     }
     output::check_caches(pub_root, m).map_err(|e| public_failed(e.to_string()))?;
+    public_manifest(pub_root, manifest)
+}
+
+/// Replaces the manifest on the PUBLIC stick.
+fn public_manifest(pub_root: &FsPath, manifest: &Manifest) -> Result<(), String> {
     let (tmp, file) = (pub_root.join(format!("{MANIFEST}.tmp")), pub_root.join(MANIFEST));
     write_synced(&tmp, manifest.to_json().as_bytes()).map_err(public_failed)?;
     std::fs::rename(&tmp, &file).map_err(|e| public_failed(format!("{}: {e}", file.display())))?;

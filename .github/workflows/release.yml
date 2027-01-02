@@ -97,8 +97,53 @@ jobs:
           retention-days: 5
           compression-level: 0
 
+  # The image of the rented machine (docs/tee-protocol.md). There is no file as long as release.json names no image.
+  tee-image:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        lane: [a, b]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: container/build.sh --notices tee
+      - run: release/package.sh tee-image cuda out/tee out/dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.lane }}-tee-image
+          path: out/dist/
+          if-no-files-found: ignore
+          retention-days: 5
+          compression-level: 0
+
+  # The tool for the online computer, for Linux on x86_64 and ARM, and install.sh with the hashes of both.
+  tee-online:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        lane: [a, b]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: container/build.sh tee-online
+      - env:
+          ATTESTED: ${{ vars.ATTESTATIONS != 'off' && 'yes' || 'no' }}
+        run: release/package.sh tee-online all out/tee-online out/dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.lane }}-tee-online
+          path: out/dist/
+          if-no-files-found: error
+          retention-days: 5
+
   compare:
-    needs: [binary, iso]
+    needs: [binary, iso, tee-image, tee-online]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

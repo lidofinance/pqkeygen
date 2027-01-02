@@ -46,6 +46,8 @@ pub struct Disk {
     pub usb: bool,
     /// The LUKS2 label (`""` for an unlabelled one), for a disk whose first partition starts with a LUKS header.
     pub luks: Option<String>,
+    /// The UUID in that LUKS2 header. It is not secret.
+    pub uuid: Option<String>,
     /// The FAT file system of the disk: of its largest partition that has one, or of the whole disk.
     pub fs: Option<FileSystem>,
 }
@@ -261,6 +263,14 @@ fn luks_label(dev: &Path) -> Option<String> {
     Some(if h[7] == 2 { String::from_utf8_lossy(&raw[..end]).into_owned() } else { String::new() })
 }
 
+/// The UUID of a LUKS2 header.
+fn luks_uuid(dev: &Path) -> Option<String> {
+    let h = read_at(dev, 0, 208)?;
+    let raw = &h[168..208];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    (&h[..8] == b"LUKS\xba\xbe\0\x02" && end > 0).then(|| printable(&String::from_utf8_lossy(&raw[..end]), 40))
+}
+
 /// The FAT file system of a disk and its device. A stick made on a Mac has a small EFI partition before the one with the
 /// files, so the largest partition counts.
 fn fat_dev(disk: &str) -> Option<(PathBuf, FileSystem)> {
@@ -308,8 +318,9 @@ fn read_disk(name: &str) -> Option<Disk> {
             format!("{} {}", sys(base.join("device/vendor")), sys(base.join("device/model"))).trim().to_string();
         let usb = std::fs::canonicalize(&base).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
         let luks = luks_dev(name).and_then(|d| luks_label(&d));
+        let uuid = luks_dev(name).and_then(|d| luks_uuid(&d));
         let fs = fat_dev(name).map(|f| f.1);
-        Some(Disk { luks, fs, name: name.into(), seq, bytes, model, usb })
+        Some(Disk { luks, uuid, fs, name: name.into(), seq, bytes, model, usb })
     };
     // The number changes if the disk is swapped, and it can change when a new stick is read for the first time. All of
     // this must be of one disk. If it is not after a few tries, the station does not erase the disk.
@@ -681,6 +692,22 @@ mod tests {
         assert!(!needs_recovery(&sb));
         sb[0x60..0x64].copy_from_slice(&0x22c6u32.to_le_bytes());
         assert!(needs_recovery(&sb));
+    }
+
+    #[test]
+    fn the_uuid_of_a_luks_header() {
+        let f = std::env::temp_dir().join(format!("pqkeygen-luks-{}", std::process::id()));
+        let mut h = vec![0u8; 4096];
+        h[..8].copy_from_slice(b"LUKS\xba\xbe\0\x02");
+        h[24..34].copy_from_slice(b"PQKEYSTORE");
+        let uuid = "4ff1e7a0-1f0e-4bb7-9a52-0d5c1c2f8a11";
+        h[168..204].copy_from_slice(uuid.as_bytes());
+        std::fs::write(&f, &h).unwrap();
+        assert_eq!((luks_label(&f).as_deref(), luks_uuid(&f).as_deref()), (Some("PQKEYSTORE"), Some(uuid)));
+        h[7] = 1;
+        std::fs::write(&f, &h).unwrap();
+        assert_eq!(luks_uuid(&f), None);
+        std::fs::remove_file(&f).unwrap();
     }
 
     /// A small disk image as xorriso writes one: GPT, one partition, the backup at the end.

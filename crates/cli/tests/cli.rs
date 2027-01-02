@@ -811,3 +811,81 @@ fn a_typed_mnemonic_never_shows_on_the_terminal() {
     assert_eq!(m.pubkey, expected_from(&derive::mnemonic_to_seed(MNEMONIC, "").unwrap()[..], 16, 0).0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `generate --account-seeds-file`, as the rented machine of pqkeygen-tee runs it.
+#[test]
+fn seeds_from_a_pipe_need_no_mnemonic() {
+    let dir = tmp("seeds");
+    let run = |text: &str, extra: &[&str]| {
+        use std::io::Write;
+        let mut c = Command::new(bin())
+            .args(["generate", "--account-seeds-file", "/dev/stdin", "--allow-network", "--i-accept-single-pass"])
+            .arg("--out")
+            .arg(dir.join("out"))
+            .args(if extra.contains(&"--b") { &[][..] } else { &["--b", "16", "--pruned"] })
+            .args(extra)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = c.stdin.take().unwrap().write_all(text.as_bytes());
+        let r = c.wait_with_output().unwrap();
+        (r.status.code(), String::from_utf8_lossy(&r.stderr).into_owned())
+    };
+    let seed = "17".repeat(32);
+    let text = format!("pqkeygen account seeds 1\nchain 560048\n7 {seed}\n");
+    let (code, log) = run(&text, &[]);
+    assert_eq!(code, Some(0), "{log}");
+    assert!(!log.contains(&seed));
+    let m = output::read_manifest(&dir.join("out")).unwrap();
+    let k = &m.keys[0];
+    assert_eq!((k.account, k.chain_id, k.mnemonic_language.as_str()), (7, 560048, "none"));
+    assert!(k.keystore.is_none() && k.signing_protection.is_none());
+    // Again: nothing to do. With another seed: not the same key.
+    assert!(run(&text, &[]).1.contains("done already"));
+    assert!(run(&text.replace("17", "18"), &[]).1.contains("another key"));
+    // Options of a run with a mnemonic do not fit, and mainnet needs its own yes.
+    assert!(run(&text, &["--network", "hoodi"]).1.contains("unknown argument"));
+    let mainnet = text.replace("560048", "1");
+    assert!(run(&mainnet, &["--b", "32"]).1.contains("--i-accept-mainnet"));
+    // A trial key is never one of mainnet, and one seed has keys of one height.
+    let (code, log) = run(&mainnet, &["--i-accept-mainnet"]);
+    assert!(code == Some(1) && log.contains("for development networks only, never for mainnet"), "{log}");
+    let (code, log) = run(&text, &["--b", "17", "--pruned"]);
+    assert!(code == Some(1) && log.contains("already has a key of height 16 for this index"), "{log}");
+    let (code, log) = run(&text[..text.len() - 1], &[]);
+    assert!(code == Some(1) && log.contains("cut") && !log.contains(&seed), "{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// /sys belongs to a namespace where x0 is down, and the process is in another one where x0 is up. The state counts that the
+/// process has.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interface_of_the_own_namespace_counts() {
+    let dir = std::env::temp_dir().join(format!("pqkeygen-netns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    std::fs::write(dir.join("words"), words).unwrap();
+    let run = |x0: &str| {
+        let inner = format!(
+            "ip link add x0 type dummy && ip link set x0 {x0} && echo ready && exec '{}' generate --network hoodi \
+             --validators 0 --b 16 --pruned --no-keystore --passes 2 --mnemonic-file '{d}/words' --no-passphrase \
+             --out '{d}/{x0}'",
+            env!("CARGO_BIN_EXE_pqkeygen"),
+            d = dir.display()
+        );
+        let outer = "mount -t sysfs none /sys && ip link add x0 type dummy && exec unshare -n sh -c \"$1\"";
+        Command::new("unshare").args(["-rnm", "sh", "-c", outer, "sh", &inner]).output()
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    match run("up") {
+        Ok(o) if text(&o.stdout).contains("ready") => {
+            assert!(!o.status.success() && text(&o.stderr).contains("network interfaces up: x0"), "{o:?}");
+            let o = run("down").unwrap();
+            assert!(o.status.success(), "{o:?}");
+        }
+        o => eprintln!("SKIP: no user namespaces, ip or dummy interfaces here: {o:?}"),
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

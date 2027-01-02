@@ -49,6 +49,30 @@ The \`sycl\` ISO is for Intel Arc cards. It is the \`vulkan\` ISO with the SYCL 
 Intel GPUs. It measures SYCL and Vulkan on your card and builds on the faster one.
 NOTES
 fi
+if [ -n "$(find "$dist" -name install.sh)" ]; then
+    version=$("$(dirname "$0")/version.sh")
+    cat <<NOTES
+
+\`pqkeygen-tee-*-linux-*.tar.gz\` is \`pqkeygen-tee\`, the tool for the online computer (docs/tee.md). \`install.sh\` installs it:
+
+    curl -fsSL https://github.com/$repo/releases/download/v$version/install.sh | sh
+
+It is not the offline station. For that, take the ISO and check its hash.
+NOTES
+    if [ -z "$(find "$dist" -name '*tee-image.oci.tar')" ]; then
+        echo
+        echo "**You cannot use it yet. No machine image is published, so \`pqkeygen-tee\` starts nothing.**"
+    fi
+fi
+if [ -n "$(find "$dist" -name '*tee-image.oci.tar')" ]; then
+    cat <<NOTES
+
+\`pqkeygen-*-tee-image.oci.tar\` is the image of the machine that \`pqkeygen-tee\` rents. You need not get it yourself:
+\`pqkeygen-tee\` does, and checks its hash. It contains unmodified packages of Debian 13, some of them under the GPL, and
+NVIDIA's static CUDA runtime. \`.oci.tar.notices.txt\` has the licences. \`.oci.tar.sources.txt\` lists the source package and
+version of each Debian package. Get them from [Debian's snapshot archive](https://snapshot.debian.org/).
+NOTES
+fi
 if [ -n "$(find "$dist" -name '*.iso')" ]; then
     cat <<NOTES
 

@@ -206,7 +206,7 @@ pub struct KeyEntry {
 }
 
 /// Between the backends of a key that more than one built.
-const BUILDER_SEPARATOR: &str = " + ";
+pub const BUILDER_SEPARATOR: &str = " + ";
 
 /// The passes, as stored.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -803,10 +803,9 @@ fn find_height(xmss: &[u8; 32], keys: &[[u8; 40]], heights: impl Iterator<Item =
     params.find(|(_, p)| keys.iter().any(|k| k.starts_with(p))).map(|(b, _)| b)
 }
 
-/// The height at which the BIP-39 seed gives the public key `pubkey` at `path`. `None`: the key is of another seed or
-/// path.
-pub fn height_of(seed: &[u8], path: &Path, pubkey: &[u8; 40]) -> Option<u32> {
-    find_height(&key_seeds(seed, path).ok()?.xmss, &[*pubkey], 0..=32)
+/// The height at which the leanXMSS seed `xmss` gives the public key `pubkey`. `None`: the key is of another seed.
+pub fn height_of(xmss: &[u8; 32], pubkey: &[u8; 40]) -> Option<u32> {
+    find_height(xmss, &[*pubkey], 0..=32)
 }
 
 /// The height of a key in `keys` that comes from the leanXMSS seed `xmss` and has another height than `b`. ERC-8519 forbids
@@ -823,9 +822,9 @@ pub fn two_heights(path: &Path, place: impl std::fmt::Display, h: u32, here: &st
     ))
 }
 
-/// Fails if the directory knows a key of `path` from this seed with another height than `b`: the manifest, a used-leaf file
-/// or `registered`, the public keys that registration files have for the index.
-pub fn one_height(out: &FsPath, path: &Path, seed: &[u8], b: u32, registered: &[[u8; 40]]) -> Result<(), Error> {
+/// Fails if the directory knows a key of `path` from the leanXMSS seed `xmss` with another height than `b`: the manifest,
+/// a used-leaf file or `registered`, the public keys that registration files have for the index.
+pub fn one_height(out: &FsPath, path: &Path, xmss: &[u8; 32], b: u32, registered: &[[u8; 40]]) -> Result<(), Error> {
     let mut known = registered.to_vec();
     if exists(out)? {
         known.extend(read_manifest(out)?.get(path).and_then(|e| hex::decode_array(&e.pubkey)));
@@ -836,7 +835,7 @@ pub fn one_height(out: &FsPath, path: &Path, seed: &[u8], b: u32, registered: &[
             known.extend(history.iter().flat_map(|h| h.pubkeys()));
         }
     }
-    other_height(&key_seeds(seed, path)?.xmss, b, &known).map_or(Ok(()), |h| Err(use_other_b(path, out, h, b)))
+    other_height(xmss, b, &known).map_or(Ok(()), |h| Err(use_other_b(path, out, h, b)))
 }
 
 /// [`two_heights`] for a run with `--b`.

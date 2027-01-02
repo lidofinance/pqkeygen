@@ -15,6 +15,8 @@ pub trait Term: Sync {
     fn clear(&self);
     /// One echoed line, without the newline.
     fn line(&self, prompt: &str) -> io::Result<String>;
+    /// The same, but it ends with `None` as soon as `ready` is true. It asks `ready` once a second.
+    fn line_or(&self, prompt: &str, ready: &mut dyn FnMut() -> bool) -> io::Result<Option<String>>;
     /// One echoed line that may be secret (a mnemonic word), without the newline.
     fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>>;
     /// [`Term::shown`], with `rest` of the word in grey behind the cursor while a single word is typed.
@@ -171,6 +173,28 @@ impl Term for Tty {
         Ok(into_string(read_line_fd0()?)?.to_string())
     }
 
+    fn line_or(&self, prompt: &str, ready: &mut dyn FnMut() -> bool) -> io::Result<Option<String>> {
+        self.out(prompt);
+        loop {
+            if ready() {
+                self.out("\n");
+                return Ok(None);
+            }
+            let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            // A terminal in line mode is readable when a whole line is there.
+            match unsafe { libc::poll(&mut fd, 1, 1000) } {
+                0 => {}
+                n if n > 0 => return Ok(Some(into_string(read_line_fd0()?)?.to_string())),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
     fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>> {
         self.out(prompt);
         into_string(read_line_fd0()?)
@@ -276,6 +300,21 @@ impl Term for Script {
         self.next(prompt)
     }
 
+    /// An answer `+FILE` or `-FILE` makes or removes a file while the question is open: a stick goes in or comes out.
+    fn line_or(&self, prompt: &str, ready: &mut dyn FnMut() -> bool) -> io::Result<Option<String>> {
+        if ready() {
+            return Ok(None);
+        }
+        let l = self.next(prompt)?;
+        match (l.strip_prefix('+'), l.strip_prefix('-')) {
+            (Some(file), _) => std::fs::write(file, "")?,
+            (_, Some(file)) => std::fs::remove_file(file)?,
+            _ => return Ok(Some(l)),
+        }
+        assert!(ready(), "nothing changed after {l}");
+        Ok(None)
+    }
+
     fn shown(&self, prompt: &str) -> io::Result<Zeroizing<String>> {
         self.next(prompt).map(Zeroizing::new)
     }
@@ -351,6 +390,13 @@ mod tests {
         let secret = Tty.hidden("HIDDEN? ").unwrap();
         let word = Tty.word("WORD? ", &|s| (s == "saus").then(|| Zeroizing::new("age".into()))).unwrap();
         let after = Tty.line("AFTER? ").unwrap();
+        let mut asked = 0;
+        let mut third = || {
+            asked += 1;
+            asked == 3
+        };
+        assert_eq!(Tty.line_or("NOBODY? ", &mut third).unwrap(), None);
+        assert_eq!(Tty.line_or("OR? ", &mut || false).unwrap().as_deref(), Some("typed"));
         assert!(!Tty.is_own_screen(), "a pseudo-terminal");
         println!("lengths {} {} {} {}", long.len(), secret.len(), word.len(), after.len());
     }
@@ -418,6 +464,7 @@ mod tests {
             ("HIDDEN? ", "s3cret".into()),
             ("WORD? ", "saus".into()),
             ("AFTER? ", "ok".into()),
+            ("OR? ", "typed".into()),
         ] {
             while !String::from_utf8_lossy(&seen).contains(prompt) {
                 let mut b = [0u8; 256];

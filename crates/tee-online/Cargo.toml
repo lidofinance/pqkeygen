@@ -1,0 +1,25 @@
+[package]
+name = "pqkeygen-tee-online"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pqkeygen-tee"
+path = "src/main.rs"
+
+[dependencies]
+pqkeygen-core.workspace = true
+pqkeygen-tee = { path = "../tee" }
+getrandom.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+base64ct = { version = "1", default-features = false, features = ["alloc"] }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+zeroize.workspace = true

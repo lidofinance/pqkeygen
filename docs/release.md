@@ -5,7 +5,9 @@ publishes the draft. Every release is for Ethereum devnets and testnets, not for
 
 ## Make a release
 
-1. Set `version` in the root `Cargo.toml` and run `cargo check` to update `Cargo.lock`. Merge that to `main`.
+1. Set `version` in the root `Cargo.toml` and run `cargo check` to update `Cargo.lock`. If `pqkeygen-tee` rents machines in
+   this release, run `container/build.sh tee` after that and put the digest that it prints into `image_digests` of
+   `crates/tee/src/release.json`. It has to be the only one. Merge that to `main`.
 2. Run the conformance suite on each GPU backend ([testing.md](testing.md)). CI has no GPU.
 3. Rehearse: Actions, release, "Run workflow" on `main`. It builds and compares everything and makes no draft.
 4. Tag the commit on `main` and push the tag:
@@ -26,6 +28,8 @@ job says that it could not delete a partial draft, delete it by hand.
 | `plan` | `release/check-tag.sh`: the tag is `v` plus the version in `Cargo.toml`, annotated, with a signature GitHub has verified, on a commit of `main` |
 | `binary` | each of the five variants twice, in lanes a and b: `container/build.sh --notices`, `release/package.sh binary` |
 | `iso` | each ISO twice, from its lane's binary: `iso/build.sh`, `release/package.sh iso`; lane a boots it (`iso/test.sh`) |
+| `tee-image` | the image of the rented machine twice: `container/build.sh --notices tee`, `release/package.sh tee-image`. No file as long as `crates/tee/src/release.json` names no image |
+| `tee-online` | `pqkeygen-tee` for the online computer twice, and `install.sh`: `container/build.sh tee-online`, `release/package.sh tee-online` |
 | `compare` | `release/compare.sh`: every file of the two lanes has the same hash, or the release stops; writes `SHA256SUMS` |
 | `attest` | GitHub's build provenance for every file in `SHA256SUMS` |
 | `draft` | `release/draft.sh`: checks the tag and the hashes again, then makes the draft |
@@ -42,7 +46,12 @@ of the tag:
     iso/build.sh -v vulkan && release/package.sh iso vulkan out/iso dist
     iso/build.sh -v rocm && release/package.sh iso rocm out/iso dist
     iso/build.sh -v sycl && release/package.sh iso sycl out/iso dist
+    container/build.sh --notices tee && release/package.sh tee-image cuda out/tee dist
+    container/build.sh tee-online && release/package.sh tee-online all out/tee-online dist   # ATTESTED=no, see below
     release/compare.sh dist DOWNLOADED sums      # DOWNLOADED: the draft's files without SHA256SUMS
+
+If the notes of the release say that it has no build attestation, put `ATTESTED=no` before `release/package.sh
+tee-online`. `install.sh` has that answer in it.
 
 ## What an admin sets up
 
@@ -54,6 +63,6 @@ of the tag:
 
 ## Not in a release
 
-- Container images. They would need a registry (GHCR) and `packages: write`, and an image also redistributes its base
-  image. A release has binaries and ISOs.
-- macOS. It needs a macOS job, two builds that match, and an Apple Developer account to sign and notarize.
+- Container images in a registry. They would need one (GHCR) and `packages: write`. The image of the rented machine is a
+  file of the release. `pqkeygen-tee` gives it to a registry in the operator's own project.
+- macOS, also for `pqkeygen-tee`. It needs a macOS job, two builds that match, and an Apple Developer account to sign and notarize.

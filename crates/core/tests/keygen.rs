@@ -6,6 +6,7 @@ use std::ops::Range;
 use lean_vrf::VrfKey;
 use lean_xmss::LeanXmssExpandedSecretKey;
 use pqkeygen_backend::cpu::Cpu;
+use pqkeygen_backend::tree::VrfKeyContext;
 use pqkeygen_backend::{BackendInfo, DeviceKind, SubtreeBackend, VrfJob, VrfValue, XmssDigest, XmssJob};
 use pqkeygen_core::cache;
 use pqkeygen_core::ckpt::{CkptKey, Scheme, UnitStore};
@@ -335,4 +336,84 @@ fn a_node_that_changes_after_its_checks_fails_the_key() {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&key_file);
     }
+}
+
+/// [`keygen::check_key`] takes a key that another machine built, and none with a wrong part.
+#[test]
+fn a_key_from_another_machine() {
+    let (s, b) = (seeds(5), 16);
+    let spec = KeySpec { path: Path::validator(5, 3).unwrap(), b };
+    let sk = LeanXmssExpandedSecretKey::pruned(&s.xmss, b).unwrap();
+    let vrf = VrfKey::pruned(*s.vrf, 0..=(1 << b) - 1).unwrap();
+    let (pk, root) = (sk.public_key().to_bytes(), vrf.root());
+    let (x_leanvm, v_leanvm) = (sk.cache_to_bytes(), vrf.cache_to_bytes());
+    let x = SigningKey::from_leanvm_cache(&s.xmss, &sk.public_key(), &x_leanvm).unwrap().cache_file();
+    let v = cache::vrf_file(b, &v_leanvm);
+    let check = |s: &KeySeeds, spec: &KeySpec, pk: &[u8; 40], root: &[u8; 40], x: &[u8], v: &[u8]| {
+        keygen::check_key(s, spec, pk, root, x, v, &opts()).map_err(|e| e.to_string())
+    };
+    let done = check(&s, &spec, &pk, &root, &x, &v).unwrap();
+    assert_eq!(done.xmss_sampled_nodes, 8, "every node when there are few");
+    assert!(done.independent_root && done.cache_loaded && done.vrf_cache_loaded);
+    assert!(done.xmss_auth_paths >= 4 && done.vrf_proofs >= 8 && done.vrf_sampled_nodes >= 64);
+
+    let flip = |b: &[u8], at: usize| {
+        let mut b = b.to_vec();
+        b[at] ^= 1;
+        b
+    };
+    let wrong = |a: &[u8; 40], at| <[u8; 40]>::try_from(flip(a, at)).unwrap();
+    let other = KeySpec { b: 17, ..spec };
+    for (what, r) in [
+        ("another seed", check(&seeds(6), &spec, &pk, &root, &x, &v)),
+        ("another height", check(&s, &other, &pk, &root, &x, &v)),
+        ("P", check(&s, &spec, &wrong(&pk, 0), &root, &x, &v)),
+        ("the root", check(&s, &spec, &wrong(&pk, 39), &root, &x, &v)),
+        ("the VRF root", check(&s, &spec, &pk, &wrong(&root, 0), &x, &v)),
+        ("the version", check(&s, &spec, &pk, &root, &flip(&x, 0), &v)),
+        ("the level", check(&s, &spec, &pk, &root, &flip(&x, 1), &v)),
+        ("the first leaf", check(&s, &spec, &pk, &root, &flip(&x, 2), &v)),
+        ("the last leaf", check(&s, &spec, &pk, &root, &flip(&x, 8), &v)),
+        ("a node", check(&s, &spec, &pk, &root, &flip(&x, 10 + 20 * 5), &v)),
+        ("the VRF level", check(&s, &spec, &pk, &root, &x, &flip(&v, 1))),
+        ("the last slot", check(&s, &spec, &pk, &root, &x, &flip(&v, 6))),
+        ("a VRF node", check(&s, &spec, &pk, &root, &x, &flip(&v, 10 + 40 * 5))),
+        ("leanVM's own cache", check(&s, &spec, &pk, &root, &x_leanvm, &v)),
+        ("leanVM's own VRF cache", check(&s, &spec, &pk, &root, &x, &v_leanvm)),
+        ("a cut cache", check(&s, &spec, &pk, &root, &x[..x.len() - 20], &v)),
+        ("a cut VRF cache", check(&s, &spec, &pk, &root, &x, &v[..v.len() - 1])),
+        ("no cache", check(&s, &spec, &pk, &root, &[], &v)),
+    ] {
+        assert!(r.as_ref().is_err_and(|e| e.contains("VERIFICATION FAILED")), "{what}: {r:?}");
+    }
+}
+
+/// Wrong leanVRF nodes with the root made from them, as a machine with a fault gives them. The fold and the load of the
+/// cache take them in, so only the sample and the proofs can find them. Each has to do it without the other.
+#[test]
+fn wrong_vrf_nodes_under_their_own_root() {
+    let (s, b) = (seeds(7), 16);
+    let spec = KeySpec { path: Path::validator(5, 3).unwrap(), b };
+    let sk = LeanXmssExpandedSecretKey::pruned(&s.xmss, b).unwrap();
+    let pk = sk.public_key();
+    let x = SigningKey::from_leanvm_cache(&s.xmss, &pk, &sk.cache_to_bytes()).unwrap().cache_file();
+    let mut leanvm = VrfKey::pruned(*s.vrf, 0..=(1 << b) - 1).unwrap().cache_to_bytes();
+    let ctx = VrfKeyContext::pruned(*s.vrf, 0..=(1 << b) - 1).unwrap();
+    let check = |leanvm: &[u8], vrf_samples, vrf_proofs| {
+        let root = ctx.assemble(leanvm[8..].as_chunks::<40>().0).unwrap();
+        let opts = Options { vrf_samples, vrf_proofs, ..opts() };
+        let v = cache::vrf_file(b, leanvm);
+        keygen::check_key(&s, &spec, &pk.to_bytes(), &root, &x, &v, &opts).map_err(|e| e.to_string())
+    };
+    check(&leanvm, 0, 0).unwrap();
+    // All nodes between the first and the last, which are always looked at.
+    let nodes = leanvm[8..].as_chunks_mut::<40>().0;
+    assert_eq!(nodes.len(), 256);
+    nodes[1..255].iter_mut().for_each(|n| n[0] ^= 1);
+    check(&leanvm, 0, 0).expect("nothing else finds them");
+    let why = check(&leanvm, 40, 0).unwrap_err();
+    assert!(why.contains("leanVRF cached node") && why.contains("is not the one that the seed gives"), "{why}");
+    // All 40 random slots are below the first or the last node once in 10^84 runs.
+    let why = check(&leanvm, 0, 40).unwrap_err();
+    assert!(why.contains("leanVRF proof of slot"), "{why}");
 }

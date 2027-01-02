@@ -88,6 +88,7 @@ out/cuda/bin/pqkeygen list-backends
 ```
 
 Copy `out/cuda/bin/pqkeygen` to an offline machine. The tool refuses to run while a network interface is up.
+On Linux it looks at the network namespace that it runs in.
 
 ```sh
 mkdir -m 700 keys

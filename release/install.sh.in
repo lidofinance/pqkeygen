@@ -1,0 +1,130 @@
+#!/bin/sh
+# Installs pqkeygen-tee @VERSION@ for the user who runs it, into ~/.local/bin. No sudo.
+#
+# usage: sh install.sh [--dir FOLDER]      or: curl -fsSL .../install.sh | sh -s -- --dir FOLDER
+#
+# This file is part of the release @VERSION@ of https://github.com/lidofinance/pqkeygen and has the SHA-256 of every file that it
+# can install. It downloads from this release only. It installs the tool for the online computer, and never the offline
+# station: for that, take the ISO and check its hash.
+
+say() { printf '%s\n' "$*"; }
+die() {
+    printf 'install.sh: %s\n' "$*" >&2
+    exit 1
+}
+
+# The SHA-256 of the archive for a system. Nothing for a system that this release has no program for.
+hash_of() {
+    case $1 in
+    @HASHES@) ;;
+    esac
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        die "there is no sha256sum and no shasum on this computer"
+    fi
+}
+
+# Downloads $1 to $2.
+download() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' --proto-redir '=https' -o "$2" "$1" </dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$2" "$1" </dev/null
+    else
+        die "there is no curl and no wget on this computer"
+    fi
+}
+
+# Asks GitHub who built the file $1, if gh can.
+attestation() {
+    repo=lidofinance/pqkeygen attested='@ATTESTED@'
+    if [ "$attested" != yes ]; then
+        return
+    elif command -v gh >/dev/null 2>&1 && gh attestation --help >/dev/null 2>&1 </dev/null && gh auth status >/dev/null 2>&1 </dev/null; then
+        gh attestation verify "$1" --repo $repo --signer-workflow $repo/.github/workflows/release.yml >/dev/null 2>&1 </dev/null ||
+            die "GitHub does not confirm that it built this file. Nothing was installed"
+        say "GitHub confirms that it built this file."
+    else
+        say "To check who built it: gh auth login, then run this again."
+    fi
+}
+
+main() {
+    set -eu
+    version='@VERSION@'
+    url="https://github.com/lidofinance/pqkeygen/releases/download/v$version"
+    dir=${PQKEYGEN_DIR:-${HOME:?HOME is not set}/.local/bin}
+    named=${PQKEYGEN_DIR:+yes}
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --dir)
+            [ $# -ge 2 ] || die "--dir needs a folder"
+            dir=$2 named=yes
+            shift
+            ;;
+        *) die "usage: sh install.sh [--dir FOLDER]" ;;
+        esac
+        shift
+    done
+    case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
+    if [ "$(id -u)" = 0 ] && [ -z "$named" ]; then
+        say "You are root, so this installs for root only. To install for yourself, run it without sudo."
+    fi
+    [ ! -d "$dir/pqkeygen-tee" ] || die "$dir/pqkeygen-tee is a folder. Nothing was installed"
+
+    system=$(uname -s)-$(uname -m)
+    case $system in
+    Linux-x86_64 | Linux-amd64) file=linux-x86_64 ;;
+    Linux-aarch64 | Linux-arm64) file=linux-arm64 ;;
+    Darwin-arm64) file=macos-arm64 ;;
+    Darwin-x86_64) file=macos-x86_64 ;;
+    *) file=none ;;
+    esac
+    want=$(hash_of $file)
+    [ -n "$want" ] || die "release $version has no pqkeygen-tee for $system. docs/tee.md says how to build it"
+
+    name=pqkeygen-tee-$version-$file
+    tmp=$(mktemp -d)
+    new=
+    trap 'rm -rf "$tmp"; [ -z "$new" ] || rm -f "$new"' EXIT
+    trap 'exit 1' HUP INT TERM
+    say "Downloading pqkeygen-tee $version for $file"
+    download "$url/$name.tar.gz" "$tmp/file" || die "the download failed. Nothing was installed"
+    [ "$(sha256_of "$tmp/file")" = "$want" ] || die "the file has another hash than it should. Nothing was installed"
+    say "The hash is right."
+    attestation "$tmp/file"
+
+    tar -xzf "$tmp/file" -C "$tmp"
+    mkdir -p "$dir"
+    # Beside the old one first, under a name that nobody else has: the rename replaces it in one step.
+    new=$(mktemp "$dir/.pqkeygen-tee.XXXXXX")
+    cp "$tmp/$name/pqkeygen-tee" "$new"
+    chmod 755 "$new"
+    [ "$("$new" --version </dev/null)" = "pqkeygen-tee $version" ] ||
+        die "the program does not run on this computer. Nothing was installed"
+    mv -f "$new" "$dir/pqkeygen-tee"
+
+    say "Installed: $dir/pqkeygen-tee"
+    say "To remove it: rm '$dir/pqkeygen-tee'"
+    case :$PATH: in
+    *":$dir:"*) ;;
+    *)
+        say "$dir is not in your PATH. Type this, and add it to ~/.profile (on a Mac: ~/.zprofile):"
+        say "  export PATH=\"$dir:\$PATH\""
+        ;;
+    esac
+    # In WSL the one of Windows is in the PATH too, and does not work there.
+    case $(command -v gcloud || true) in
+    '' | /mnt/?/*) say "gcloud is missing. Google's page for it: https://cloud.google.com/sdk/docs/install" ;;
+    esac
+    command -v curl >/dev/null 2>&1 || say "curl is missing. pqkeygen-tee needs it: sudo apt install curl"
+}
+
+# The last line, in braces: a download that was cut runs nothing, also if it was cut in this line.
+{ main "$@"; }

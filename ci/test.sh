@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Runs the workspace tests in the parts that ci.yml runs side by side.
 #
-# usage: ci/test.sh cli | passes | backend | station | rest
-#        ci/test.sh check   fail unless the five parts have the tests of the full suite and ci.yml runs all five
+# usage: ci/test.sh cli | passes | backend | station | station-tee | rest
+#        ci/test.sh check   fail unless the six parts have the tests of the full suite and ci.yml runs all six
 #
-# cli, passes and backend name the slow test files, and station has the unit tests of the program, most of them of the
-# station. rest is everything else: a new test file lands there by itself.
+# cli, passes and backend name the slow test files. station has the unit tests of the programs, most of them of the
+# station, and station-tee those of the station's menu entry 9. rest is everything else: a new test file lands there by
+# itself.
 # Every part selects from the whole workspace, so all parts build the crates with the same features.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,7 +14,8 @@ cd "$(dirname "$0")/.."
 cli=(cli)
 passes=(passes)
 backend=(conformance metal_emu)
-parts=(cli passes backend station rest)
+parts=(cli passes backend station station-tee rest)
+tee=station::tests::tee::
 
 # Every integration test file of the workspace, by name. Two crates may use one name; cargo runs both. A file with
 # required-features is left out, as a plain cargo test skips it.
@@ -41,9 +43,11 @@ run() {
     esac
     local select=()
     for f in "${files[@]}"; do select+=(--test "$f"); done
-    if [ "$part" = station ]; then select=(--bins); fi
+    if [ "$part" = station ]; then select=(--bins) && set -- --skip "$tee" "$@"; fi
+    if [ "$part" = station-tee ]; then select=(--bins) && set -- "$tee" "$@"; fi
     if [ "$part" = rest ]; then select+=(--lib); fi
-    cargo test --locked --workspace "${select[@]}" -- "$@"
+    # A test file that fails does not hide the others.
+    cargo test --no-fail-fast --locked --workspace "${select[@]}" -- "$@"
     if [ "$part" = rest ]; then
         cargo test --locked --workspace --doc -- "$@"
         # A plain cargo test builds the examples too.
@@ -67,7 +71,7 @@ list() {
 }
 
 case ${1:-} in
-cli | passes | backend | station | rest) run "$1" ;;
+cli | passes | backend | station | station-tee | rest) run "$1" ;;
 check)
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -76,7 +80,9 @@ check)
         list "$tmp/$p" run "$p" --list
         echo "$p: $(grep -vc '(runs)$' "$tmp/$p") tests"
     done
-    LC_ALL=C sort "$tmp"/{cli,passes,backend,station,rest} >"$tmp/parts"
+    # station-tee runs the binaries of station again, so only its tests count.
+    sed -i '/(runs)$/d' "$tmp/station-tee"
+    LC_ALL=C sort "${parts[@]/#/$tmp/}" >"$tmp/parts"
     echo "full suite: $(grep -vc '(runs)$' "$tmp/full") tests in $(grep -c '(runs)$' "$tmp/full") binaries"
     if ! grep -qv '(runs)$' "$tmp/full" || ! grep -q '(runs)$' "$tmp/full"; then
         echo "test: found no tests in cargo's output" >&2
@@ -89,5 +95,5 @@ check)
         { echo "test: ci.yml must have '$want' in test-x86 and in test-arm" >&2; exit 1; }
     echo "test: every test is in exactly one part, and ci.yml runs every part"
     ;;
-*) sed -n '2,8p' "$0" >&2; exit 2 ;;
+*) sed -n '2,9p' "$0" >&2; exit 2 ;;
 esac

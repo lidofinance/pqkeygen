@@ -37,7 +37,7 @@ pub fn hms(secs: f64) -> String {
 }
 
 /// A rounded time: `11 minutes`, `52 hours`.
-fn amount(secs: f64) -> String {
+pub fn amount(secs: f64) -> String {
     let count = |n: f64, unit: &str| format!("{n} {unit}{}", if n == 1.0 { "" } else { "s" });
     let (minutes, hours) = ((secs / 60.0).round(), (secs / 3600.0).round());
     if secs < 60.0 {
@@ -123,6 +123,8 @@ fn check_secs(trees: f64) -> f64 {
 
 struct State {
     passes: u32,
+    /// The keys are only checked, not built: a line for this case in place of those about the build.
+    checks: Option<&'static str>,
     /// Seconds per key from the station's speed test.
     estimate: Option<f64>,
     /// Which keys are stored.
@@ -153,6 +155,7 @@ impl State {
     fn new(passes: u32, estimate: Option<f64>, done: Vec<bool>) -> Self {
         Self {
             passes,
+            checks: None,
             estimate,
             done,
             key: 0,
@@ -303,24 +306,31 @@ impl State {
             Some(secs) => format!("no part finished for {}", amount(secs)),
             None => "working".into(),
         };
-        let mut lines = vec![
-            bar("All keys", self.all_percent, &format!("key {} of {keys}", self.key + 1)),
-            bar("This key", self.key_percent, &self.stage()),
-            String::new(),
-            match stored == keys {
-                true => format!("{:<11}{}", "Elapsed", hms(now)),
-                false => format!("{:<11}{:<18}Left  {}", "Elapsed", hms(now), left_text(self.left(now))),
-            },
-            format!("{:<11}{:<18}Mismatches fixed  {}", "GPU", temp.as_deref().unwrap_or("-"), self.mismatches),
-            format!("{:<11}{last}", "Last key"),
-            format!("{wheel}  {doing}"),
-            String::new(),
-            match self.warnings {
-                0 => String::new(),
-                n if n <= WARNINGS => format!("Warnings   {n}"),
-                n => format!("Warnings   {n}, the last {WARNINGS}:"),
-            },
-        ];
+        let all = bar("All keys", self.all_percent, &format!("key {} of {keys}", self.key + 1));
+        let elapsed = match stored == keys {
+            true => format!("{:<11}{}", "Elapsed", hms(now)),
+            false => format!("{:<11}{:<18}Left  {}", "Elapsed", hms(now), left_text(self.left(now))),
+        };
+        let last = format!("{:<11}{last}", "Last key");
+        let doing = format!("{wheel}  {doing}");
+        let mut lines = match self.checks {
+            Some(note) => vec![all, elapsed, last, String::new(), note.into(), String::new(), doing, String::new()],
+            None => vec![
+                all,
+                bar("This key", self.key_percent, &self.stage()),
+                String::new(),
+                elapsed,
+                format!("{:<11}{:<18}Mismatches fixed  {}", "GPU", temp.as_deref().unwrap_or("-"), self.mismatches),
+                last,
+                doing,
+                String::new(),
+            ],
+        };
+        lines.push(match self.warnings {
+            0 => String::new(),
+            n if n <= WARNINGS => format!("Warnings   {n}"),
+            n => format!("Warnings   {n}, the last {WARNINGS}:"),
+        });
         lines.extend(self.last_warnings.iter().cloned());
         lines.resize(LINES, String::new());
         lines
@@ -391,6 +401,13 @@ impl<'a> View<'a> {
         done: Vec<bool>,
     ) -> Self {
         Self { screen, counters, t0: Instant::now(), state: Mutex::new(State::new(passes, estimate, done)) }
+    }
+
+    /// For keys that are only checked. `note` is a line for the screen.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn checks(self, note: &'static str) -> Self {
+        self.state().checks = Some(note);
+        self
     }
 
     /// Runs `build` while a thread draws the view once a second. The thread has ended when this returns, also on an
@@ -609,6 +626,22 @@ mod tests {
                 && f[5].contains("index 7   OK   finished less than a minute ago"),
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn checks_show_no_build() {
+        let (mut st, _) = state(3, None);
+        st.checks = Some("A note.");
+        for key in 0..2 {
+            st.start_key(key as f64 * 10.0, key);
+            st.key_done(key as f64 * 10.0 + 10.0, key as u32, "OK");
+        }
+        st.start_key(20.0, 2);
+        let f = st.frame(20.0, None);
+        assert_eq!(f.len(), LINES);
+        assert!(f[0].contains(" 66%   key 3 of 3") && f[1].contains("Left  less than a minute"), "{f:?}");
+        assert!(f[2].contains("index 1   OK") && f[4] == "A note." && f[6].ends_with("  working"), "{f:?}");
+        assert!(!f.iter().any(|l| l.contains("GPU") || l.contains("This key")), "{f:?}");
     }
 
     #[test]

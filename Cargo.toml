@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/backend", "crates/core", "crates/cli"]
+members = ["crates/backend", "crates/core", "crates/cli", "crates/tee", "crates/tee-online", "crates/tee-machine"]
 # leanVM, vendored (third_party/leanvm/README.md): path dependencies, not members.
 exclude = ["third_party"]
 

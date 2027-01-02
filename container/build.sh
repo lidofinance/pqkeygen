@@ -3,7 +3,8 @@
 # left in the Docker image store: the only output is OUT/<variant>/.
 #
 # usage: container/build.sh [-o OUT] [--no-vulkan] [--tests] [--notices] [--no-cache] VARIANT...
-#   VARIANT  cpu | cuda | rocm | sycl | vulkan | all (all = the five, each separately) | rocm-bench (below)
+#   VARIANT  cpu | cuda | rocm | sycl | vulkan | all (all = the five, each separately) | rocm-bench |
+#            tee | tee-online (below)
 #   -o OUT       output directory (default ./out)
 #   --no-vulkan  leave the Vulkan backend out of cuda, rocm and sycl (in by default)
 #   --tests      also build the backend's conformance test binaries (OUT/<variant>/tests)
@@ -19,6 +20,15 @@
 # rocm-bench builds the AMD rotate benchmark image (container/amd-bench/README.md) into OUT/rocm-bench/amd-bench.tar,
 # for docker load, tagged pqkeygen-amd-bench:<commit>; nothing goes to a registry. BENCH_HIP_ARCH overrides its gfx
 # targets. Its build-info.json has the image config digest (the image ID after docker load).
+#
+# tee builds the image of the rented machine (docs/tee-protocol.md) into OUT/tee/image.oci.tar, as an OCI archive. Nothing goes
+# to a registry. Its manifest digest is in build-info.json: a registry shows the same one if the archive is pushed as it is,
+# and crates/tee/src/release.json gets it. The time of the commit and that list are not in the image, so the commit that adds the
+# digest gives the same image. With --notices also THIRD-PARTY-NOTICES.txt, packages.tsv and sources.txt, the list of its Debian
+# packages. TEE_GPU=cpu makes an image without CUDA, for a test only.
+#
+# tee-online builds pqkeygen-tee, the tool for the online computer, into OUT/tee-online/bin, one static program for x86_64 and one
+# for ARM, always with their notices.
 set -euo pipefail
 
 out=out vulkan=1 tests=0 target="out" nocache=() variants=()
@@ -31,12 +41,12 @@ while [ $# -gt 0 ]; do
     --no-cache) nocache=(--no-cache) ;;
     all) variants+=(cpu cuda rocm sycl vulkan) ;;
     cpu | cuda | rocm | sycl | vulkan) variants+=("$1") ;;
-    rocm-bench) variants+=("$1") ;;
-    *) sed -n '2,23p' "$0" >&2; exit 2 ;;
+    rocm-bench | tee | tee-online) variants+=("$1") ;;
+    *) sed -n '2,34p' "$0" >&2; exit 2 ;;
     esac
     shift
 done
-[ ${#variants[@]} -gt 0 ] || { sed -n '2,23p' "$0" >&2; exit 2; }
+[ ${#variants[@]} -gt 0 ] || { sed -n '2,34p' "$0" >&2; exit 2; }
 
 repo=$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)
 builder=${BUILDER:-pqkeygen}
@@ -99,6 +109,60 @@ bench_image() {
     cat "$dest/SHA256SUMS"
 }
 
+# The image of the rented machine: one OCI archive and its digest.
+tee_image() {
+    local dest=$1 gpu=${TEE_GPU:-cuda} meta=$ctx/metadata-tee.json digest
+    # BuildKit's cache does not look at the times of files, so the stages that put the image together always run.
+    local fresh=("${nocache[@]}")
+    [ ${#fresh[@]} -gt 0 ] || fresh=(--no-cache-filter "tee-root,tee-base,tee-check,tee-machine")
+    docker buildx build --builder "$builder" "${fresh[@]}" --progress=plain \
+        -f "$ctx/container/Dockerfile" --target tee-machine --platform linux/amd64 --provenance=false --sbom=false \
+        --build-arg GPU="$gpu" --build-arg VULKAN=0 --build-arg SOURCE_DATE_EPOCH=0 \
+        --build-arg CUDA_ARCH="${CUDA_ARCH:-}" --metadata-file "$meta" \
+        --output "type=oci,dest=$dest/image.oci.tar,rewrite-timestamp=true" "$ctx" 2>&1 | tee "$dest/build.log.tmp"
+    mv "$dest/build.log.tmp" "$dest/build.log"
+    digest=$(sed -n 's/.*"containerimage.digest": *"\([^"]*\)".*/\1/p' "$meta" | head -1)
+    [ -n "$digest" ] || { echo "tee: no digest in BuildKit's metadata" >&2; exit 1; }
+    if [ "$target" = out-notices ]; then
+        docker buildx build --builder "$builder" "${nocache[@]}" --progress=plain \
+            -f "$ctx/container/Dockerfile" --target tee-notices --platform linux/amd64 --build-arg GPU="$gpu" \
+            --output type=local,dest="$dest" "$ctx" 2>&1 | tee -a "$dest/build.log"
+    fi
+    {
+        echo "{"
+        echo "  \"variant\": \"tee\","
+        echo "  \"gpu\": $(json_str "$gpu"),"
+        echo "  \"image_manifest_digest\": $(json_str "$digest"),"
+        echo "  \"pqkeygen_commit\": $(json_str "$commit"),"
+        echo "  \"pqkeygen_dirty\": $dirty,"
+        echo "  \"leanvm_source\": $(json_str "$leanvm"),"
+        echo "  \"images\": [$(json_str "$(image RUST_IMAGE)"), $(json_str "$(image RUNTIME_IMAGE)")]"
+        echo "}"
+    } >"$dest/build-info.json"
+    (cd "$dest" && sha256sum image.oci.tar build-info.json >SHA256SUMS)
+    echo "== tee: $digest"
+}
+
+# The tool for the online computer.
+online_tool() {
+    local dest=$1
+    docker buildx build --builder "$builder" "${nocache[@]}" --progress=plain \
+        -f "$ctx/container/Dockerfile" --target tee-online --platform linux/amd64 \
+        --output type=local,dest="$dest" "$ctx" 2>&1 | tee "$dest/build.log.tmp"
+    mv "$dest/build.log.tmp" "$dest/build.log"
+    {
+        echo "{"
+        echo "  \"variant\": \"tee-online\","
+        echo "  \"pqkeygen_commit\": $(json_str "$commit"),"
+        echo "  \"pqkeygen_dirty\": $dirty,"
+        echo "  \"leanvm_source\": $(json_str "$leanvm"),"
+        echo "  \"images\": [$(json_str "$(image RUST_IMAGE)")]"
+        echo "}"
+    } >"$dest/build-info.json"
+    (cd "$dest" && sha256sum bin/* build-info.json >SHA256SUMS)
+    cat "$dest/SHA256SUMS"
+}
+
 mkdir -p "$out"
 for v in "${variants[@]}"; do
     dest=$out/$v
@@ -107,6 +171,14 @@ for v in "${variants[@]}"; do
     echo "== $v -> $dest"
     if [ "$v" = rocm-bench ]; then
         bench_image "$dest"
+        continue
+    fi
+    if [ "$v" = tee ]; then
+        tee_image "$dest"
+        continue
+    fi
+    if [ "$v" = tee-online ]; then
+        online_tool "$dest"
         continue
     fi
     start=$(date +%s)

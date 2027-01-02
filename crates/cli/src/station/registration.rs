@@ -2,7 +2,7 @@
 
 use std::path::{Path as FsPath, PathBuf};
 
-use pqkeygen_core::derive::Path;
+use pqkeygen_core::derive::{KeySeeds, Path};
 use pqkeygen_core::json::printable;
 use pqkeygen_core::network::{self, Network};
 use pqkeygen_core::output::{self, KEYS_DIR, MANIFEST, Manifest};
@@ -44,7 +44,8 @@ impl Brought {
     }
 }
 
-fn id(d: &Disk) -> Option<(u32, u64)> {
+/// The volume serial number and the size of a stick.
+pub fn id(d: &Disk) -> Option<(u32, u64)> {
     d.fs.as_ref().map(|f| (f.serial, d.bytes))
 }
 
@@ -130,13 +131,16 @@ pub fn all_read(unread: &[(String, String)]) -> Result<(), String> {
     }
 }
 
-/// The indices of `accounts` whose keys in `runs` come from this BIP-39 seed, whatever their height. It skips a folder that
-/// cannot be read.
+/// The seeds of the key of a path: from a mnemonic, or from the account seeds of a run.
+pub type SeedsOf<'a> = dyn Fn(&Path) -> Result<KeySeeds, String> + 'a;
+
+/// The indices of `accounts` whose keys in `runs` come from `seeds`, whatever their height. It skips a folder that cannot
+/// be read.
 pub fn used_before<'a>(
     runs: impl Iterator<Item = &'a Run>,
     chain_id: u32,
     accounts: &[u32],
-    seed: &[u8],
+    seeds: &SeedsOf,
 ) -> Result<Vec<u32>, String> {
     let mut used = Vec::new();
     for run in runs {
@@ -145,7 +149,8 @@ pub fn used_before<'a>(
                 continue;
             }
             let path = k.key_path().map_err(|e| e.to_string())?;
-            if hex::decode_array(&k.pubkey).is_some_and(|k| output::height_of(seed, &path, &k).is_some()) {
+            let of_seeds = |k| Ok::<_, String>(output::height_of(&seeds(&path)?.xmss, &k).is_some());
+            if hex::decode_array(&k.pubkey).map_or(Ok(false), of_seeds)? {
                 used.push(k.account);
             }
         }
@@ -155,7 +160,7 @@ pub fn used_before<'a>(
                 continue;
             }
             let path = Path::validator(chain_id, r.index).map_err(|e| e.to_string())?;
-            if output::height_of(seed, &path, &r.pubkey).is_some() {
+            if output::height_of(&seeds(&path)?.xmss, &r.pubkey).is_some() {
                 used.push(r.index);
             }
         }
@@ -180,26 +185,26 @@ pub fn readable(run: &Run) -> Result<(), String> {
     e.map_or(Ok(()), |e| Err(text(e)))
 }
 
-/// Says so if `run` has a key from this BIP-39 seed, of any height, with one of the indices.
-pub fn made_in(run: &Run, chain_id: u32, accounts: &[u32], seed: &[u8]) -> Result<Option<String>, String> {
-    let used = used_before(std::iter::once(run), chain_id, accounts, seed)?;
+/// Says so if `run` has a key from `seeds`, of any height, with one of the indices.
+pub fn made_in(run: &Run, chain_id: u32, accounts: &[u32], seeds: &SeedsOf) -> Result<Option<String>, String> {
+    let used = used_before(std::iter::once(run), chain_id, accounts, seeds)?;
     let made = || {
         format!("this mnemonic has already made the keys with index {} (folder {})", output::ranges(&used), run.folder)
     };
     Ok((!used.is_empty()).then(made))
 }
 
-/// Fails if a key of `runs` has one of the indices and comes from this BIP-39 seed. Its used-leaf file is on another
+/// Fails if a key of `runs` has one of the indices and comes from `seeds`. Its used-leaf file is on another
 /// stick, and a second file for the same key would not know those leaves.
 pub fn check_older<'a>(
     runs: impl Iterator<Item = &'a Run>,
     chain_id: u32,
     accounts: &[u32],
-    seed: &[u8],
+    seeds: &SeedsOf,
 ) -> Result<(), String> {
     for run in runs {
         // First the used indices: the registrations show some of them also if the manifest is damaged.
-        if let Some(made) = made_in(run, chain_id, accounts, seed)? {
+        if let Some(made) = made_in(run, chain_id, accounts, seeds)? {
             return Err(format!(
                 "{made}. They may have used one-time leaves that a new file would not know. Take indices that are free. \
                  For the old keys, use the KEYSTORE stick that had them first. Only if it is lost, use recover"
@@ -318,6 +323,60 @@ impl Station<'_> {
         self.host.close_all()?;
         let c = read?;
         let not_used = c.not_used();
+        let b = self.brought(&d, c)?;
+        let Brought { network, file, exports, unread, runs, .. } = &b;
+        if network.is_none() && exports.is_empty() && unread.is_empty() && runs.is_empty() {
+            return Err(format!("the top folder has neither {LIST_FILE}, a deposit_data file nor {NETWORK_FILE}"));
+        }
+        self.screen("files from your online computer");
+        if let Some(n) = network {
+            self.say(&format!("Network      {} (chain id {})", n.name, n.chain_id));
+        }
+        match (file, network) {
+            (Some((name, f)), Some(n)) => {
+                self.say(&format!("File         {name}"));
+                if f.is_deposit_file() {
+                    self.say(&format!("\n{DEPOSIT_WARNING}\n"));
+                }
+                if f.has_index() {
+                    self.say(&f.list(n, None)?.summary());
+                } else {
+                    self.say(&format!(
+                        "Validators   {}, without key indices: the first index is asked later",
+                        f.count()
+                    ));
+                }
+            }
+            _ => self.say("Validators   no file"),
+        }
+        self.say_files(exports, unread, &not_used);
+        if !runs.is_empty() {
+            self.say(&format!("Earlier runs {} folders {FOLDER}*", runs.len()));
+        }
+        if self.ask_or_menu("\n[Enter] use this   [n] no, read a stick again")? == "n" {
+            return Ok(None);
+        }
+        Ok(Some(b))
+    }
+
+    /// Names the files that can say which leaves a key has used, those that cannot be read, and the rest.
+    pub(super) fn say_files(
+        &self,
+        exports: &[(String, Interchange)],
+        unread: &[(String, String)],
+        not_used: &[String],
+    ) {
+        for (name, _) in exports {
+            self.say(&format!("Used leaves  {name} (EIP-8559)"));
+        }
+        for (name, why) in unread {
+            self.say(&format!("NOT READ     {name}: {why}"));
+        }
+        not_used.iter().for_each(|l| self.say(l));
+    }
+
+    /// The network and the validators in the top folder of the stick `d`. It asks if several files have validators.
+    pub(super) fn brought(&self, d: &Disk, c: Contents) -> Result<Brought, String> {
         let Contents { network, mut lists, exports, unread, runs, .. } = c;
         let file = if lists.first().is_some_and(|l| l.0 == LIST_FILE) {
             Some(lists.remove(0))
@@ -354,49 +413,12 @@ impl Station<'_> {
             }
             (n, None) => n,
         };
-        if network.is_none() && exports.is_empty() && unread.is_empty() && runs.is_empty() {
-            return Err(format!("the top folder has neither {LIST_FILE}, a deposit_data file nor {NETWORK_FILE}"));
-        }
-        self.screen("files from your online computer");
-        if let Some(n) = &network {
-            self.say(&format!("Network      {} (chain id {})", n.name, n.chain_id));
-        }
-        match (&file, &network) {
-            (Some((name, f)), Some(n)) => {
-                self.say(&format!("File         {name}"));
-                if f.is_deposit_file() {
-                    self.say(&format!("\n{DEPOSIT_WARNING}\n"));
-                }
-                if f.has_index() {
-                    self.say(&f.list(n, None)?.summary());
-                } else {
-                    self.say(&format!(
-                        "Validators   {}, without key indices: the first index is asked later",
-                        f.count()
-                    ));
-                }
-            }
-            _ => self.say("Validators   no file"),
-        }
-        for (name, _) in &exports {
-            self.say(&format!("Used leaves  {name} (EIP-8559)"));
-        }
-        for (name, why) in &unread {
-            self.say(&format!("NOT READ     {name}: {why}"));
-        }
-        not_used.iter().for_each(|l| self.say(l));
-        if !runs.is_empty() {
-            self.say(&format!("Earlier runs {} folders {FOLDER}*", runs.len()));
-        }
-        if self.ask_or_menu("\n[Enter] use this   [n] no, read a stick again")? == "n" {
-            return Ok(None);
-        }
-        Ok(Some(Brought { stick: id(&d), network, file, exports, unread, runs, in_signer: false }))
+        Ok(Brought { stick: id(d), network, file, exports, unread, runs, in_signer: false })
     }
 
     /// Looks at the older folders on the PUBLIC USB before the station erases the KEYSTORE USB, so that a folder that stops
     /// the run stops it while nothing is lost. The stick is only read, and closed again. Returns the disk.
-    pub fn look_at_public(&self, chain_id: u32, accounts: &[u32], seed: &[u8]) -> Result<Disk, String> {
+    pub fn look_at_public(&self, chain_id: u32, accounts: &[u32], seeds: &SeedsOf) -> Result<Disk, String> {
         self.screen("PUBLIC stick");
         let before = self.disk_names();
         self.say("Insert the PUBLIC stick. Before the station erases the KEYSTORE stick, it looks for");
@@ -407,7 +429,7 @@ impl Station<'_> {
         let root = d.fs.as_ref().filter(|f| f.kind.usable()).and_then(|_| self.host.open_public(&d, true).ok());
         let runs = root.map(|r| stick::read_runs(&r)).transpose();
         self.host.close_all()?;
-        check_older(runs?.unwrap_or_default().iter(), chain_id, accounts, seed)?;
+        check_older(runs?.unwrap_or_default().iter(), chain_id, accounts, seeds)?;
         Ok(d)
     }
 
@@ -589,6 +611,16 @@ impl Station<'_> {
              Without a stick, the station takes the list from the start of the run.",
             without.join(", ")
         ))?;
+        self.ask_in_signer(&mut brought)?;
+        let ks = self.open_luks(Want::Keystore, false, None)?;
+        register::may_sign(&ks.root)?;
+        register::machine_is_done(&ks.root)?;
+        let state = State::load(&ks.root)?.ok_or("no station run on this stick")?;
+        self.register_brought(ks, state, brought, None)
+    }
+
+    /// The question about signers, for keys that were there before this task.
+    pub(super) fn ask_in_signer(&self, brought: &mut Brought) -> Result<(), String> {
         self.screen("register keys");
         brought.in_signer = self.yes_or_no(IN_SIGNER)?;
         if brought.in_signer {
@@ -599,9 +631,18 @@ impl Station<'_> {
                         folder of the stick with the validators, and start again. Nothing was signed"
                 .into());
         }
-        let ks = self.open_luks(Want::Keystore, false, None)?;
-        register::may_sign(&ks.root)?;
-        let mut state = State::load(&ks.root)?.ok_or("no station run on this stick")?;
+        Ok(())
+    }
+
+    /// Registers the keys of `ks` with what a stick `brought`. `open` is the PUBLIC stick and the keystore password, if
+    /// the task has them already.
+    pub(super) fn register_brought(
+        &self,
+        ks: Opened,
+        mut state: State,
+        mut brought: Brought,
+        open: Option<(&Public, &str)>,
+    ) -> Result<Next, String> {
         let net = self.contract(&mut state, &ks.root)?;
         if !brought.in_signer {
             // An export of another chain is no reason to stop, if the keys are in no signer.
@@ -638,6 +679,9 @@ impl Station<'_> {
             None => list_to_sign(&state, &manifest)?
                 .ok_or(format!("no validators: put {LIST_FILE} or a deposit_data file on a stick and start again"))?,
         };
+        if let Some((public, password)) = open {
+            return self.register_keys(ks, public, &mut state, list, &brought, password);
+        }
         let keystore =
             manifest.keys.iter().find_map(|k| k.keystore.as_ref()).ok_or("no finished keys on this stick")?;
         let password = self.keystore_password(Some(&ks.root.join(KEYS_DIR).join(keystore)), None)?;
@@ -879,7 +923,7 @@ fn readable_top(root: &FsPath) -> Result<(), String> {
 }
 
 /// The list in the run record, without the validators of second copies: those keys never sign.
-fn list_to_sign(state: &State, manifest: &Manifest) -> Result<Option<List>, String> {
+pub(super) fn list_to_sign(state: &State, manifest: &Manifest) -> Result<Option<List>, String> {
     let Some(list) = state.list()? else { return Ok(None) };
     let copy =
         |a: u32| manifest.second_copies().any(|(k, _)| (k.chain_id, k.role, k.account) == (state.chain_id, 0, a));

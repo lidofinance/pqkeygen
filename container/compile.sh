@@ -6,7 +6,7 @@
 #   GPU     cpu | cuda | rocm | sycl | vulkan
 #   VULKAN  1 adds the Vulkan backend to cuda, rocm and sycl
 #   TESTS   1 also builds the backend's conformance test binaries into OUT/tests
-# Environment: SOURCE_DATE_EPOCH, CUDA_ARCH and HIP_ARCH (default: build.rs's lists).
+# Environment: TEE_MACHINE=1 also builds the program of the rented machine; SOURCE_DATE_EPOCH, CUDA_ARCH and HIP_ARCH (default: build.rs's lists).
 set -euo pipefail
 
 gpu=$1 vulkan=$2 tests=$3 out=$4
@@ -32,10 +32,19 @@ export CARGO_INCREMENTAL=0
 # reaches the binary only as a file symbol, which changed the bytes (and the build id) from build to build.
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 
+if [ "${TEE_MACHINE:-0}" = 1 ]; then
+    # The list has the hash of this very image. The machine checks no other machine, so it gets an empty list, and the hash
+    # does not depend on itself.
+    perl -0pi -e 's/("image_digests"\s*:\s*)\[[^\]]*\]/$1\[\]/ or die' crates/tee/src/release.json
+fi
 cargo build --release --frozen -p pqkeygen ${features:+--features "$features"}
 
 mkdir -p "$out/bin"
 cp target/release/pqkeygen "$out/bin/"
+if [ "${TEE_MACHINE:-0}" = 1 ]; then
+    cargo build --release --frozen -p pqkeygen-tee-machine
+    cp target/release/pqkeygen-tee-machine "$out/bin/"
+fi
 
 # CUDA: SASS for every target and PTX for the newest, or the build fails.
 if [ "$gpu" = cuda ]; then

@@ -25,7 +25,7 @@ Both fail if a text is missing. A crate that ships no licence file needs one in
 - The crates in `Cargo.lock`. `cargo deny check licenses` allows only the licences in `deny.toml`. They are permissive,
   but most require that their notices go with a binary.
 
-glibc and libgcc are linked dynamically and are not part of the build.
+glibc and libgcc are linked dynamically and are not part of the build. `pqkeygen-tee` has musl in their place.
 
 ## By variant of `container/build.sh`
 
@@ -36,6 +36,8 @@ glibc and libgcc are linked dynamically and are not part of the build.
 | cuda | the static CUDA runtime, `libcudart_static.a`, linked into `pqkeygen`; GPU code compiled by nvcc | NVIDIA CUDA Toolkit EULA | the NVIDIA driver, nvcc |
 | rocm | GPU code compiled from this repo's kernel with the HIP headers and the ROCm device libraries | MIT (HIP), NCSA (device libraries) | `libamdhip64.so` and the rest of ROCm, which the user installs |
 | sycl | `lib/`: `libsycl`, the two Level Zero adapters of Unified Runtime, `libumf` | Apache-2.0 with LLVM exceptions, and the licences of [the parts inside](#sycl) | the Level Zero loader (MIT) and Intel's GPU driver |
+| tee | an image with the `cuda` binary without Vulkan, the program of the rented machine, curl with its libraries, and the Debian base | NVIDIA CUDA Toolkit EULA; each Debian package's own, in `/usr/share/doc` of the image | the NVIDIA driver |
+| tee-online | `pqkeygen-tee`, a static program with musl, and with the unwinder of LLVM that Rust ships | MIT (musl), Apache-2.0 with LLVM exceptions | `gcloud` and `curl`, which the user installs |
 | rocm-bench | an image with ROCm's HIP and HSA runtimes, comgr and rocminfo, Debian packages and the Debian base | MIT and NCSA (ROCm); each Debian package's own | the amdgpu kernel driver |
 
 ### CUDA

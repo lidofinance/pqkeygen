@@ -70,7 +70,7 @@ jobs:
       # Every test runs in exactly one part of the matrix below.
       - run: ci/test.sh check
 
-  # The CPU backend, the core and the CLI, in the five parts of ci/test.sh.
+  # The CPU backend, the core and the CLI, in the six parts of ci/test.sh.
   # The checks that need the full 2^32 test key skip and say so.
   test-x86:
     runs-on: ubuntu-24.04
@@ -78,12 +78,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [cli, passes, backend, station, rest]
+        part: [cli, passes, backend, station, station-tee, rest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # Some tests run pqkeygen in a user namespace, which Ubuntu 24.04 restricts.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ci/test.sh "$PART"
         env:
           PART: ${{ matrix.part }}
@@ -111,12 +113,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [cli, passes, backend, station, rest]
+        part: [cli, passes, backend, station, station-tee, rest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # Some tests run pqkeygen in a user namespace, which Ubuntu 24.04 restricts.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ci/test.sh "$PART"
         env:
           PART: ${{ matrix.part }}

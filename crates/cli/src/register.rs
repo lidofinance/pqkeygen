@@ -846,10 +846,26 @@ pub fn may_sign(out: &FsPath) -> Result<(), String> {
     Ok(())
 }
 
+/// The secrets for a rented machine, which are on the KEYSTORE stick until the last key is finished (`pqkeygen_tee::vault`,
+/// which only the station on Linux links).
+pub const RENTED_RUN: &str = "tee-run.json";
+
+/// Fails if a rented machine still makes keys of the run in `out`. One of them can turn out to be wrong, and then no key of
+/// the run is good.
+pub fn machine_is_done(out: &FsPath) -> Result<(), String> {
+    match out.join(RENTED_RUN).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("a rented machine makes the keys of this run. Use 9 in the station's menu to go on with it. Nothing \
+                  was signed"
+            .into()),
+    }
+}
+
 /// Holds the lock of the registrations in `out`: a second run waits, and then sees what the first one registered. Fails
 /// if `out` must not sign.
 pub fn lock(out: &FsPath) -> Result<protection::Lock, String> {
     may_sign(out)?;
+    machine_is_done(out)?;
     ckpt::create_private_dir(out).map_err(|e| e.to_string())?;
     protection::Lock::acquire(&out.join(REG_DIR)).map_err(|e| e.to_string())
 }
@@ -1056,7 +1072,8 @@ fn sign_all(
     let old = Old::read(out)?;
     if let (Source::Mnemonic { b, .. }, Some(seed)) = (&source, &seed) {
         for path in &paths {
-            output::one_height(out, path, &seed[..], *b, &old.pubkeys(path)).map_err(text)?;
+            let xmss = output::key_seeds(&seed[..], path).map_err(text)?.xmss;
+            output::one_height(out, path, &xmss, *b, &old.pubkeys(path)).map_err(text)?;
         }
         let key = |path: &Path| output::key_seeds(&seed[..], path).map(|s| (*b, s)).map_err(text);
         one_height_in_exports(job, paths.iter(), &key, &|path, name, h, b| {

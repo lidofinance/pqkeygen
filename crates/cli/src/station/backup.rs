@@ -51,6 +51,18 @@ pub fn date(unix: u64) -> String {
     format!("{year}-{month:02}-{day:02} {:02}:{:02} UTC", unix / 3600 % 24, unix / 60 % 60)
 }
 
+/// The unix time of `2026-12-29 14:49`, in UTC.
+pub fn parse_date(text: &str) -> Option<u64> {
+    let parts: Vec<u64> = text.split(['-', ' ', ':']).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let [year @ 2000..=2199, month @ 1..=12, day @ 1..=31, hour, minute] = parts[..] else { return None };
+    // Years that start in March, as in `date`.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
+    let unix = days * 86400 + hour * 3600 + minute * 60;
+    // Only a time that prints as it was typed: no 31 February, no 25:00.
+    (date(unix) == format!("{text} UTC")).then_some(unix)
+}
+
 pub fn describe(b: &Backup) -> String {
     format!("backup {} of its run, made {}", b.number, date(b.made_unix))
 }
@@ -186,7 +198,8 @@ fn finished_run(root: &FsPath) -> Result<State, String> {
     register::may_sign(root)?;
     let state = State::load(root)?.ok_or("no station run on this stick")?;
     if !state.finished {
-        return Err("the run on this stick has not finished. Use 5 to resume it, then make the backup".into());
+        let how = if super::tee::kept_job(root)?.is_some() { "9 to go on with" } else { "5 to resume" };
+        return Err(format!("the run on this stick has not finished. Use {how} it, then make the backup"));
     }
     Ok(state)
 }
@@ -722,6 +735,13 @@ mod tests {
         assert_eq!(super::date(0), "1970-01-01 00:00 UTC");
         assert_eq!(super::date(951_782_400), "2000-02-29 00:00 UTC");
         assert_eq!(super::date(1_798_375_380), "2026-12-27 12:43 UTC");
+        for t in [951_782_400, 1_798_375_380, 1_804_000_020] {
+            let text = super::date(t);
+            assert_eq!(super::parse_date(text.trim_end_matches(" UTC")), Some(t / 60 * 60));
+        }
+        for bad in ["", "2026-12-29", "2026-02-30 10:00", "2026-12-29 24:00", "2026-12-29 9:05", "29-12-2026 10:00"] {
+            assert_eq!(super::parse_date(bad), None, "{bad:?}");
+        }
         let known = [(9, 9), (0, 3), (4, 6), (u32::MAX, u32::MAX)];
         assert!(super::has_all(&known, &[(2, 5), (9, 9), (u32::MAX, u32::MAX)]) && super::has_all(&known, &[]));
         assert!(

@@ -1,0 +1,10 @@
+{
+  "image_digests": [],
+  "gpus": [
+    {
+      "model": "GCP_NVIDIA_H100",
+      "min_driver": "595.58.03",
+      "min_firmware": "96.00.DB.00.02"
+    }
+  ]
+}

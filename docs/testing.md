@@ -5,9 +5,9 @@ CI has no GPU. If you change a kernel or a GPU backend, run the conformance suit
 ## Run the tests
 
     cargo test                       # the CPU tests: derivation, keystore, checkpoints, keys, CLI
-    ci/test.sh passes                # one of the five parts that CI runs side by side
+    ci/test.sh passes                # one of the six parts that CI runs side by side
 
-`ci/test.sh` takes `cli`, `passes`, `backend`, `station` or `rest`. Some test files to know:
+`ci/test.sh` takes `cli`, `passes`, `backend`, `station`, `station-tee` or `rest`. Some test files to know:
 
 - `crates/core/tests/mnemonic.rs` has the BIP-39 vectors of all ten lists, from `tests/vectors/`.
 - `crates/core/tests/passes.rs` injects faults.
@@ -99,6 +99,32 @@ signatures with leanVM's own from that cache.
 `pqkeygen build-test-seed` builds a key from raw seeds in hex, with no keystore. Use it to compare against keys built
 elsewhere from public test seeds. It refuses to run without `PQKEYGEN_ALLOW_TEST_SEEDS=1`. That variable is the test
 mode. `PQKEYGEN_EDAC_DIR` works only with it.
+
+## Keys from a rented machine
+
+`crates/cli/tests/tee.rs` runs [pqkeygen-tee](tee-protocol.md) from end to end with a folder for the bucket, a certificate
+authority of the test for Google's and the cpu backend, and compares the keys with a normal run. `crates/tee/tests` has
+the ticket check and the files. These tests need debug assertions: a release build cannot use another root. One of them
+checks and stores a full key. It is ignored, and reads the key of ERC-8517 test case 0 from `PQKEYGEN_TC0_OUT`, as
+`crates/core/tests/erc8519_full.rs` does.
+
+`crates/tee-online/tests` runs the `pqkeygen-tee` command with typed keys, folders for the sticks and a `gcloud` of the
+test (`gcloud.sh`). It covers a lost network, a lost machine, the queue, a missing quota, a failed deletion, a restart in
+the middle, a full stick and a wrong stick. The real `curl` talks to two small servers of the test for GitHub and the
+registry (`world/web.rs`): a cut at each step, a wrong image on either side, a registry of somebody else. A PowerShell of the
+test stands for Windows. No test calls Google. `a_real_archive` is ignored: it looks at the output of `container/build.sh tee`,
+whose folder is in `PQKEYGEN_TEE_IMAGE`. `docs/tee-screens.txt` has the screens of the command, and
+a test compares them. After a change of a text, `PQKEYGEN_WRITE_SCREENS=1 cargo test -p pqkeygen-tee-online the_document`
+writes them.
+
+`crates/tee-machine/tests` starts the program of the rented machine with a metadata server, a storage and a token socket of
+the test, the real `pqkeygen` on the CPU and the real online tool. It covers a whole run, refused calls, an access token that
+ends early, 6 hours without secrets and a failed self-test. It needs `curl` and user namespaces.
+
+`crates/cli/src/station/tests/tee/joint.rs` runs both sides together: the real `pqkeygen-tee` command, the loop of the
+machine with small trial keys, and entry 9 of the station's menu. One folder is the PUBLIC stick. It covers a run up to the
+registration, a lost machine, a damaged key, a wrong node and a lost KEYSTORE stick. The test builds `pqkeygen-tee` first if the one in
+the target folder is older than its source. In the AddressSanitizer run it builds that command without the sanitizer.
 
 ## The output directory
 

@@ -12,6 +12,11 @@ in the repo ([The leanVM dependency](building.md#the-leanvm-dependency)).
 - `pqkeygen-core`: ERC-8517 derivation, ERC-8519 keystore, checkpoints, the key build and its checks, the output
   directory.
 - `pqkeygen` (`crates/cli`): the command line and the station.
+- `pqkeygen-tee` (`crates/tee`): formats and checks for keys from a rented machine ([tee-protocol.md](tee-protocol.md)). No
+  network code. The station links it.
+- `pqkeygen-tee-machine` (`crates/tee-machine`): the program on the rented machine. It calls `curl` and `pqkeygen`.
+- `pqkeygen-tee-online` (`crates/tee-online`): the `pqkeygen-tee` command on the online computer. It calls `gcloud` and
+  `curl`.
 
 A backend computes only the expensive bottom of the trees: leanXMSS level-10 nodes (each the root of 1,024 one-time
 keys) and leanVRF cache-level nodes. The core owns everything else: seeds, scheduling, checkpoints, the fold to the

@@ -43,6 +43,10 @@ Secrets are never flags. Give them as files:
 
 `/dev/fd/N` works for each of them. Without `--mnemonic-file`, the tool runs only if stdin is a terminal.
 
+`--account-seeds-file` takes the chain, the indices and the account seeds from a pipe in place of the network, the
+validators and the mnemonic. It is for a rented machine that must not have the mnemonic
+([tee-protocol.md](tee-protocol.md#account-seeds-on-a-pipe)).
+
 A key that fails a check ends the run with `VERIFICATION FAILED` and exit code 3. Other errors give exit code 1.
 If a node was wrong, the message also names the finished keys in the output folder that a GPU built. Do not register or
 import them. Build them again with another backend in a new folder.
@@ -50,7 +54,8 @@ import them. Build them again with another backend in a new folder.
 ### Offline by default
 
 Run pqkeygen on an offline machine or on a confidential VM. The tool refuses to run while a network interface other than
-loopback is up, or if it cannot list the interfaces. `--allow-network` runs anyway, with a warning. It is for tests and
+loopback is up, or if it cannot list the interfaces. On
+Linux it looks at the network namespace that it runs in. `--allow-network` runs anyway, with a warning. It is for tests and
 development machines.
 
 ## Progress

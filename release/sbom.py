@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Writes an SPDX 2.3 JSON SBOM for one release file, from what its build recorded.
 
-usage: SOURCE_DATE_EPOCH=N sbom.py --version V --packages TSV [--debs LIST] FILE > FILE.spdx.json
+usage: SOURCE_DATE_EPOCH=N sbom.py --version V --packages TSV [--debs LIST [--distro NAME]] FILE > FILE.spdx.json
 
   TSV       packages.tsv of container/notices.sh: the crates and runtime parts in the pqkeygen binary
-  LIST      for an ISO, its .sources.txt (iso/notices.py): the Ubuntu packages on it and their source packages
+  LIST      for an ISO, its .sources.txt (iso/notices.py): the Ubuntu packages on it and their source packages;
+            for the image of the rented machine the same for Debian
+  NAME      ubuntu-26.04 (default) or debian-13
 Only the standard library, no network. The same input gives the same bytes.
 """
 
@@ -39,6 +41,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--version", required=True)
 ap.add_argument("--packages", required=True)
 ap.add_argument("--debs")
+ap.add_argument("--distro", default="ubuntu-26.04")
 ap.add_argument("file")
 a = ap.parse_args()
 
@@ -63,7 +66,7 @@ if a.debs:
     with open(a.debs, encoding="utf-8") as f:
         for line in f:
             name, version, source, source_version = line.split()
-            p = package(name, version, purl=f"pkg:deb/ubuntu/{name}@{version.replace(':', '%3A')}?distro=ubuntu-26.04")
+            p = package(name, version, purl=f"pkg:deb/{a.distro.split('-')[0]}/{name}@{version.replace(':', '%3A')}?distro={a.distro}")
             p["SPDXID"] = p["SPDXID"].replace("SPDXRef-", "SPDXRef-deb-")
             p["sourceInfo"] = f"built from the source package {source} {source_version}"
             parts.append(p)
