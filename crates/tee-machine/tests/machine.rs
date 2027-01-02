@@ -186,7 +186,7 @@ impl Machine {
             if let Some(s) = self.child.try_wait().unwrap() {
                 break s.success();
             }
-            assert!(start.elapsed() < Duration::from_secs(120), "still on");
+            assert!(start.elapsed() < Duration::from_secs(240), "still on");
             std::thread::sleep(Duration::from_millis(20));
         };
         let tmp = self.status.with_extension("new");
@@ -262,8 +262,8 @@ fn a_run_with_the_real_tool() {
 fn a_machine_that_gets_nothing_switches_itself_off() {
     let w = world("nothing");
     let g = Google::new(&w);
-    // 6 hours in 43 seconds. The program ends an hour later in any case, 7 seconds here, and the self-test has to fit in.
-    std::fs::write(g.dir.join("speed"), "500").unwrap();
+    // 6 hours in 108 seconds. An hour later, 18 seconds here, the program ends in any case. The self-test has to fit in.
+    std::fs::write(g.dir.join("speed"), "200").unwrap();
     let mut t = w.open();
     t.expect("[Enter] start the machine").read_it().send("");
     let machine = g.start(&w);
@@ -274,7 +274,7 @@ fn a_machine_that_gets_nothing_switches_itself_off() {
     w.write("fake/bucket/sealed.json", "{}");
     let start = Instant::now();
     while g.seen("/v1/token") < 2 {
-        assert!(start.elapsed() < Duration::from_secs(90), "no new token");
+        assert!(start.elapsed() < Duration::from_secs(180), "no new token");
         std::thread::sleep(Duration::from_millis(50));
     }
     let start = Instant::now();

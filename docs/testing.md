@@ -5,9 +5,9 @@ CI has no GPU. If you change a kernel or a GPU backend, run the conformance suit
 ## Run the tests
 
     cargo test                       # the CPU tests: derivation, keystore, checkpoints, keys, CLI
-    ci/test.sh passes                # one of the five parts that CI runs side by side
+    ci/test.sh passes                # one of the six parts that CI runs side by side
 
-`ci/test.sh` takes `cli`, `passes`, `backend`, `station` or `rest`. Some test files to know:
+`ci/test.sh` takes `cli`, `passes`, `backend`, `station`, `station-tee` or `rest`. Some test files to know:
 
 - `crates/core/tests/mnemonic.rs` has the BIP-39 vectors of all ten lists, from `tests/vectors/`.
 - `crates/core/tests/passes.rs` injects faults.
