@@ -413,7 +413,7 @@ fn the_stick_of_another_run_gets_no_keys() {
     t.expect("1 on the PUBLIC stick");
     w.stick_out();
     // An unfinished run with the same indices, with a key.
-    let other = Folder(w.dir.join("sticks/OTHER/pqkeygen-tee"));
+    let other = Folder(w.dir.join("other/pqkeygen-tee"));
     let key = MachineKey::generate();
     let token = Launcher(|_| ()).token(AUDIENCE, &machine_id(key.public())).unwrap();
     let ticket = Ticket { token, public_key: *key.public() };
@@ -426,13 +426,15 @@ fn the_stick_of_another_run_gets_no_keys() {
     result::store(&other, &result::encode(&others.result_key, &b.entry), 0, [&b.nodes, &b.vrf]).unwrap();
     let before = other.get(store::SEALED, 1 << 20).unwrap();
     w.write("sticks/OTHER.free", "50000000000");
+    std::fs::rename(w.dir.join("other"), w.dir.join("sticks/OTHER")).unwrap();
+    let other = Folder(w.dir.join("sticks/OTHER/pqkeygen-tee"));
     w.write("fake/go", "");
     t.expect("All 2 keys are on this computer.").expect("This stick is of another run.");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(other.get(store::SEALED, 1 << 20).unwrap(), before);
     w.check_keys(&other, &[0], &others);
     assert!(!other.0.join(store::record(1)).exists() && !w.dir.join("sticks/OTHER/older-pqkeygen-tee-1").exists());
-    std::fs::remove_dir_all(w.dir.join("sticks/OTHER")).unwrap();
+    w.pull("OTHER");
     w.stick_in();
     t.expect("All 2 keys are on the PUBLIC stick").send("");
     t.done();
@@ -748,7 +750,7 @@ fn a_wrong_node_ends_the_run() {
     w.write("sticks/OTHER.free", "50000000000");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
-    std::fs::remove_dir_all(&other).unwrap();
+    w.pull("OTHER");
     w.stick_in();
     t.expect("The PUBLIC stick has a note about this.");
     let note = w.stick().get(store::WRONG_NODE, 1 << 12).unwrap().unwrap();
@@ -803,7 +805,7 @@ fn the_stick_of_a_wrong_run_gets_no_new_machine() {
     let machine = w.machine(9, |_| ());
     t.send("").expect("OTHER, 50 GB free").expect("[Enter] start the machine").read_it().send("");
     t.expect("go to the station").expect("Be back here before");
-    std::fs::remove_dir_all(&other).unwrap();
+    w.pull("OTHER");
     w.stick_in();
     t.expect("This stick has a note that a key of its run is wrong.");
     noted();
@@ -846,7 +848,7 @@ fn an_old_stick_while_the_next_run_builds() {
     let note = Folder(old.join("pqkeygen-tee")).get(store::WRONG_NODE, 1 << 12).unwrap().unwrap();
     assert_eq!(result::check_wrong_node(&secrets.result_key, &note).unwrap(), 1);
     assert!(w.stick().get(store::WRONG_NODE, 1 << 12).unwrap().is_none(), "not on the stick of this run");
-    std::fs::remove_dir_all(&old).unwrap();
+    w.pull("OLD");
     w.write("fake/go", "");
     t.expect("All 2 keys are on the PUBLIC stick").send("");
     t.done();
@@ -1093,7 +1095,7 @@ fn a_stick_that_is_full_wrong_or_from_an_older_run() {
     // Another stick, with the secrets of another machine.
     let ticket = w.stick().get(store::TICKET, 1 << 20).unwrap().unwrap();
     w.stick_out();
-    let other = Folder(w.dir.join("sticks/OTHER/pqkeygen-tee"));
+    let other = Folder(w.dir.join("other/pqkeygen-tee"));
     let key = MachineKey::generate();
     let token = Launcher(|_| ()).token(AUDIENCE, &machine_id(key.public())).unwrap();
     let another = Ticket { token, public_key: *key.public() };
@@ -1102,10 +1104,12 @@ fn a_stick_that_is_full_wrong_or_from_an_older_run() {
     let sealed = seal::seal(&another, &job, &Secrets::new(vec![Zeroizing::new([6; 32])]).unwrap()).unwrap();
     other.put(store::SEALED, sealed.as_bytes()).unwrap();
     w.write("sticks/OTHER.free", "50000000000");
+    std::fs::rename(w.dir.join("other"), w.dir.join("sticks/OTHER")).unwrap();
+    let other = Folder(w.dir.join("sticks/OTHER/pqkeygen-tee"));
     t.expect("The secrets on this stick are locked for another machine.")
         .expect("The new\nticket is on this stick now.");
     assert_eq!(other.get(store::TICKET, 1 << 20).unwrap().unwrap(), ticket);
-    std::fs::remove_dir_all(w.dir.join("sticks/OTHER")).unwrap();
+    w.pull("OTHER");
     w.stick_in();
     t.expect("Be back here before");
     let (_, secrets) = w.station(&[0, 1]);

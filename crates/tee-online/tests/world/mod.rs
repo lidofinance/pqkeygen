@@ -328,6 +328,11 @@ impl World {
     pub fn stick_in(&self) {
         std::fs::rename(self.dir.join("pocket"), self.dir.join("sticks/PUBLIC")).unwrap();
     }
+    /// Takes another stick out for good. It goes at once, as a real one does: the tool takes a stick with half of its files
+    /// for an empty one and writes on it.
+    pub fn pull(&self, name: &str) {
+        std::fs::rename(self.dir.join("sticks").join(name), self.dir.join(format!("pulled-{name}"))).unwrap();
+    }
 
     /// What the station does with the stick at the first visit.
     pub fn station(&self, indices: &[u32]) -> (Job, Secrets) {

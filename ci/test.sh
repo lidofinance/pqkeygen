@@ -46,7 +46,8 @@ run() {
     if [ "$part" = station ]; then select=(--bins) && set -- --skip "$tee" "$@"; fi
     if [ "$part" = station-tee ]; then select=(--bins) && set -- "$tee" "$@"; fi
     if [ "$part" = rest ]; then select+=(--lib); fi
-    cargo test --locked --workspace "${select[@]}" -- "$@"
+    # A test file that fails does not hide the others.
+    cargo test --no-fail-fast --locked --workspace "${select[@]}" -- "$@"
     if [ "$part" = rest ]; then
         cargo test --locked --workspace --doc -- "$@"
         # A plain cargo test builds the examples too.
